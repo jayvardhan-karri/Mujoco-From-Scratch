@@ -1,0 +1,339 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="2.12">
+<article class="lesson">
+
+<p>Two small elements finish our MJCF toolkit. A <strong>site</strong> is a named point (with an orientation) attached
+to a body: no mass, no collisions, just a location you care about, such as a gripper's fingertip, the spot where an IMU
+is mounted, or the centre of a rotor. A <strong>frame</strong> is a pure coordinate transform that lets you move and
+rotate a group of elements together without creating a body. Along the way we take a first look at cameras, and we
+finish the quadrotor frame we've been building since lesson 2.3.</p>
+
+<h2>Sites: named points of interest</h2>
+
+<p>Think about a robot arm. Its controller mostly cares about one point: the tip of the gripper, the
+<strong>end effector</strong>. That point isn't a body origin (which is usually at a joint) and isn't the centre of any
+geom. You could compute it from the joint angles yourself, but it's much easier to mark it once in the XML:</p>
+
+<pre><code class="language-xml">&lt;site name="tip" pos="0.44 0 0" size="0.01" rgba="1 1 0 1"/&gt;</code></pre>
+
+<p>A site is written inside a body and placed with <code>pos</code> and any orientation attribute
+(<a href="02-05-pos-orientation.html">lesson 2.5</a>), in the body's frame. From then on MuJoCo computes its world
+position and orientation every step, and you can read them by name. Here is the double pendulum from lesson 2.6 with a
+site added at the tip of the ball:</p>
+
+<pre data-file="examples/ch02/site_tracking.py"><code class="language-python">"""Follow a site while the double pendulum swings (lesson 2.12)."""
+from pathlib import Path
+
+import mujoco
+import numpy as np
+
+np.set_printoptions(precision=3, suppress=True)
+
+folder = Path(__file__).parent
+model = mujoco.MjModel.from_xml_path(str(folder / "double_pendulum_site.xml"))
+data = mujoco.MjData(model)
+
+plain = mujoco.MjModel.from_xml_path(str(folder / "double_pendulum.xml"))
+print("total mass with site:", model.body_mass.sum(), " without:", plain.body_mass.sum())
+
+mujoco.mj_forward(model, data)
+print(f"t = {data.time:.2f} s   tip at {data.site('tip').xpos}")
+while data.time &lt; 1.0:
+    mujoco.mj_step(model, data)
+    if round(data.time / model.opt.timestep) % 125 == 0:       # every 0.25 s
+        print(f"t = {data.time:.2f} s   tip at {data.site('tip').xpos}")</code></pre>
+
+<pre class="output">total mass with site: 1.3404128655316452  without: 1.3404128655316452
+t = 0.00 s   tip at [0.84 0.   1.2 ]
+t = 0.25 s   tip at [0.727 0.    0.884]
+t = 0.50 s   tip at [-0.218  0.     0.417]
+t = 0.75 s   tip at [-0.793  0.     0.948]
+t = 1.00 s   tip at [-0.623  0.     1.291]</pre>
+
+<p>Two things to notice. Adding the site didn't change the mass at all: sites are massless and never collide.
+And <code>data.site("tip").xpos</code> gives the tip's world position at any moment, here following the pendulum as it
+swings over to the other side. In <a href="10-01-forward-kinematics.html">lesson 10.1</a> this is exactly how you'll
+read a real arm's end-effector position.</p>
+
+<h3>Site attributes</h3>
+
+<ul>
+<li><code>type</code>: <code>sphere</code> (default), <code>capsule</code>, <code>ellipsoid</code>, <code>cylinder</code>
+or <code>box</code>. Planes and height fields are not allowed (<code>hfields and planes not allowed in site</code>).
+<code>fromto</code> works as for geoms.</li>
+<li><code>size</code>: as for geoms; the default is a small 0.005 m sphere. The shape and size only affect how the site
+is drawn, plus one thing: some sensors (a touch sensor, for example) use the site's volume as their sensing zone.</li>
+<li><code>rgba</code>, <code>material</code>, <code>group</code>: appearance. The viewer shows site groups 0–2 by
+default; put helper sites in group 3 or higher to hide them unless you switch that group on.</li>
+</ul>
+
+<p>Sites don't take <code>mass</code>, <code>density</code> or collision attributes: the schema check rejects them
+(<code>unrecognized attribute: 'mass'</code>).</p>
+
+<h3>What sites are used for</h3>
+
+<table>
+<tr><th>Use</th><th>Example</th><th>Lesson</th></tr>
+<tr><td>Points to track</td><td>end effector, a foot, a camera target</td><td><a href="10-01-forward-kinematics.html">10.1</a></td></tr>
+<tr><td>Sensor mounting</td><td>accelerometer and gyro at an IMU site, force sensor at a wrist</td><td><a href="05-04-sensors.html">5.4</a>, <a href="05-05-noise-imu.html">5.5</a></td></tr>
+<tr><td>Actuator attachment</td><td>a thrust force applied at a rotor site</td><td><a href="11-01-quadrotor-modelling.html">11.1</a></td></tr>
+<tr><td>Tendon routing</td><td>points a cable passes through</td><td><a href="05-06-tendons.html">5.6</a></td></tr>
+<tr><td>Visual markers</td><td>a goal position, a waypoint</td><td><a href="04-09-vis-options-markers.html">4.9</a></td></tr>
+</table>
+
+<div class="callout best-practice"><div class="callout-title">Best practice</div>
+<p>Whenever you think "I'll need the position of <em>that</em> point", add a named site there. It costs nothing in
+simulation speed and saves you from hard-coding offsets in Python, which break the moment the model changes.</p></div>
+
+<h2>Frames: moving a group without making a body</h2>
+
+<p>Sometimes you want to place a <em>group</em> of things with one transform: a shelf with books on it, four identical
+arms of a drone at different angles. Before <code>&lt;frame&gt;</code> existed, people often wrapped such groups in an
+extra body, which adds a body to the simulation for no physical reason. A <code>&lt;frame&gt;</code> is a "body that
+isn't": it has a <code>pos</code> and an orientation, its children are placed relative to it, and then the compiler
+folds it away.</p>
+
+<pre data-file="examples/ch02/frame_demo.py"><code class="language-python">"""A &lt;frame&gt; moves and rotates its children, then disappears (lesson 2.12)."""
+import mujoco
+import numpy as np
+
+np.set_printoptions(precision=3, suppress=True)
+
+XML = """
+&lt;mujoco&gt;
+  &lt;worldbody&gt;
+    &lt;frame name="shelf" pos="1 0 0.5" euler="0 0 90"&gt;
+      &lt;geom name="board" type="box" size="0.3 0.1 0.01"/&gt;
+      &lt;geom name="book" type="box" size="0.02 0.08 0.1" pos="0.2 0 0.11"/&gt;
+      &lt;body name="cup" pos="-0.2 0 0.06"&gt;
+        &lt;freejoint/&gt;
+        &lt;geom type="cylinder" size="0.04 0.05"/&gt;
+      &lt;/body&gt;
+    &lt;/frame&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;
+"""
+model = mujoco.MjModel.from_xml_string(XML)
+print("bodies:", model.nbody, " (world + cup: the frame is not a body)")
+for name in ["board", "book"]:
+    print(f"geom {name:5s} pos = {model.geom(name).pos}  quat = {model.geom(name).quat}")
+print(f"body cup   pos = {model.body('cup').pos}  quat = {model.body('cup').quat}")</code></pre>
+
+<pre class="output">bodies: 2  (world + cup: the frame is not a body)
+geom board pos = [1.  0.  0.5]  quat = [0.707 0.    0.    0.707]
+geom book  pos = [1.   0.2  0.61]  quat = [0.707 0.    0.    0.707]
+body cup   pos = [ 1.   -0.2   0.56]  quat = [0.707 0.    0.    0.707]</pre>
+
+<p>The frame turned everything inside it by 90° and moved it to (1, 0, 0.5). The book, written at local x = 0.2, ended
+up at world y = 0.2, because the frame's x axis points along world y. The cup <em>body</em> was transformed the same way.
+And there are only two bodies: the frame left no trace in the compiled model. Frames can contain geoms, sites, cameras,
+lights, joints, bodies and other frames, and they accept <code>childclass</code>, so a frame can also apply a default
+class to a group (<a href="02-11-defaults.html">lesson 2.11</a>).</p>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p>In MuJoCo 4.1, misspelled attributes on a <code>&lt;frame&gt;</code> are <em>not</em> reported, unlike on every other
+element we've seen:</p>
+
+<pre data-file="examples/ch02/frame_typo.py"><code class="language-python">"""A typo in a &lt;frame&gt; attribute is NOT reported. Compare with a &lt;body&gt;. (lesson 2.12)"""
+import mujoco
+
+for element in ["frame", "body"]:
+    xml = f'&lt;mujoco&gt;&lt;worldbody&gt;&lt;{element} poss="1 0 0"&gt;&lt;geom size="0.1"/&gt;&lt;/{element}&gt;&lt;/worldbody&gt;&lt;/mujoco&gt;'
+    try:
+        model = mujoco.MjModel.from_xml_string(xml)
+        print(f"&lt;{element} poss=...&gt;: loaded, geom ended up at {model.geom_pos[0]}")
+    except ValueError as err:
+        print(f"&lt;{element} poss=...&gt;: {str(err).strip()}")</code></pre>
+
+<pre class="output">&lt;frame poss=...&gt;: loaded, geom ended up at [0. 0. 0.]
+&lt;body poss=...&gt;: XML Error: Schema violation: unrecognized attribute: 'poss'
+Element 'body', line 1</pre>
+
+<p>The frame's misspelled <code>poss</code> was silently ignored and the geom stayed at the origin. When something in a
+frame is in the wrong place, check the frame's attribute names by eye.</p></div>
+
+<h2>Cameras, briefly</h2>
+
+<p>A <code>&lt;camera&gt;</code> element defines a viewpoint. Like a site, it lives in a body (or the world), is placed
+with <code>pos</code> and an orientation, and moves with its body. A camera looks along its own <strong>−z</strong>
+axis, with x to the right of the image and y up, which is why <code>xyaxes</code> is the natural way to aim one:</p>
+
+<pre><code class="language-xml">&lt;camera name="fpv" pos="0.07 0 0" xyaxes="0 -1 0  0 0 1"/&gt;   &lt;!-- looks along the body's +x --&gt;</code></pre>
+
+<p>Here the image's x axis (right) is the body's −y, its y axis (up) is the body's +z, so the camera's −z (the viewing
+direction) is the body's +x: forward. In the viewer, press <kbd>[</kbd> and <kbd>]</kbd> to cycle through the model's
+cameras, or pick one in the left panel. Field of view, tracking modes and camera images in Python are
+<a href="04-04-xml-cameras.html">lesson 4.4</a>.</p>
+
+<h2>The finished drone frame</h2>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>Everything from this chapter, in one model: a single free body (lessons 2.4, 2.6) with realistic masses (2.7),
+materials and a skybox (2.8), a directional light (2.9), <code>implicitfast</code> (2.10), default classes for the
+repeated parts (2.11), and now frames and sites. Each arm group sits in a <code>&lt;frame&gt;</code> rotated about z, so
+inside the frame every arm simply points along +x and is 0.15 m long. No more 0.106s. Four <strong>rotor sites</strong>
+mark where the thrust forces will be applied in chapter 11, an <strong>imu</strong> site marks where an inertial sensor
+will sit, and a forward-looking <strong>fpv</strong> camera is mounted on the nose.</p></div>
+
+<pre data-file="examples/ch02/quad_frame.xml"><code class="language-xml">&lt;mujoco model="quad frame"&gt;
+  &lt;!-- Lesson 2.12: the finished (static) quadrotor model of chapter 2.
+       One free body; arms placed with &lt;frame&gt;; rotor sites mark where thrust will act (chapter 11). --&gt;
+  &lt;compiler angle="degree"/&gt;
+  &lt;option integrator="implicitfast"/&gt;
+
+  &lt;default&gt;
+    &lt;default class="quad"&gt;
+      &lt;default class="arm"&gt;
+        &lt;geom type="capsule" size="0.01" fromto="0 0 0  0.15 0 0" mass="0.03" rgba="0.3 0.3 0.3 1"/&gt;
+      &lt;/default&gt;
+      &lt;default class="motor"&gt;
+        &lt;geom type="cylinder" size="0.015 0.012" pos="0.15 0 0.01" mass="0.04" rgba="0.1 0.1 0.1 1"/&gt;
+      &lt;/default&gt;
+      &lt;default class="prop"&gt;
+        &lt;!-- visual only: no collisions, no shadow --&gt;
+        &lt;geom type="cylinder" size="0.06 0.002" pos="0.15 0 0.025" mass="0.005" rgba="0.6 0.8 1 0.4"
+              contype="0" conaffinity="0" castshadow="false"/&gt;
+      &lt;/default&gt;
+      &lt;default class="rotor"&gt;
+        &lt;site type="cylinder" size="0.008 0.002" pos="0.15 0 0.03" rgba="1 0.2 0.2 1"/&gt;
+      &lt;/default&gt;
+    &lt;/default&gt;
+  &lt;/default&gt;
+
+  &lt;asset&gt;
+    &lt;texture name="sky" type="skybox" builtin="gradient" rgb1="0.4 0.6 0.8" rgb2="0 0 0"
+             width="512" height="3072"/&gt;
+    &lt;texture name="grid" type="2d" builtin="checker" rgb1="0.2 0.3 0.4" rgb2="0.1 0.2 0.3"
+             mark="edge" markrgb="0.8 0.8 0.8" width="300" height="300"/&gt;
+    &lt;material name="floor" texture="grid" texrepeat="5 5" texuniform="true" reflectance="0.2"/&gt;
+  &lt;/asset&gt;
+
+  &lt;worldbody&gt;
+    &lt;light pos="0 0 1.5" dir="0 0 -1" directional="true"/&gt;
+    &lt;geom name="floor" type="plane" size="2 2 0.05" material="floor"/&gt;
+
+    &lt;body name="quad" pos="0 0 0.3" childclass="quad"&gt;
+      &lt;freejoint/&gt;
+      &lt;geom name="core" type="box" size="0.06 0.04 0.02" mass="0.7" rgba="0.2 0.2 0.25 1"/&gt;
+      &lt;site name="imu" pos="0 0 0.02" size="0.01" rgba="0 1 0 1"/&gt;
+      &lt;camera name="fpv" pos="0.07 0 0" xyaxes="0 -1 0  0 0 1"/&gt;   &lt;!-- looks forward (+x) --&gt;
+
+      &lt;!-- each frame turns its contents about z; inside, every arm points along local +x --&gt;
+      &lt;frame name="front_right" euler="0 0 -45"&gt;
+        &lt;geom name="arm_fr" class="arm" rgba="0.8 0.2 0.2 1"/&gt;
+        &lt;geom name="motor_fr" class="motor"/&gt;
+        &lt;geom name="prop_fr" class="prop"/&gt;
+        &lt;site name="rotor_fr" class="rotor"/&gt;
+      &lt;/frame&gt;
+      &lt;frame name="front_left" euler="0 0 45"&gt;
+        &lt;geom name="arm_fl" class="arm" rgba="0.8 0.2 0.2 1"/&gt;
+        &lt;geom name="motor_fl" class="motor"/&gt;
+        &lt;geom name="prop_fl" class="prop"/&gt;
+        &lt;site name="rotor_fl" class="rotor"/&gt;
+      &lt;/frame&gt;
+      &lt;frame name="back_left" euler="0 0 135"&gt;
+        &lt;geom name="arm_bl" class="arm"/&gt;
+        &lt;geom name="motor_bl" class="motor"/&gt;
+        &lt;geom name="prop_bl" class="prop"/&gt;
+        &lt;site name="rotor_bl" class="rotor"/&gt;
+      &lt;/frame&gt;
+      &lt;frame name="back_right" euler="0 0 -135"&gt;
+        &lt;geom name="arm_br" class="arm"/&gt;
+        &lt;geom name="motor_br" class="motor"/&gt;
+        &lt;geom name="prop_br" class="prop"/&gt;
+        &lt;site name="rotor_br" class="rotor"/&gt;
+      &lt;/frame&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;</code></pre>
+
+<figure><img src="../img/ch02/quad_frame.png" alt="The quadrotor floating above a blue checkered floor: dark central box with a green dot on top, two red front arms and two grey back arms, black motors, small red discs on top of each motor and pale blue transparent propeller discs; its shadow shows the X-shaped frame without propellers" width="640"><figcaption>quad_frame.xml at t = 0. Red discs: the four rotor sites; green dot: the imu site. The propellers have <code>castshadow="false"</code>, so the shadow shows only the frame.</figcaption></figure>
+
+<figure><img src="../img/ch02/quad_fpv.png" alt="The view from the drone's camera: a level horizon between the checkered floor and the gradient sky" width="320"><figcaption>The view through the <code>fpv</code> camera, rendered with <code>render_model.py --camera fpv</code>.</figcaption></figure>
+
+<pre data-file="examples/ch02/quad_frame_check.py"><code class="language-python">"""Inspect the finished drone frame: bodies, geoms, sites and where the rotors are (lesson 2.12)."""
+from pathlib import Path
+
+import mujoco
+import numpy as np
+
+np.set_printoptions(precision=3, suppress=True)
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "quad_frame.xml"))
+data = mujoco.MjData(model)
+mujoco.mj_forward(model, data)
+
+print(f"bodies: {model.nbody}  geoms: {model.ngeom}  sites: {model.nsite}  cameras: {model.ncam}")
+print(f"mass of the quad body: {model.body('quad').mass[0]:.3f} kg")
+for i in range(model.nsite):
+    site = model.site(i)
+    print(f"site {site.name:9s} in body frame {site.pos}   in world {data.site_xpos[i]}")</code></pre>
+
+<pre class="output">bodies: 2  geoms: 14  sites: 5  cameras: 1
+mass of the quad body: 1.000 kg
+site imu       in body frame [0.   0.   0.02]   in world [0.   0.   0.32]
+site rotor_fr  in body frame [ 0.106 -0.106  0.03 ]   in world [ 0.106 -0.106  0.33 ]
+site rotor_fl  in body frame [0.106 0.106 0.03 ]   in world [0.106 0.106 0.33 ]
+site rotor_bl  in body frame [-0.106  0.106  0.03 ]   in world [-0.106  0.106  0.33 ]
+site rotor_br  in body frame [-0.106 -0.106  0.03 ]   in world [-0.106 -0.106  0.33 ]</pre>
+
+<p>The frames did their job: the rotor sites, written as "0.15 m along local x" inside frames turned by ±45° and ±135°,
+ended up at (±0.106, ±0.106) in the body frame. The four arms, motors and props are still geoms of the one
+<code>quad</code> body, which weighs exactly the 1.000 kg we designed in lesson 2.7. And
+<code>quad_mass.py</code> from that lesson works on the new file too:</p>
+
+<pre><code class="language-powershell">.venv\Scripts\python.exe examples\ch02\quad_mass.py examples\ch02\quad_frame.xml</code></pre>
+
+<pre class="output">mass           = 1.000 kg
+centre of mass = [-0.     -0.      0.0021] m (in the body frame)
+inertia about x, y, z = [0.00303 0.00349 0.00626] kg m^2</pre>
+
+<p>Details worth noticing in the XML:</p>
+
+<ul>
+<li>The prop class sets <code>contype="0" conaffinity="0"</code> (no collisions, lesson 6.2) and
+<code>castshadow="false"</code>, a geom attribute added in MuJoCo 4.0. Spinning propellers are a blur in reality, so
+they shouldn't cast hard shadows or catch on things.</li>
+<li>The front arms override the class colour with red: an attribute on the element beats the class.</li>
+<li>Open it in the viewer and it drops onto the floor: there's no thrust yet. In chapter 11 a
+<code>&lt;motor&gt;</code> actuator at each rotor site will push along the site's z axis, and the alternating spin
+directions of the rotors will produce the yaw torque. The sites are already pointing the right way.</li>
+</ul>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>Which of these change the simulated motion of a robot:
+adding a site, adding a camera, adding a geom, adding a frame around existing elements (without changing where they end
+up)?</p>
+<details class="solution"><summary>Show Solution</summary><p>Only the geom: it adds mass to its body and it can
+collide. Sites and cameras are massless and never collide. A frame
+is folded away by the compiler; if the final positions are unchanged, the model is identical.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>Add a site called <code>grasp</code> to the
+<code>hand</code> body of <code>arm_defaults.xml</code> (lesson 2.11), between the fingertips. Where should it go?</p>
+<details class="solution"><summary>Show Solution</summary><p>The fingers start at x = 0.02 in the hand frame and each
+finger box extends from 0 to 0.08 along x in its own body, so in the hand frame the fingers span x = 0.02 to 0.10.
+Half-way along them, centred between the two fingers:</p>
+<pre><code class="language-xml">&lt;site name="grasp" pos="0.06 0 0" size="0.01" rgba="1 1 0 1"/&gt;</code></pre>
+<p>Put it directly inside <code>&lt;body name="hand"&gt;</code>, not inside a finger body, so it doesn't move when the
+fingers open and close.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>A student builds a hexacopter by copying the quadrotor and
+adding two more arm frames, using <code>euler="0 0 60"</code> for one of them. Which angles should the six frames use?</p>
+<details class="solution"><summary>Show Solution</summary><p>Six arms are 60° apart: for example 0, 60, 120, 180, 240
+and 300 degrees (or 30, 90, 150, ... if the drone should fly "between" two arms). Thanks to the frames, every arm's
+contents stay identical; only the frame angle changes.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

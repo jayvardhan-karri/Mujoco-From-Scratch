@@ -1,0 +1,328 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="12.3">
+<article class="lesson">
+
+<p>Your Go2 can stand and shrug off a small push. The natural next step is walking. In this lesson you will try the
+simplest possible approach — wiggle the legs with sine waves — and find that it does move the robot forward, which is
+exactly what makes it a trap. Then we look at <em>why</em> walking is hard, how roboticists solved it with
+model-based control, and why most quadrupeds today learn to walk with reinforcement learning instead.</p>
+
+<p>This lesson is mostly ideas and links. It is meant to give you the right mental picture before
+<a href="13-01-rl-in-one-page.html">chapter 13</a>, not to make you a locomotion engineer.</p>
+
+<h2>An open-loop trot</h2>
+
+<p>A <strong>trot</strong> is the gait a dog uses at medium speed: diagonal leg pairs move together. Front-left and
+rear-right swing forward while front-right and rear-left push backward on the ground, then they swap. The simplest way
+to fake that is to make each joint target a sine wave of time and track it with the PD controller from
+<a href="12-02-standing.html">lesson 12.2</a>:</p>
+
+<ul>
+<li>the <strong>thigh</strong> target oscillates around its standing angle, so the foot swings forward and back;</li>
+<li>the <strong>knee</strong> target bends extra only while the foot swings forward (the positive half of a cosine), which
+lifts the foot clear of the ground;</li>
+<li>diagonal legs get the same phase, the other diagonal is shifted by half a cycle (π).</li>
+</ul>
+
+<p>This is called <strong>open-loop</strong> control: the commands depend only on time, never on what the robot is
+actually doing. The program runs the same gait under ten different conditions and reports where the trunk ended up:</p>
+
+<pre data-file="examples/ch12/go2_open_loop_trot.py"><code class="language-python">"""Lesson 12.3: an open-loop trot (sinusoidal joint targets + PD) and how fragile it is."""
+from pathlib import Path
+
+import imageio.v2 as imageio
+import matplotlib.pyplot as plt
+import mujoco
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[2]
+MENAGERIE = ROOT / "third_party" / "mujoco_menagerie"
+OUT = ROOT / "site" / "img" / "ch12"
+KP, KD = 80.0, 4.0
+LEG_PHASE = np.array([0.0, np.pi, np.pi, 0.0])        # FL, FR, RL, RR: diagonal pairs together
+
+
+def load(step_height=0.0, foot_friction=0.8, payload=0.0):
+    """Go2 scene, optionally with a step at x = 1 m, different foot friction or extra mass."""
+    spec = mujoco.MjSpec.from_file(str(MENAGERIE / "unitree_go2" / "scene.xml"))
+    if step_height &gt; 0:
+        spec.worldbody.add_geom(type=mujoco.mjtGeom.mjGEOM_BOX, pos=[1.5, 0, step_height / 2],
+                                size=[0.5, 2.0, step_height / 2], rgba=[0.8, 0.5, 0.3, 1])
+    model = spec.compile()
+    for foot in ("FL", "FR", "RL", "RR"):
+        model.geom(foot).friction[0] = foot_friction
+    model.body("base").mass[0] += payload
+    return model
+
+
+def trot_targets(q_stand, t, freq=2.0, thigh_amp=0.3, knee_lift=0.5):
+    """Joint targets for a trot: thighs swing, knees fold during the forward swing."""
+    q = q_stand.copy()
+    for leg in range(4):
+        phase = 2 * np.pi * freq * t + LEG_PHASE[leg]
+        q[3 * leg + 1] += -thigh_amp * np.sin(phase)                    # thigh swing
+        q[3 * leg + 2] += -knee_lift * max(0.0, np.cos(phase))         # bend knee = lift foot
+    return q
+
+
+def run(seconds=6.0, push=0.0, model_args={}, video=None, **gait):
+    model = load(**model_args)
+    data = mujoco.MjData(model)
+    q_stand = model.key("home").qpos[7:].copy()
+    mujoco.mj_resetDataKeyframe(model, data, model.key("home").id)
+    renderer = mujoco.Renderer(model, 352, 480) if video else None
+    cam = mujoco.MjvCamera()
+    cam.distance, cam.azimuth, cam.elevation = 1.6, 120, -15
+    frames, path, step = [], [], 0
+    while data.time &lt; seconds:
+        t = data.time
+        q_target = q_stand if t &lt; 1.0 else trot_targets(q_stand, t - 1.0, **gait)  # stand 1 s
+        data.ctrl[:] = KP * (q_target - data.qpos[7:]) - KD * data.qvel[6:]
+        data.xfrc_applied[1, 1] = push if 3.0 &lt;= t &lt; 3.1 else 0.0      # sideways shove at t=3 s
+        mujoco.mj_step(model, data)
+        step += 1
+        if step % 20 == 0:
+            path.append(data.qpos[:2].copy())
+            if renderer:
+                cam.lookat[:] = [data.qpos[0], data.qpos[1], 0.2]
+                renderer.update_scene(data, camera=cam)
+                frames.append(renderer.render())
+    if renderer:
+        imageio.mimsave(video, frames, fps=25, quality=6)
+    w, x, y, z = data.qpos[3:7]
+    yaw = np.degrees(np.arctan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z)))
+    upright = 1 - 2 * (x * x + y * y) &gt; 0.5             # body z-axis still points up?
+    return np.array(path), yaw, upright
+
+
+variants = [
+    ("baseline (2 Hz, thigh 0.30)", {}),
+    ("frequency 1.5 Hz", {"freq": 1.5}),
+    ("thigh amplitude 0.45", {"thigh_amp": 0.45}),
+    ("150 N side push", {"push": 150.0}),
+    ("200 N side push", {"push": 200.0}),
+    ("2 cm step at x=1 m", {"model_args": {"step_height": 0.02}}),
+    ("4 cm step at x=1 m", {"model_args": {"step_height": 0.04}}),
+    ("icy floor (friction 0.2)", {"model_args": {"foot_friction": 0.2}}),
+    ("5 kg payload", {"model_args": {"payload": 5.0}}),
+    ("baseline, 20 s", {"seconds": 20.0}),
+]
+print(f"{'variant':28s} {'x [m]':&gt;6s} {'y [m]':&gt;6s} {'yaw':&gt;6s}  upright")
+paths = {}
+for name, kwargs in variants:
+    path, yaw, upright = run(**kwargs)
+    paths[name] = path
+    print(f"{name:28s} {path[-1, 0]:6.2f} {path[-1, 1]:6.2f} {yaw:5.0f}d  {upright}")
+
+fig, ax = plt.subplots(figsize=(7, 4))
+for name in ("baseline, 20 s", "thigh amplitude 0.45", "200 N side push", "4 cm step at x=1 m"):
+    ax.plot(paths[name][:, 0], paths[name][:, 1], label=name)
+ax.axvspan(1.0, 2.0, color="tab:brown", alpha=0.15, label="step (only in the step run)")
+ax.set_xlabel("x [m] (forward)"); ax.set_ylabel("y [m] (sideways)")
+ax.set_ylim(-0.2, 1.0)
+ax.grid(alpha=0.3); ax.legend(fontsize=8, loc="upper right")
+fig.tight_layout()
+fig.savefig(OUT / "go2_trot_paths.png", dpi=110)
+run(video=OUT / "go2_trot.mp4")
+print("saved go2_trot_paths.png and go2_trot.mp4")</code></pre>
+<pre class="output">variant                       x [m]  y [m]    yaw  upright
+baseline (2 Hz, thigh 0.30)    1.63   0.13     4d  True
+frequency 1.5 Hz               1.36   0.16     5d  True
+thigh amplitude 0.45           2.71   0.42     9d  True
+150 N side push                1.54   0.29    12d  True
+200 N side push                0.64   0.68    12d  False
+2 cm step at x=1 m             1.60   0.16     7d  True
+4 cm step at x=1 m             1.09   0.02     7d  True
+icy floor (friction 0.2)       1.51   0.20     7d  True
+5 kg payload                   1.17   0.08     5d  True
+baseline, 20 s                 6.42   0.46     4d  True
+saved go2_trot_paths.png and go2_trot.mp4</pre>
+
+<p>A few things in the code deserve a comment. <code>load()</code> uses <code>MjSpec</code>
+(<a href="07-03-edit-recompile.html">lesson 7.3</a>) to add a step to the scene, and edits the compiled model to change
+foot friction and trunk mass — the same kind of variation we will later use on purpose as <em>domain
+randomization</em>. The robot stands for 1 s before the gait starts. The "upright" check uses the quaternion to compute
+whether the trunk's z-axis still points up.</p>
+
+<video controls width="480" style="max-width:100%" src="../img/ch12/go2_trot.mp4"></video>
+<p><em>Video: the baseline open-loop trot (6 s).</em></p>
+
+<h3>It walks! …sort of</h3>
+
+<p>Surprise: on flat ground the robot actually trots forward, about 0.33 m/s, and survives some changes. This is a
+genuinely useful lesson, because it is how a lot of people get fooled. Look at the trajectories:</p>
+
+<figure><img src="../img/ch12/go2_trot_paths.png" alt="Top-down paths of the robot trunk: the 20-second baseline drifts steadily to the left, the larger amplitude drifts faster, the 200 N push run veers sharply sideways and stops, the 4 cm step run stops at x of about 1.1 m" width="640">
+<figcaption>Top view of the trunk's path for four of the runs.</figcaption></figure>
+
+<ul>
+<li><strong>It drifts.</strong> Over 20 s the baseline gait wanders 0.46 m to the left. Tiny asymmetries (foot slip,
+which foot touches first) add up, and nothing corrects them. There is not even a way to steer.</li>
+<li><strong>It cannot adapt to the ground.</strong> A 2 cm step is fine; a 4 cm step stops the robot dead. In the
+simulation, the front feet climb on, but the rear feet keep stubbing the edge forever — the gait doesn't know it is
+stuck.</li>
+<li><strong>It has no balance.</strong> The 150 N push is survived by luck of timing; the 200 N push knocks it over,
+just as it knocked the standing robot over in lesson 12.2.</li>
+<li><strong>Every number was hand-tuned.</strong> Frequency, amplitudes, phase, gains. Change the payload or the floor
+and performance changes, and the "right" values for walking at 0.3 m/s are wrong for 1 m/s or for turning.</li>
+</ul>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div><p>An open-loop gait is a recording, not
+a controller. It can look convincing on flat ground in simulation, but it has no way to notice — let alone fix —
+anything that differs from the conditions it was tuned in. Everything that follows (MPC, CPGs with feedback, RL
+policies) is about closing the loop: using measurements of the trunk and feet to decide what the legs should do
+next.</p></div>
+
+<h2>Why walking is hard</h2>
+
+<p>Here are the four reasons in plain language. You already met each of them in this course.</p>
+
+<h3>1. Underactuation</h3>
+<p>The trunk's 6 degrees of freedom have no motors (<a href="12-01-unitree-go2.html">lesson 12.1</a>). The <em>only</em>
+way to move or rotate the trunk is through forces at the feet. If you want the trunk to accelerate forward, you need a
+foot on the ground, at the right place, pushing in the right direction.</p>
+
+<h3>2. Contacts are one-sided and limited by friction</h3>
+<p>A foot can push on the ground but never pull. Its sideways force is limited by friction: the contact force must stay
+inside the <strong>friction cone</strong> (<a href="06-03-friction.html">lesson 6.3</a>), or the foot slips. So even the
+forces you <em>can</em> apply to the trunk come with inequality constraints.</p>
+
+<h3>3. Contacts switch on and off</h3>
+<p>Every step, a foot leaves the ground and later hits it again. The robot's equations of motion are different
+depending on which feet are in contact; mathematically it is a <strong>hybrid system</strong>, with sudden impacts at
+touchdown. Smooth-control theory, which assumes one set of smooth equations, does not apply directly.</p>
+
+<h3>4. Balance is dynamic</h3>
+<p>A table with four legs is <strong>statically stable</strong>: its centre of mass is above the area enclosed by its
+feet (the <strong>support polygon</strong>). In a trot only two diagonal feet are on the ground at a time, so the
+support polygon is a thin line, and the centre of mass is almost never exactly above it. The robot is permanently
+falling a little and catching itself with the next step. That is <strong>dynamic stability</strong>, and it only works
+if the next footstep lands in the right place at the right time.</p>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div><p>A quadrotor is also dynamically stable only:
+take away the controller and it flips. The difference is that its actuators (rotors) work all the time and in a smooth,
+predictable way. A legged robot's "actuators" are contacts that come and go. That is why drone hover was a
+PID-sized problem in <a href="11-04-attitude-mixer.html">lesson 11.4</a>, and legged locomotion is not.</p></div>
+
+<h2>The classical toolbox</h2>
+
+<p>Before learning-based methods took over, robots walked (and still walk) with model-based control. You don't need to
+master these now, but you should recognize the names.</p>
+
+<table>
+<tr><th>Approach</th><th>Idea in one sentence</th><th>Where to read</th></tr>
+<tr><td><strong>ZMP</strong> (zero-moment point)</td><td>Plan the motion so the point where the ground reaction
+produces no tipping moment stays inside the support polygon; used by many classic humanoids.</td>
+<td>Vukobratović &amp; Borovac, <a href="https://doi.org/10.1142/S0219843604000083">"Zero-Moment Point — Thirty Five
+Years of Its Life"</a> (2004)</td></tr>
+<tr><td><strong>Raibert heuristics</strong></td><td>Place the next foot ahead of the hip by an amount proportional to
+the current velocity error; a simple feedback rule that makes hopping and trotting robots balance.</td>
+<td>M. Raibert, <em>Legged Robots That Balance</em> (MIT Press, 1986)</td></tr>
+<tr><td><strong>Convex MPC</strong></td><td>Treat the trunk as a single rigid body, and every few tens of
+milliseconds solve a small optimization for the foot forces over the next fraction of a second, subject to friction
+cones; legs in the air follow
+footstep heuristics.</td><td>Di Carlo et al., <a href="https://dspace.mit.edu/handle/1721.1/138000">"Dynamic Locomotion
+in the MIT Cheetah 3 Through Convex Model-Predictive Control"</a> (IROS 2018)</td></tr>
+<tr><td><strong>CPGs</strong> (central pattern generators)</td><td>Coupled oscillators, inspired by animal spinal
+cords, produce the rhythm (like our sine waves) and sensory feedback modulates it.</td>
+<td>Ijspeert, <a href="https://doi.org/10.1016/j.neunet.2008.03.014">"Central pattern generators for locomotion control
+in animals and robots: A review"</a> (2008)</td></tr>
+</table>
+
+<p>These methods work — the MIT Cheetah and Boston Dynamics robots are proof — but they need an accurate model, a lot of
+careful engineering per robot and per behaviour, and they struggle with things that are hard to model, like rough
+terrain, slipping and recovering from falls. The MPC approach is a direct continuation of
+<a href="10-08-control-algorithms-map.html">lesson 10.8</a>'s map of control algorithms.</p>
+
+<h2>Learned policies: where RL comes in</h2>
+
+<p>The alternative that took over around 2020 is to <strong>learn</strong> a controller in simulation with
+reinforcement learning, then run it on the real robot. The recipe looks like this, and every piece of it maps onto
+something you have already done:</p>
+
+<table>
+<tr><th>RL locomotion ingredient</th><th>What it is in MuJoCo terms</th></tr>
+<tr><td>Observation</td><td>trunk orientation and angular velocity (the IMU), joint angles <code>qpos[7:]</code> and
+velocities <code>qvel[6:]</code>, the previous action, and a velocity command ("walk forward at 0.5 m/s")</td></tr>
+<tr><td>Action</td><td>12 joint <em>position targets</em>, sent ~50 times a second to a PD controller exactly like
+yours from lesson 12.2</td></tr>
+<tr><td>Reward</td><td>+ for matching the commanded velocity, − for wasted energy, jerky actions, the trunk tilting,
+feet slipping, falling</td></tr>
+<tr><td>Robustness</td><td>randomize friction, masses, motor strength, pushes and terrain during training — the same
+variations as in the experiment above</td></tr>
+<tr><td>Scale</td><td>thousands of copies of the robot simulated in parallel on a GPU</td></tr>
+</table>
+
+<p>The network ends up doing what the open-loop gait could not: it <em>reacts</em> to what it observes. It steps
+sideways when pushed, lifts its feet higher when it stubs a toe, and walks over terrain nobody hand-tuned it for.</p>
+
+<p>Key papers and projects, in reading order:</p>
+<ul>
+<li>J. Lee et al., <a href="https://arxiv.org/abs/2010.11251">"Learning Quadrupedal Locomotion over Challenging
+Terrain"</a>, Science Robotics, 2020 — ANYmal walking through mud, snow and rubble with a policy trained only in
+simulation.</li>
+<li>N. Rudin, D. Hoeller, P. Reist, M. Hutter, <a href="https://arxiv.org/abs/2109.11978">"Learning to Walk in Minutes
+Using Massively Parallel Deep Reinforcement Learning"</a>, CoRL 2021 — the paper that showed thousands of parallel
+GPU environments make locomotion training a matter of minutes. Its code,
+<a href="https://github.com/leggedrobotics/legged_gym">legged_gym</a>, became a template for many projects; its README
+now points users to its successor in NVIDIA Isaac Lab. The PPO implementation it uses is
+<a href="https://github.com/leggedrobotics/rsl_rl">rsl_rl</a>.</li>
+<li>K. Zakka et al., <a href="https://arxiv.org/abs/2502.08844">"MuJoCo Playground"</a>, 2025 — the MuJoCo-native
+equivalent: GPU-parallel environments for quadrupeds (Unitree Go1, Boston Dynamics Spot), humanoids (Unitree G1,
+Berkeley Humanoid, …), hands and arms, with sim-to-real results. Code:
+<a href="https://github.com/google-deepmind/mujoco_playground">github.com/google-deepmind/mujoco_playground</a>.</li>
+</ul>
+
+<div class="callout mj4"><div class="callout-title">MuJoCo 4 note</div><p>MuJoCo Playground changed a lot in late 2026.
+The current <code>playground</code> package (1.x) is built on MuJoCo Warp and PyTorch and, at the time of writing,
+focuses on manipulation and whole-body humanoid tracking. The original JAX-based locomotion environments from the paper
+(Go1 joystick, getup and handstand, Spot, G1, Berkeley Humanoid, …) live on in the repository's <code>rss2025/</code>
+folder, installable as <code>pip install playground==0.2.0</code>. Many tutorials online refer to that older version.
+<a href="13-05-gpu-sim.html">Lesson 13.5</a> has the details.</p></div>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div><p>The same story played out for drones: in
+2023, an RL policy trained in simulation beat human world champions at FPV drone racing — Kaufmann et al.,
+<a href="https://www.nature.com/articles/s41586-023-06419-4">"Champion-level drone racing using deep reinforcement
+learning"</a>, Nature 2023. In chapter 13 you will train a (much more modest) hover policy for the Skydio X2.</p></div>
+
+<div class="callout ros2"><div class="callout-title">Looking ahead to ROS 2</div><p>On a real robot, a learned
+locomotion policy usually runs as a small node (or inside a <code>ros2_control</code> controller) at 50 Hz: subscribe
+to the IMU and joint states, run the network, publish joint position targets, which a low-level PD loop tracks at a much
+higher rate. That is the same split as <code>data.ctrl = KP*(target - q) - KD*qd</code> running every physics step while
+the targets change more slowly. <a href="13-04-sb3-ppo.html">Lesson 13.4</a> sketches such a node.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>The open-loop trot walked 6.4 m in 20 s on flat ground.
+Name two things it cannot do that a learned policy can, and explain why in one sentence.</p>
+<details class="solution"><summary>Show Solution</summary><p>For example: walk straight or steer (it drifted 0.46 m
+sideways), climb a 4 cm step, recover from a 200 N push, adapt to a payload. The reason is the same for all of them:
+its commands depend only on time, so it has no way of noticing that anything went differently than planned.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>Why is a trotting quadruped not statically stable, while
+a standing one is?</p>
+<details class="solution"><summary>Show Solution</summary><p>Standing on four feet, the support polygon is a
+quadrilateral and the centre of mass sits above it. In a trot only two diagonal feet are on the ground, so the support
+polygon shrinks to a line, and the centre of mass is (almost) never exactly above it — the robot is always starting to
+tip and relies on the next step to catch itself.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>In an RL locomotion setup, the policy usually outputs 12
+joint position targets, not 12 torques. What turns those targets into torques, and which lesson did you write it
+in?</p>
+<details class="solution"><summary>Show Solution</summary><p>A joint PD controller,
+<code>τ = Kp (q_target − q) − Kd q̇</code>, running at a higher rate than the policy — exactly the controller from
+<a href="12-02-standing.html">lesson 12.2</a>.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

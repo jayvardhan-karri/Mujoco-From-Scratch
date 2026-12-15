@@ -1,0 +1,45 @@
+<mujoco model="cup: visual mesh + collision primitives">
+  <compiler meshdir="assets"/>
+
+  <default>
+    <default class="visual">                 <!-- drawn, never collides, no mass -->
+      <geom type="mesh" contype="0" conaffinity="0" group="2" density="0"/>
+    </default>
+    <default class="collision">              <!-- collides, carries the mass, hidden by default -->
+      <geom group="3" rgba="0.2 0.8 0.3 0.6"/>
+    </default>
+  </default>
+
+  <asset>
+    <mesh name="cup" file="cup.stl"/>
+  </asset>
+
+  <worldbody>
+    <light pos="0 -1 3" dir="0 0.3 -1"/>
+    <geom name="floor" type="plane" size="1 1 0.1" rgba="0.8 0.8 0.8 1"/>
+
+    <body name="cup" pos="0 0 0">
+      <freejoint/>
+      <geom class="visual" mesh="cup" rgba="0.9 0.9 0.95 1"/>
+      <geom class="collision" type="cylinder" size="0.08 0.005" pos="0 0 0.005"/>
+      <!-- the wall: 12 thin boxes in a ring (each one is convex) -->
+      <frame euler="0 0 0"><geom class="collision" type="box" size="0.005 0.022 0.06" pos="0.075 0 0.06"/></frame>
+      <frame euler="0 0 30"><geom class="collision" type="box" size="0.005 0.022 0.06" pos="0.075 0 0.06"/></frame>
+      <frame euler="0 0 60"><geom class="collision" type="box" size="0.005 0.022 0.06" pos="0.075 0 0.06"/></frame>
+      <frame euler="0 0 90"><geom class="collision" type="box" size="0.005 0.022 0.06" pos="0.075 0 0.06"/></frame>
+      <frame euler="0 0 120"><geom class="collision" type="box" size="0.005 0.022 0.06" pos="0.075 0 0.06"/></frame>
+      <frame euler="0 0 150"><geom class="collision" type="box" size="0.005 0.022 0.06" pos="0.075 0 0.06"/></frame>
+      <frame euler="0 0 180"><geom class="collision" type="box" size="0.005 0.022 0.06" pos="0.075 0 0.06"/></frame>
+      <frame euler="0 0 210"><geom class="collision" type="box" size="0.005 0.022 0.06" pos="0.075 0 0.06"/></frame>
+      <frame euler="0 0 240"><geom class="collision" type="box" size="0.005 0.022 0.06" pos="0.075 0 0.06"/></frame>
+      <frame euler="0 0 270"><geom class="collision" type="box" size="0.005 0.022 0.06" pos="0.075 0 0.06"/></frame>
+      <frame euler="0 0 300"><geom class="collision" type="box" size="0.005 0.022 0.06" pos="0.075 0 0.06"/></frame>
+      <frame euler="0 0 330"><geom class="collision" type="box" size="0.005 0.022 0.06" pos="0.075 0 0.06"/></frame>
+    </body>
+
+    <body name="ball" pos="0 0 0.4">
+      <freejoint/>
+      <geom type="sphere" size="0.03" rgba="0.9 0.2 0.2 1"/>
+    </body>
+  </worldbody>
+</mujoco>

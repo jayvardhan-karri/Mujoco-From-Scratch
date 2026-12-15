@@ -1,0 +1,413 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="10.6">
+<article class="lesson">
+
+<p>You can now put the hand anywhere. Picking something up adds a new kind of physics: the object is held only by
+friction at a few contact points, and whether it stays in the hand depends on squeeze force, friction coefficients and
+contact settings. Grasping is also where simulations most often disagree with reality, so it's worth understanding what
+MuJoCo does. This lesson takes apart the two grippers you've met — the Panda hand and the Robotiq 2F-85 — and runs
+grasp experiments with numbers you can predict on paper.</p>
+
+<h2>The Panda gripper: one actuator, two fingers</h2>
+
+<p>The Panda hand has two slide joints (<code>finger_joint1</code>, <code>finger_joint2</code>) but only one actuator. Two
+modelling tools from chapter 5 tie them together:</p>
+
+<pre data-file="examples/ch10/gripper_mechanics.py"><code class="language-python">"""How the Menagerie Panda gripper works: one actuator, a tendon and an equality constraint."""
+import mujoco
+
+from panda_utils import load_panda
+
+model, data = load_panda()
+act = model.actuator("actuator8")
+print("actuator8 drives tendon:", model.tendon(act.trnid[0]).name)
+print("  gain", act.gainprm[0].round(5), " bias", act.biasprm[:3], " ctrlrange", act.ctrlrange)
+print("tendon 'split' = 0.5 * finger_joint1 + 0.5 * finger_joint2  (average opening per finger)")
+eq = model.eq(0)
+print("equality:", mujoco.mjtEq(eq.type[0]).name, "between",
+      model.joint(eq.obj1id[0]).name, "and", model.joint(eq.obj2id[0]).name)
+
+print("\nctrl  -&gt; finger1  finger2  width   tendon force")
+for ctrl in [255, 192, 128, 64, 0]:
+    mujoco.mj_resetDataKeyframe(model, data, model.key("home").id)
+    data.ctrl[7] = ctrl
+    for _ in range(1000):                         # 2 s: plenty of time to settle
+        mujoco.mj_step(model, data)
+    f1, f2 = data.qpos[7], data.qpos[8]
+    print(f"{ctrl:4d}  -&gt; {f1 * 1000:6.2f}  {f2 * 1000:6.2f}  {(f1 + f2) * 1000:6.2f} mm"
+          f"  {data.actuator_force[7]:7.3f} N")</code></pre>
+<pre class="output">actuator8 drives tendon: split
+  gain 0.01569  bias [   0. -100.  -10.]  ctrlrange [  0. 255.]
+tendon 'split' = 0.5 * finger_joint1 + 0.5 * finger_joint2  (average opening per finger)
+equality: mjEQ_JOINT between finger_joint1 and finger_joint2
+
+ctrl  -&gt; finger1  finger2  width   tendon force
+ 255  -&gt;  40.00   40.00   80.00 mm    0.000 N
+ 192  -&gt;  30.12   30.12   60.24 mm    0.000 N
+ 128  -&gt;  20.08   20.08   40.16 mm    0.000 N
+  64  -&gt;  10.04   10.04   20.08 mm    0.000 N
+   0  -&gt;   0.00   -0.00    0.00 mm   -0.000 N</pre>
+
+<ul>
+<li>A <strong>fixed tendon</strong> <code>split</code> (<a href="05-06-tendons.html">lesson 5.6</a>) whose "length" is
+0.5·finger1 + 0.5·finger2 — the average finger opening. <code>actuator8</code> acts on this tendon, so its force is split
+equally between the two fingers.</li>
+<li>A <strong>joint equality constraint</strong> (<a href="05-07-equality.html">lesson 5.7</a>) forcing finger1 = finger2, so
+the fingers move symmetrically even when only one touches an object.</li>
+<li><code>actuator8</code> is a position servo on the tendon with kp = 100 N/m and kv = 10, and its control is scaled so that
+0…255 maps to 0…0.04 m per finger. The table confirms it: ctrl 128 → 20 mm per finger, 40 mm total width.</li>
+</ul>
+
+<h3>Predicting the squeeze force</h3>
+
+<p>Because it is a position servo, the gripper's squeeze force comes from its error. Close it (ctrl = 0, target 0 m) on a
+4 cm cube: each finger stops at 0.02 m, so the tendon force is kp × 0.02 = 100 × 0.02 = 2 N, and with the 0.5/0.5 split
+<strong>each finger presses with 1 N</strong>. With friction coefficient μ = 1 and two contacts, friction can hold at most
+μ · 2 · 1 N = 2 N, i.e. an object of 2/9.81 ≈ 0.2 kg. Let's test that prediction with the arm, IK and a helper module.</p>
+
+<h2>A small grasping lab</h2>
+
+<p>The grasp experiments (and the project in lesson <a href="10-07-pick-and-place.html">10.7</a>) share this module. It
+builds a scene with one box called <code>object</code> on the floor, moves the TCP with IK + minimum-jerk joint motion
+(exactly as in lesson 10.3, with the gripper command added), and measures finger contact forces:</p>
+
+<pre data-file="examples/ch10/grasp_lab.py"><code class="language-python">"""Grasping helpers for lessons 10.6 and 10.7.
+
+make_scene(...)   Panda + one free object on the floor (+ optional stronger gripper)
+move_ee(...)      IK + minimum-jerk joint motion of the 'ee' site, with a gripper command
+finger_forces(...) normal contact force between the object and each finger (N)
+is_grasped(...)   True if both fingers touch the object
+"""
+import mujoco
+import numpy as np
+
+from ik import solve_ik
+from panda_utils import panda_spec
+
+DOWN = np.array([0.0, 1.0, 0.0, 0.0])     # gripper pointing down, fingers closing along world y
+OPEN, CLOSED = 255, 0                     # actuator8 commands
+
+
+def set_gripper_stiffness(spec, kp):
+    """Rescale Menagerie's gripper servo (default kp = 100 N/m) to a new stiffness kp."""
+    act = spec.actuator("actuator8")
+    act.gainprm[0] = 0.04 * kp / 255      # so that ctrl 255 still means 'target 0.04 m'
+    act.biasprm[1] = -kp                  # spring
+    act.biasprm[2] = -0.1 * kp            # damper (same ratio as Menagerie: kv = kp / 10)
+
+
+def make_scene(size=(0.02, 0.02, 0.02), pos=(0.5, 0.0), mass=0.1, friction=1.0, torsion=0.005,
+               condim=3, priority=0, gripper_kp=None, elliptic=False, extra=None):
+    """Return (model, data) with the Panda at 'home' and a box called 'object' on the floor."""
+    spec = panda_spec()
+    if gripper_kp is not None:
+        set_gripper_stiffness(spec, gripper_kp)
+    if elliptic:                          # better friction model, as the Robotiq 2F-85 model uses
+        spec.option.cone = mujoco.mjtCone.mjCONE_ELLIPTIC
+        spec.option.impratio = 10
+    body = spec.worldbody.add_body(name="object", pos=[pos[0], pos[1], size[2]])
+    body.add_freejoint(name="object_joint")
+    body.add_geom(name="object_geom", type=mujoco.mjtGeom.mjGEOM_BOX, size=list(size),
+                  mass=mass, friction=[friction, torsion, 0.0001], condim=condim,
+                  priority=priority, rgba=[0.9, 0.2, 0.2, 1])
+    if extra is not None:                 # hook to add more things (used in lesson 10.7)
+        extra(spec)
+    model = spec.compile()
+    data = mujoco.MjData(model)
+    mujoco.mj_resetDataKeyframe(model, data, model.key("home").id)
+    mujoco.mj_forward(model, data)
+    return model, data
+
+
+def move_ee(model, data, pos, grip, duration=1.5, settle=0.5, quat=DOWN, on_step=None):
+    """Move the 'ee' site to pos (IK), along a min-jerk joint path, while commanding the gripper."""
+    q_goal, _ = solve_ik(model, data, "ee", np.asarray(pos, float), quat,
+                         q_posture=model.key("home").qpos[:7])
+    q_start, t0 = data.qpos[:7].copy(), data.time
+    while data.time - t0 &lt; duration + settle:
+        s = min((data.time - t0) / duration, 1.0)
+        data.ctrl[:7] = q_start + (q_goal - q_start) * (10 * s**3 - 15 * s**4 + 6 * s**5)
+        data.ctrl[7] = grip
+        mujoco.mj_step(model, data)
+        if on_step is not None:
+            on_step(model, data)          # e.g. record a video frame or log values
+
+
+def finger_forces(model, data, geom_name="object_geom"):
+    """Sum of contact normal forces between the object and each finger body (N)."""
+    obj = model.geom(geom_name).id
+    forces = {"left_finger": 0.0, "right_finger": 0.0}
+    f6 = np.zeros(6)
+    for i in range(data.ncon):
+        g1, g2 = data.contact[i].geom
+        if obj not in (g1, g2):
+            continue
+        other_body = model.body(model.geom_bodyid[g2 if g1 == obj else g1]).name
+        if other_body in forces:
+            mujoco.mj_contactForce(model, data, i, f6)
+            forces[other_body] += f6[0]   # f6[0] is the normal force
+    return forces
+
+
+def is_grasped(model, data, geom_name="object_geom", min_force=0.1):
+    """A simple grasp check: both fingers press on the object."""
+    f = finger_forces(model, data, geom_name)
+    return f["left_finger"] &gt; min_force and f["right_finger"] &gt; min_force</code></pre>
+
+<p>Three things to notice. <code>set_gripper_stiffness</code> rescales Menagerie's gripper servo to a new kp while keeping the
+0…255 command convention. <code>finger_forces</code> loops over <code>data.contact</code>, keeps contacts that involve the
+object, finds which body the <em>other</em> geom belongs to (<code>model.geom_bodyid</code>) and adds up the normal force from
+<code>mj_contactForce</code> per finger. And <code>is_grasped</code> is the simplest useful grasp detector: both fingers must
+press on the object.</p>
+
+<h2>Experiment 1: how heavy can the object be?</h2>
+
+<pre data-file="examples/ch10/grasp_mass_test.py"><code class="language-python">"""Grasp a 4 cm cube, lift it, and find out how heavy it can be before it slips."""
+import numpy as np
+
+from grasp_lab import CLOSED, OPEN, finger_forces, is_grasped, make_scene, move_ee
+
+for kp in [100, 1000]:                                    # Menagerie default, then 10x stiffer
+    print(f"--- gripper kp = {kp} N/m")
+    for mass in [0.1, 0.2, 0.5, 1.0, 2.0]:
+        model, data = make_scene(mass=mass, gripper_kp=None if kp == 100 else kp)
+        move_ee(model, data, [0.5, 0, 0.15], OPEN)        # above the cube
+        move_ee(model, data, [0.5, 0, 0.02], OPEN)        # fingers around it
+        move_ee(model, data, [0.5, 0, 0.02], CLOSED, duration=0.2, settle=0.8)   # squeeze
+        f = finger_forces(model, data)
+        squeeze = (f["left_finger"] + f["right_finger"]) / 2
+        max_mass = 1.0 * 2 * squeeze / 9.81              # friction mu = 1, two contacts
+        move_ee(model, data, [0.5, 0, 0.25], CLOSED)      # lift 23 cm
+        lifted = data.body("object").xpos[2] &gt; 0.15
+        print(f"mass {mass:3.1f} kg: squeeze {squeeze:5.2f} N/finger -&gt; mu*2N/g = "
+              f"{max_mass:4.2f} kg; lifted: {lifted}, still grasped: {is_grasped(model, data)}")</code></pre>
+<pre class="output">--- gripper kp = 100 N/m
+mass 0.1 kg: squeeze  1.00 N/finger -&gt; mu*2N/g = 0.20 kg; lifted: True, still grasped: True
+mass 0.2 kg: squeeze  1.00 N/finger -&gt; mu*2N/g = 0.20 kg; lifted: False, still grasped: False
+mass 0.5 kg: squeeze  1.00 N/finger -&gt; mu*2N/g = 0.20 kg; lifted: False, still grasped: False
+mass 1.0 kg: squeeze  1.00 N/finger -&gt; mu*2N/g = 0.20 kg; lifted: False, still grasped: False
+mass 2.0 kg: squeeze  1.00 N/finger -&gt; mu*2N/g = 0.20 kg; lifted: False, still grasped: False
+--- gripper kp = 1000 N/m
+mass 0.1 kg: squeeze  9.84 N/finger -&gt; mu*2N/g = 2.01 kg; lifted: True, still grasped: True
+mass 0.2 kg: squeeze  9.90 N/finger -&gt; mu*2N/g = 2.02 kg; lifted: True, still grasped: True
+mass 0.5 kg: squeeze  9.93 N/finger -&gt; mu*2N/g = 2.02 kg; lifted: True, still grasped: True
+mass 1.0 kg: squeeze  9.95 N/finger -&gt; mu*2N/g = 2.03 kg; lifted: True, still grasped: True
+mass 2.0 kg: squeeze  9.95 N/finger -&gt; mu*2N/g = 2.03 kg; lifted: False, still grasped: False</pre>
+
+<p>The simulation agrees with the paper calculation: with Menagerie's gripper each finger squeezes with 1.00 N, a 0.1 kg cube
+lifts, and at 0.2 kg — exactly the predicted limit, with the extra load of accelerating upward — it slips out. With a
+10× stiffer servo (kp = 1000 N/m), the squeeze is 10 N per finger and everything up to 1 kg lifts; 2 kg, right at the new
+2.0 kg limit, does not.</p>
+
+<div class="callout note"><div class="callout-title">Note</div>
+<p>The real Franka Hand is commanded with a <em>grasp force</em> and can squeeze far harder than 1 N. Menagerie's gripper
+servo is soft on purpose, for stable simulation and learning, so the squeeze you get depends on how far the target is
+from the object's width. If your task involves real objects, choose the gripper stiffness (or switch to a force-style
+actuator) to match the force you'd command on hardware — as we do with <code>gripper_kp=1000</code> in lesson 10.7.</p></div>
+
+<h2>Experiment 2: friction — which geom's value counts?</h2>
+
+<p>Lower the cube's friction to 0.2 and it should slip. Does it?</p>
+
+<pre data-file="examples/ch10/grasp_friction.py"><code class="language-python">"""A slippery cube: why setting its friction alone does nothing, and how priority fixes that."""
+from grasp_lab import CLOSED, OPEN, make_scene, move_ee
+
+for friction, priority in [(1.0, 0), (0.2, 0), (0.2, 1)]:
+    model, data = make_scene(mass=0.1, friction=friction, priority=priority)
+    move_ee(model, data, [0.5, 0, 0.15], OPEN)
+    move_ee(model, data, [0.5, 0, 0.02], OPEN)
+    move_ee(model, data, [0.5, 0, 0.02], CLOSED, duration=0.2, settle=0.8)
+    move_ee(model, data, [0.5, 0, 0.25], CLOSED)
+    z = data.body("object").xpos[2]
+    used = data.contact[0].friction[0] if data.ncon else float("nan")
+    print(f"cube friction {friction}, priority {priority}: cube z = {z:.3f} m "
+          f"({'lifted' if z &gt; 0.15 else 'SLIPPED'}); a contact's friction = {used:.2f}")</code></pre>
+<pre class="output">cube friction 1.0, priority 0: cube z = 0.244 m (lifted); a contact's friction = 1.00
+cube friction 0.2, priority 0: cube z = 0.244 m (lifted); a contact's friction = 1.00
+cube friction 0.2, priority 1: cube z = 0.020 m (SLIPPED); a contact's friction = 0.20</pre>
+
+<p>Setting <code>friction=0.2</code> on the cube changed nothing — the contacts still used 1.0. The reason is MuJoCo's rule for
+combining two geoms' parameters (<a href="https://mujoco.readthedocs.io/en/latest/modeling.html#contact-parameters">Contact
+parameters</a>): if both geoms have the same <code>priority</code>, the contact uses the element-wise <strong>maximum</strong>
+of their friction coefficients (the global <code>&lt;option fricmix&gt;</code>, new in 4.1, can change that to the geometric mean
+or minimum). The fingers have friction 1, so 1 wins. Give the cube a higher <code>priority</code> and <em>its</em> friction is
+used; at μ = 0.2 the 1 N squeeze can hold only 0.04 kg, and the 0.1 kg cube slips. (Lesson
+<a href="06-03-friction.html">6.3</a> introduced friction; this is the detail that bites in grasping.)</p>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p>"I made the object slippery and nothing changed" is a classic MuJoCo surprise. Check the contact's actual coefficient in
+<code>data.contact[i].friction</code>, and use <code>priority</code> (or an explicit <code>&lt;pair&gt;</code>) when one geom
+should decide.</p></div>
+
+<h2>Experiment 3: <code>condim</code>, torsion and the friction cone</h2>
+
+<p>Grasp a 24 cm bar 6 cm from its centre and lift it. Gravity now produces a <em>torque</em> about the axis between the
+fingertips, and the bar will swing down unless the contacts can resist twisting. That's what <code>condim</code>
+(<a href="06-03-friction.html">lesson 6.3</a>) controls:</p>
+
+<ul>
+<li><code>condim="3"</code> (default): normal force + 2-D sliding friction. Each contact point resists sliding but not
+twisting.</li>
+<li><code>condim="4"</code>: adds <strong>torsional</strong> friction about the contact normal, with coefficient
+<code>friction[1]</code> (a length in metres: torque capacity = coefficient × normal force).</li>
+<li><code>condim="6"</code>: adds rolling friction too.</li>
+</ul>
+
+<p>A second setting matters as well: the <strong>friction cone</strong>. By default MuJoCo approximates the circular
+cone of Coulomb friction with a pyramid (<code>cone="pyramidal"</code>); <code>cone="elliptic"</code> is the exact cone, and
+<code>impratio</code> &gt; 1 makes friction "stiffer" relative to the normal direction, which reduces slow slipping. The
+Robotiq 2F-85 model asks for <code>cone="elliptic" impratio="10"</code> for exactly this reason.</p>
+
+<pre data-file="examples/ch10/grasp_torsion.py"><code class="language-python">"""Grasp a long bar 6 cm off-centre: does it swing around the fingers? condim and cone matter."""
+from pathlib import Path
+
+import imageio
+import mujoco
+import numpy as np
+
+from grasp_lab import CLOSED, OPEN, make_scene, move_ee
+
+CASES = [  # (condim, torsional friction, elliptic cone + impratio 10)
+    (3, 0.0, False), (4, 0.01, False), (4, 0.03, False), (3, 0.0, True), (4, 0.03, True)]
+
+images = []
+for condim, torsion, elliptic in CASES:
+    model, data = make_scene(size=(0.12, 0.02, 0.02), pos=(0.56, 0.0), mass=0.2,
+                             condim=condim, torsion=torsion, priority=1, elliptic=elliptic,
+                             gripper_kp=1000)
+    move_ee(model, data, [0.5, 0, 0.15], OPEN)
+    move_ee(model, data, [0.5, 0, 0.02], OPEN)                     # 6 cm from the bar's centre
+    move_ee(model, data, [0.5, 0, 0.02], CLOSED, duration=0.2, settle=0.8)
+    move_ee(model, data, [0.5, 0, 0.25], CLOSED)
+    x_axis = data.body("object").xmat.reshape(3, 3)[:, 0]          # the bar's long axis
+    tilt = np.degrees(np.arcsin(abs(x_axis[2])))
+    print(f"condim {condim}, torsion {torsion:4.2f}, "
+          f"{'elliptic ' if elliptic else 'pyramidal'}: bar tilted {tilt:5.1f} deg")
+    if (condim, torsion, elliptic) in (CASES[0], CASES[-1]):     # picture of worst and best
+        cam = mujoco.MjvCamera()
+        cam.lookat[:], cam.distance, cam.azimuth, cam.elevation = [0.55, 0, 0.2], 0.8, 90, -5
+        with mujoco.Renderer(model, height=300, width=320) as renderer:
+            renderer.update_scene(data, camera=cam)
+            images.append(renderer.render())
+imageio.imwrite(Path(__file__).resolve().parents[2] / "site/img/ch10/grasp_torsion.png",
+                np.concatenate(images, axis=1))</code></pre>
+<pre class="output">condim 3, torsion 0.00, pyramidal: bar tilted  32.4 deg
+condim 4, torsion 0.01, pyramidal: bar tilted  31.4 deg
+condim 4, torsion 0.03, pyramidal: bar tilted   6.7 deg
+condim 3, torsion 0.00, elliptic : bar tilted   7.1 deg
+condim 4, torsion 0.03, elliptic : bar tilted   0.0 deg</pre>
+
+<figure><img src="../img/ch10/grasp_torsion.png" alt="Left: the Panda holding a red bar that has swung down about 30 degrees. Right: the bar held level" width="640">
+<figcaption>Left: condim 3, pyramidal cone — the bar pivots in the fingers. Right: condim 4 with torsional friction 0.03
+and an elliptic cone — it stays level.</figcaption></figure>
+
+<p>With the defaults the bar swings down 32°. Torsional friction helps once its coefficient is large enough (0.01 does
+little, 0.03 brings the tilt to 7°), the elliptic cone with impratio 10 alone also brings it to 7°, and both together hold
+the bar perfectly level. Note that even condim 3 resists <em>some</em> twisting: the Panda's fingertip pads are boxes, and
+box contacts produce several contact points spread over the pad, whose sliding friction together create a torque.</p>
+
+<div class="callout best-practice"><div class="callout-title">Best practice</div>
+<p>For grasping simulations: give finger pads and graspable objects <code>condim="4"</code> (or 6) with a few millimetres to
+centimetres of torsional friction, set <code>&lt;option cone="elliptic" impratio="10"/&gt;</code> (or similar), and check slip
+in a test like the ones above before trusting a grasp. The MuJoCo docs' section on
+<a href="https://mujoco.readthedocs.io/en/latest/computation/index.html">computation</a> explains the contact model in
+depth.</p></div>
+
+<h2>The Robotiq 2F-85: a linkage gripper</h2>
+
+<p>The 2F-85 is mechanically richer. Each finger is a four-bar linkage: a driven <em>driver</em> link, a <em>coupler</em>, a
+passive <em>spring link</em> and a <em>follower</em> carrying the pad. The real mechanism is a closed loop, which a kinematic
+tree can't represent, so Menagerie closes each loop with a <code>connect</code> equality constraint (follower ↔ coupler)
+and couples the left and right drivers with a joint equality, plus a <code>split</code> tendon as in the Panda. One actuator
+on that tendon drives everything; note that for the 2F-85 <strong>255 means closed</strong>, the opposite of the Panda.</p>
+
+<pre data-file="examples/ch10/robotiq_grasp.py"><code class="language-python">"""The Robotiq 2F-85: a linkage gripper. Close it on the box that hangs in its scene."""
+from pathlib import Path
+
+import imageio
+import mujoco
+import numpy as np
+
+MENAGERIE = Path(__file__).resolve().parents[2] / "third_party" / "mujoco_menagerie"
+model = mujoco.MjModel.from_xml_path(str(MENAGERIE / "robotiq_2f85" / "scene.xml"))
+data = mujoco.MjData(model)
+print("equality constraints:", [mujoco.mjtEq(t).name for t in model.eq_type])
+print("cone:", mujoco.mjtCone(model.opt.cone).name, " impratio:", model.opt.impratio)
+
+box = model.geom(model.body("object").geomadr[0]).id
+f6 = np.zeros(6)
+for ctrl in [0, 255]:                                  # 0 = open, 255 = closed (opposite of Panda!)
+    data.ctrl[0] = ctrl
+    for _ in range(1500):
+        mujoco.mj_step(model, data)
+    squeeze = {}
+    for i in range(data.ncon):
+        c = data.contact[i]
+        if box in c.geom:
+            other = c.geom[1] if c.geom[0] == box else c.geom[0]
+            mujoco.mj_contactForce(model, data, i, f6)
+            squeeze[model.geom(other).name] = round(float(f6[0]), 2)
+    print(f"ctrl {ctrl:3d}: right_driver {data.joint('right_driver_joint').qpos[0]:.3f} rad, "
+          f"left_driver {data.joint('left_driver_joint').qpos[0]:.3f} rad, "
+          f"tendon force {data.actuator_force[0]:.2f} N, pad forces {squeeze}")
+
+cam = mujoco.MjvCamera()
+cam.lookat[:], cam.distance, cam.azimuth, cam.elevation = [0, 0, 0.12], 0.35, 60, -15
+with mujoco.Renderer(model, height=320, width=320) as renderer:
+    renderer.update_scene(data, camera=cam)
+    imageio.imwrite(Path(__file__).resolve().parents[2] / "site/img/ch10/robotiq_closed.png",
+                    renderer.render())</code></pre>
+<pre class="output">equality constraints: ['mjEQ_CONNECT', 'mjEQ_CONNECT', 'mjEQ_JOINT']
+cone: mjCONE_ELLIPTIC  impratio: 10.0
+ctrl   0: right_driver 0.002 rad, left_driver 0.002 rad, tendon force -0.23 N, pad forces {}
+ctrl 255: right_driver 0.540 rad, left_driver 0.540 rad, tendon force 5.00 N, pad forces {'right_pad1': 6.52, 'right_pad2': 3.98, 'left_pad1': 11.39, 'left_pad2': 1.03}</pre>
+
+<figure><img src="../img/ch10/robotiq_closed.png" alt="The black Robotiq 2F-85 gripper closed on a small green box hanging from a thin red tendon" width="320">
+<figcaption>The 2F-85 closed on the box that hangs in Menagerie's 2F-85 scene.</figcaption></figure>
+
+<p>The actuator saturates at its 5 N force limit, yet each finger presses with 10–12 N in total (summing its two pad boxes): the linkage provides a mechanical
+advantage, so the squeeze force is not simply the actuator force. The pads' four contact forces aren't equal either —
+the box hangs on a string and settles slightly off-centre. Linkage grippers are also <em>adaptive</em>: if the pads touch
+early, the passive joints let the fingers wrap around the object. That's realism the Panda's two sliding fingers can't
+offer, at the price of a more complex, constraint-heavy model.</p>
+
+<div class="callout tip"><div class="callout-title">Tip</div>
+<p>To put the 2F-85 on an arm, attach it at the arm's <code>attachment_site</code> (lesson
+<a href="09-04-robots-in-arena.html">9.4</a>). Its TCP is the site <code>pinch</code>, 14.5 cm from its base: use that as the IK
+target instead of adding your own.</p></div>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>Contacts matter for drones too, mostly at landing: landing-gear geoms with sensible friction and <code>condim</code> decide
+whether a drone slides on touchdown. And if you ever try aerial grasping, everything in this lesson applies — with the
+extra twist that the squeeze force must be small enough not to disturb the flight.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>The Menagerie Panda (kp = 100 N/m) closes on a 6 cm wide box.
+What is the squeeze force per finger, and the heaviest box it can lift with μ = 0.8?</p>
+<details class="solution"><summary>Show Solution</summary><p>Each finger stops at 0.03 m, tendon force 100 × 0.03 = 3 N, 1.5 N per
+finger. Max friction 0.8 × 2 × 1.5 = 2.4 N → about 0.24 kg (minus a margin for accelerations).</p></details></div>
+<div class="question"><p><strong>Question #2</strong></p><p>A finger geom has friction 1.0 and priority 0; the object has
+friction 0.5 and priority 0. Which coefficient does their contact use (default options)? And if the object had priority
+2?</p>
+<details class="solution"><summary>Show Solution</summary><p>1.0 (equal priority → element-wise maximum with the default
+<code>fricmix="max"</code>). With priority 2 the object's 0.5 is used.</p></details></div>
+<div class="question"><p><strong>Question #3</strong></p><p>Why does a grasp check "both fingers touch the object" work better than
+"the object is higher than 5 cm"?</p>
+<details class="solution"><summary>Show Solution</summary><p>It works immediately after closing, before lifting, so a failed grasp
+is detected without lifting; and it doesn't depend on where the object started. (In practice you'd combine both: contacts
+during the grasp, height after the lift.)</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

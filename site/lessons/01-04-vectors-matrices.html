@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="1.4">
+<article class="lesson">
+
+<p>Robotics is written in the language of vectors and matrices: positions and velocities are vectors, orientations
+and inertias are matrices, a Jacobian (chapter 10) is a matrix that maps joint speeds to hand speeds. You don't need a
+linear-algebra course to start, but you do need the handful of operations that appear on almost every page — and you
+need to know how to write them in NumPy. This lesson is that handful. If you want the deeper "why", the free
+<a href="https://www.3blue1brown.com/topics/linear-algebra">Essence of Linear Algebra</a> videos by 3Blue1Brown are an
+excellent companion.</p>
+
+<h2>Vectors</h2>
+
+<p>A 3D <strong>vector</strong> is three numbers (x, y, z) describing something with a direction and a size: a position
+relative to an origin, a velocity, a force. In NumPy it's simply an array of shape <code>(3,)</code>.</p>
+
+<pre data-file="examples/ch01/vectors.py"><code class="language-python">import numpy as np
+
+a = np.array([3.0, 0.0, 4.0])
+b = np.array([0.0, 2.0, 0.0])
+
+print("a + b      =", a + b)
+print("2 * a      =", 2 * a)
+print("|a|        =", np.linalg.norm(a))            # length: sqrt(3^2 + 0^2 + 4^2) = 5
+print("unit a     =", a / np.linalg.norm(a))        # same direction, length 1
+print("a . b      =", np.dot(a, b))                 # 0 -&gt; perpendicular
+print("a @ b      =", a @ b)                        # same as np.dot for two vectors
+
+# Angle between two vectors from the dot product: cos(angle) = a.b / (|a| |b|)
+u = np.array([1.0, 0.0, 0.0])
+v = np.array([1.0, 1.0, 0.0])
+cos_angle = u @ v / (np.linalg.norm(u) * np.linalg.norm(v))
+print(f"angle(u,v) = {np.degrees(np.arccos(cos_angle)):.1f} deg")
+
+# Cross product: perpendicular to both, follows the right-hand rule
+x = np.array([1.0, 0.0, 0.0])
+y = np.array([0.0, 1.0, 0.0])
+print("x cross y  =", np.cross(x, y))               # = z
+
+# Torque = r x F: a 10 N downward force, 0.5 m out along x from a hinge
+r = np.array([0.5, 0.0, 0.0])
+F = np.array([0.0, 0.0, -10.0])
+print("torque     =", np.cross(r, F), "N m")        # 5 N m about +y</code></pre>
+
+<pre class="output">a + b      = [3. 2. 4.]
+2 * a      = [6. 0. 8.]
+|a|        = 5.0
+unit a     = [0.6 0.  0.8]
+a . b      = 0.0
+a @ b      = 0.0
+angle(u,v) = 45.0 deg
+x cross y  = [0. 0. 1.]
+torque     = [-0.  5.  0.] N m</pre>
+
+<h3>Addition and scaling</h3>
+<p>Adding vectors adds their components; multiplying by a number scales the length. Geometrically, <code>a + b</code>
+means "go along <code>a</code>, then along <code>b</code>".</p>
+
+<h3>Length (norm) and unit vectors</h3>
+<p>The length of a vector is <code>np.linalg.norm(v)</code> = √(x² + y² + z²). Dividing a vector by its length gives a
+<strong>unit vector</strong> (length 1) pointing the same way — a pure direction. "Distance between two points" is the
+norm of their difference.</p>
+
+<h3>Dot product</h3>
+<p>The dot product <code>a @ b</code> (or <code>np.dot(a, b)</code>) is a single number: x₁x₂ + y₁y₂ + z₁z₂. Its
+meaning: |a|·|b|·cos(angle between them). So:</p>
+<ul>
+<li>it's zero when the vectors are <strong>perpendicular</strong> (as for <code>a</code> and <code>b</code> above);</li>
+<li>you can get the <strong>angle</strong> between two vectors from it (45° for <code>u</code> and <code>v</code>);</li>
+<li>with a unit vector <code>n</code>, <code>v @ n</code> is the <strong>component</strong> of <code>v</code> along
+<code>n</code> — e.g. how fast a drone climbs is its velocity dotted with the up direction.</li>
+</ul>
+
+<h3>Cross product</h3>
+<p><code>np.cross(a, b)</code> gives a vector <strong>perpendicular to both</strong>, with length |a|·|b|·sin(angle). Its
+direction follows the <strong>right-hand rule</strong>: point your right hand's fingers along <code>a</code>, curl them
+towards <code>b</code>, and your thumb points along <code>a × b</code>. So x × y = z. In physics the cross product
+gives <strong>torque</strong>: a force <code>F</code> applied at offset <code>r</code> from a pivot creates torque
+τ = r × F. In the example, pushing down (−z) 0.5 m out along x creates 5 N·m about +y — the hinge would rotate
+around the y axis. (<code>-0.</code> in the output is just zero with a sign bit; floating-point numbers have one.)</p>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>This is exactly how a quadrotor rolls and pitches: each rotor pushes up with thrust <code>F</code> at an arm offset
+<code>r</code> from the centre, and r × F is a torque. Speed up the rotors on one side and the torques no longer cancel.
+You'll compute this "mixer" in <a href="11-04-attitude-mixer.html">lesson 11.4</a>.</p></div>
+
+<h3>An example with real MuJoCo data</h3>
+
+<pre data-file="examples/ch01/distance_between_bodies.py"><code class="language-python"># Vector maths on real MuJoCo data: how far is the drone from its goal, and in which direction?
+import mujoco
+import numpy as np
+
+XML = """
+&lt;mujoco&gt;
+  &lt;worldbody&gt;
+    &lt;body name="drone" pos="1 2 1.5"&gt;
+      &lt;freejoint/&gt;
+      &lt;geom type="box" size="0.1 0.1 0.02"/&gt;
+    &lt;/body&gt;
+    &lt;body name="goal" pos="4 6 1.5"&gt;
+      &lt;geom type="sphere" size="0.05" contype="0" conaffinity="0"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;
+"""
+model = mujoco.MjModel.from_xml_string(XML)
+data = mujoco.MjData(model)
+mujoco.mj_forward(model, data)
+
+p_drone = data.body("drone").xpos
+p_goal = data.body("goal").xpos
+error = p_goal - p_drone                      # vector from drone to goal
+distance = np.linalg.norm(error)
+direction = error / distance                  # unit vector
+print("error vector :", error)
+print("distance     :", distance, "m")
+print("direction    :", direction)
+print("velocity cmd :", 0.5 * direction, "m/s  (fly at 0.5 m/s towards the goal)")</code></pre>
+
+<pre class="output">error vector : [3. 4. 0.]
+distance     : 5.0 m
+direction    : [0.6 0.8 0. ]
+velocity cmd : [0.3 0.4 0. ] m/s  (fly at 0.5 m/s towards the goal)</pre>
+
+<p>"Error vector, its norm, unit direction, scale by a speed" — that's the core of the simplest possible go-to-goal
+controller, and you'll see the pattern again and again. (The goal's <code>contype="0" conaffinity="0"</code> turns off
+its collisions; lesson <a href="06-02-collision-filtering.html">6.2</a> explains.)</p>
+
+<h2>Matrices</h2>
+
+<p>A <strong>matrix</strong> is a 2D grid of numbers, an array of shape <code>(rows, cols)</code>. The key operation is
+<strong>matrix multiplication</strong>, written <code>@</code> in Python. A 3×3 matrix times a 3-vector gives a new
+3-vector — the matrix <em>transforms</em> the vector (rotates it, scales it, …).</p>
+
+<pre data-file="examples/ch01/matrices.py"><code class="language-python">import numpy as np
+
+A = np.array([[2.0, 0.0, 0.0],
+              [0.0, 3.0, 0.0],
+              [1.0, 0.0, 1.0]])
+x = np.array([1.0, 2.0, 3.0])
+
+print("A @ x =", A @ x)                  # matrix times vector
+print("A.T =\n", A.T)                    # transpose: rows become columns
+print("A @ A.T =\n", A @ A.T)            # matrix times matrix
+print("A * A =\n", A * A)                # NOT matrix multiplication: elementwise!
+
+I = np.eye(3)                            # identity matrix
+print("A @ I == A:", np.allclose(A @ I, A))
+
+# Solving A y = b for y. Prefer solve() over computing the inverse.
+b = np.array([4.0, 9.0, 5.0])
+y = np.linalg.solve(A, b)
+print("solution y =", y, " check A @ y =", A @ y)
+print("inverse  =\n", np.linalg.inv(A))
+print("det(A)   =", np.linalg.det(A))</code></pre>
+
+<pre class="output">A @ x = [2. 6. 4.]
+A.T =
+ [[2. 0. 1.]
+ [0. 3. 0.]
+ [0. 0. 1.]]
+A @ A.T =
+ [[4. 0. 2.]
+ [0. 9. 0.]
+ [2. 0. 2.]]
+A * A =
+ [[4. 0. 0.]
+ [0. 9. 0.]
+ [1. 0. 1.]]
+A @ I == A: True
+solution y = [2. 3. 3.]  check A @ y = [4. 9. 5.]
+inverse  =
+ [[ 0.5         0.          0.        ]
+ [ 0.          0.33333333  0.        ]
+ [-0.5         0.          1.        ]]
+det(A)   = 6.0</pre>
+
+<ul>
+<li><strong><code>A @ x</code></strong>: each output element is the dot product of one row of <code>A</code> with
+<code>x</code>. For matrices, <code>A @ B</code> requires the number of columns of <code>A</code> to equal the rows of
+<code>B</code>; order matters: <code>A @ B</code> is generally not <code>B @ A</code>.</li>
+<li><strong><code>A.T</code></strong>, the transpose, swaps rows and columns. You'll use it constantly with rotation
+matrices, where the transpose is the inverse (<a href="01-05-coordinate-frames.html">lesson 1.5</a>).</li>
+<li><strong><code>np.eye(3)</code></strong> is the identity: multiplying by it changes nothing.</li>
+<li><strong><code>np.linalg.solve(A, b)</code></strong> finds <code>y</code> with <code>A @ y = b</code>. It's faster and
+more accurate than computing <code>np.linalg.inv(A) @ b</code>; use <code>inv</code> only when you really need the
+inverse matrix itself. <code>np.allclose</code> compares arrays with a small tolerance — the safe way to compare floats.</li>
+</ul>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p><code>A * B</code> is <strong>not</strong> matrix multiplication in NumPy: it multiplies element by element (look at
+<code>A * A</code> in the output). This mistake runs without any error and gives wrong results. Use <code>@</code> for
+matrix products. (Very old code uses <code>np.dot(A, B)</code>, which is the same as <code>@</code> for 2D arrays.)</p></div>
+
+<h2>Broadcasting: maths on many vectors at once</h2>
+
+<p>You often have a whole stack of vectors — the positions of all bodies (<code>data.xpos</code>, shape
+<code>(nbody, 3)</code>), a trajectory of positions over time, a cloud of points from a depth camera. NumPy lets you
+combine arrays of different shapes by <strong>broadcasting</strong>: the smaller array is (virtually) repeated to match
+the larger one.</p>
+
+<pre data-file="examples/ch01/broadcasting.py"><code class="language-python">import numpy as np
+
+# Positions of 4 bodies, one (x, y, z) row each: shape (4, 3)
+positions = np.array([[0.0, 0.0, 1.0],
+                      [1.0, 0.0, 0.5],
+                      [0.0, 2.0, 0.2],
+                      [3.0, 4.0, 0.0]])
+target = np.array([0.0, 0.0, 0.0])                    # shape (3,)
+
+offsets = positions - target                          # (4,3) - (3,) -&gt; each row minus target
+distances = np.linalg.norm(offsets, axis=1)           # one length per row -&gt; shape (4,)
+print("distances:", distances)
+
+shifted = positions + np.array([10.0, 0.0, 0.0])      # move every body 10 m along x
+print("shifted x:", shifted[:, 0])
+
+scales = np.array([[1.0], [2.0], [3.0], [4.0]])       # shape (4,1): one number per row
+print("row-scaled:\n", positions * scales)
+
+closest = np.argmin(distances)
+print(f"closest body: index {closest}, at {positions[closest]}")
+
+try:
+    positions + np.array([1.0, 2.0])                  # (4,3) + (2,) -&gt; incompatible
+except ValueError as err:
+    print("ValueError:", err)</code></pre>
+
+<pre class="output">distances: [1.         1.11803399 2.00997512 5.        ]
+shifted x: [10. 11. 10. 13.]
+row-scaled:
+ [[ 0.   0.   1. ]
+ [ 2.   0.   1. ]
+ [ 0.   6.   0.6]
+ [12.  16.   0. ]]
+closest body: index 0, at [0. 0. 1.]
+ValueError: operands could not be broadcast together with shapes (4,3) (2,)</pre>
+
+<p>The rule: compare shapes <em>from the right</em>. Two dimensions are compatible if they are equal or one of them is
+1 (or missing). So:</p>
+<ul>
+<li><code>(4, 3) - (3,)</code> → the <code>(3,)</code> vector is subtracted from every row. ✔</li>
+<li><code>(4, 3) * (4, 1)</code> → each row is multiplied by its own number. ✔</li>
+<li><code>(4, 3) + (2,)</code> → 3 vs 2, neither is 1: <code>ValueError</code>. ✘</li>
+</ul>
+
+<p><code>np.linalg.norm(offsets, axis=1)</code> takes the norm of each <em>row</em> (along axis 1), giving one distance
+per body, and <code>np.argmin</code> finds the closest. No Python loops needed — and for thousands of points, that's
+dramatically faster than a loop.</p>
+
+<div class="callout tip"><div class="callout-title">Tip</div>
+<p>When a broadcasting error appears, print the <code>.shape</code> of both operands. Nine times out of ten you have
+<code>(N,)</code> where you wanted <code>(N, 1)</code>; fix it with <code>x[:, None]</code> or
+<code>x.reshape(-1, 1)</code>.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>A drone's velocity is <code>v = [1, 0, 2]</code> m/s. How
+fast is it climbing, and what is its total speed?</p>
+<details class="solution"><summary>Show Solution</summary><p>Climb rate = <code>v @ [0, 0, 1]</code> = 2 m/s. Speed =
+<code>np.linalg.norm(v)</code> = √5 ≈ 2.236 m/s.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>What is <code>np.cross([0, 1, 0], [1, 0, 0])</code>, and why
+is it not <code>[0, 0, 1]</code>?</p>
+<details class="solution"><summary>Show Solution</summary><p><code>[0, 0, -1]</code>: y × x = −(x × y). Swapping the
+order of a cross product flips its direction (right-hand rule).</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p><code>P</code> has shape <code>(100, 3)</code> (100 points).
+Write one line that gives the height of every point above a floor at z = 0.2, and one that counts points below it.</p>
+<details class="solution"><summary>Show Solution</summary><p><code>h = P[:, 2] - 0.2</code> and
+<code>np.count_nonzero(h &lt; 0)</code>.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

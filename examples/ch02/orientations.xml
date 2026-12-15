@@ -1,0 +1,27 @@
+<mujoco model="five ways to say the same rotation">
+  <!-- Lesson 2.5: every body below (except "none") is rotated 90 degrees about the y axis,
+       written in five different ways. The box's long side is its local z axis. -->
+  <worldbody>
+    <light pos="0 0 3" dir="0 0 -1"/>
+    <geom type="plane" size="1.2 1.2 0.1" rgba="0.85 0.85 0.8 1"/>
+
+    <body name="none" pos="0 -0.75 0.3">
+      <geom name="none" type="box" size="0.04 0.08 0.16" rgba="0.6 0.6 0.6 1"/>
+    </body>
+    <body name="quat" pos="0 -0.45 0.3" quat="0.7071068 0 0.7071068 0">
+      <geom name="quat" type="box" size="0.04 0.08 0.16" rgba="0.9 0.3 0.3 1"/>
+    </body>
+    <body name="euler" pos="0 -0.15 0.3" euler="0 90 0">
+      <geom name="euler" type="box" size="0.04 0.08 0.16" rgba="0.95 0.6 0.2 1"/>
+    </body>
+    <body name="axisangle" pos="0 0.15 0.3" axisangle="0 1 0 90">
+      <geom name="axisangle" type="box" size="0.04 0.08 0.16" rgba="0.9 0.8 0.2 1"/>
+    </body>
+    <body name="xyaxes" pos="0 0.45 0.3" xyaxes="0 0 -1  0 1 0">
+      <geom name="xyaxes" type="box" size="0.04 0.08 0.16" rgba="0.3 0.7 0.4 1"/>
+    </body>
+    <body name="zaxis" pos="0 0.75 0.3" zaxis="1 0 0">
+      <geom name="zaxis" type="box" size="0.04 0.08 0.16" rgba="0.3 0.5 0.9 1"/>
+    </body>
+  </worldbody>
+</mujoco>

@@ -1,0 +1,362 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="9.1">
+<article class="lesson">
+
+<p>Up to now you have built every model yourself: boxes, pendulums, a small arena. That is the right way to learn MJCF,
+but nobody models a seven-joint industrial arm or a quadruped by hand for a weekend project. Getting the joint axes,
+link masses, inertias, actuator gains, collision shapes and meshes of a real robot right is weeks of careful work —
+and a model that is <em>almost</em> right is worse than useless, because it simulates happily while teaching your
+controller the wrong lessons.</p>
+
+<p><strong>MuJoCo Menagerie</strong> solves this. It is a collection of robot models curated by Google DeepMind,
+the same team that develops MuJoCo, and it is what most MuJoCo projects (including the RL frameworks you will meet in
+chapter 13) load when they need a real robot. In this chapter you learn to find your way around it; in
+<a href="10-01-forward-kinematics.html">chapter 10</a> you use its Franka Panda to do real manipulation.</p>
+
+<h2>What makes Menagerie different from "a robot model I found on GitHub"</h2>
+
+<p>Every robot manufacturer publishes a URDF of their robot (the ROS format you met in
+<a href="08-05-urdf.html">lesson 8.5</a>). You could convert one yourself. Menagerie models start from such files too,
+but each one was then hand-tuned for MuJoCo:</p>
+
+<ul>
+<li><strong>MuJoCo-native features.</strong> Default classes (<a href="02-11-defaults.html">lesson 2.11</a>) instead of
+copy-pasted attributes, separate visual and collision geoms (<a href="08-02-collision-visual.html">lesson 8.2</a>),
+sensible <code>armature</code> and <code>damping</code> on joints, and actuators that behave like the real robot's
+controllers.</li>
+<li><strong>Clean collision geometry.</strong> Convex decompositions of meshes or hand-made primitive shapes (for
+example the fingertip pads of the Panda), so contacts are stable.</li>
+<li><strong>Documentation of every change.</strong> Each robot folder has a <code>README.md</code> that lists, step by
+step, how the MJCF was derived from the manufacturer's files, and a <code>CHANGELOG.md</code>.</li>
+<li><strong>Tested.</strong> The repository runs automated checks that every model loads and steps.</li>
+</ul>
+
+<p>Menagerie is honest about quality, too. Its README defines a grading scale — A+ (parameters identified on the real
+robot), A (realistic but not identified), B (stable but some values unrealistic), C (conditionally stable) — and says
+plainly that the grades will be applied once a system-identification toolbox exists. So treat the models as
+<em>excellent starting points</em>, not as digital twins of a specific physical robot.</p>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div>
+<p>A simulator is only as good as the model it simulates. Using a curated model means that when your controller
+fails, the bug is far more likely to be in your controller than in the robot description — which is exactly where you
+want your debugging time to go.</p></div>
+
+<h2>Getting Menagerie</h2>
+
+<p>This course keeps a clone of the repository inside the project, at <code>third_party\mujoco_menagerie</code>. If
+you don't have it yet, clone it with <code>git</code> from the project root:</p>
+
+<pre><code class="language-powershell">git clone https://github.com/google-deepmind/mujoco_menagerie.git third_party\mujoco_menagerie</code></pre>
+
+<p>The repository is large (hundreds of megabytes of meshes), so the first clone takes a while. To update it later:</p>
+
+<pre><code class="language-powershell">git -C third_party\mujoco_menagerie pull</code></pre>
+
+<p>Every example in chapters 9 and 10 finds the clone relative to its own file, so it works no matter which folder
+you run it from:</p>
+
+<pre><code class="language-python">from pathlib import Path
+MENAGERIE = Path(__file__).resolve().parents[2] / "third_party" / "mujoco_menagerie"</code></pre>
+
+<p><code>Path(__file__)</code> is the path of the running script (for example
+<code>examples\ch09\panda_home.py</code>); <code>.resolve()</code> makes it absolute; <code>.parents[2]</code> goes up two
+folders (<code>ch09</code> → <code>examples</code> → project root). The <code>/</code> operator then joins path pieces.</p>
+
+<div class="callout tip"><div class="callout-title">Tip</div>
+<p>There is also an official pip package: <code>pip install mujoco-menagerie</code>. With it you write
+<code>import mujoco_menagerie as mm</code> and then <code>model = mm.load("unitree_go2")</code> (it downloads that one robot
+the first time, into a per-user cache, and compiles its <code>scene.xml</code>), or
+<code>spec = mm.get("unitree_go2").spec()</code> for an editable <code>MjSpec</code>. It is handy for quick experiments and
+Colab notebooks. This course uses the git clone instead, because you can open and read the XML files directly — and in
+this chapter, reading them is the point. The third-party
+<a href="https://github.com/robot-descriptions/robot_descriptions.py">robot_descriptions</a> package also exposes
+Menagerie models.</p></div>
+
+<h2>The folder convention</h2>
+
+<p>Every robot lives in its own folder, and every folder follows the same pattern. Here is the Franka Panda's:</p>
+
+<pre><code class="language-bash">franka_emika_panda/
+├── assets/            meshes (.obj visual pieces, .stl collision shapes)
+├── panda.xml          the robot alone: bodies, joints, actuators, keyframe
+├── scene.xml          includes panda.xml + floor, lights, skybox
+├── hand.xml           the gripper on its own
+├── panda_nohand.xml   the arm without the gripper
+├── mjx_panda.xml      variant tuned for MJX (GPU simulation)
+├── mjx_scene.xml, mjx_single_cube.xml
+├── panda.png          the picture shown in the gallery
+├── README.md, CHANGELOG.md
+└── LICENSE</code></pre>
+
+<ul>
+<li><strong><code>&lt;robot&gt;.xml</code></strong> describes only the robot. It has no floor and (in current versions) no
+lights. You use this file when you want to put the robot into <em>your</em> world — lesson
+<a href="09-04-robots-in-arena.html">9.4</a>.</li>
+<li><strong><code>scene.xml</code></strong> is a tiny file that <code>&lt;include&gt;</code>s the robot file and adds a floor,
+lights and a skybox. Use it to look at the robot or to experiment quickly. Some robots have several scenes
+(<code>shadow_hand</code> has <code>scene_left.xml</code> and <code>scene_right.xml</code>).</li>
+<li><strong>MJX variants</strong> are simplified versions for GPU simulation (<a href="13-05-gpu-sim.html">lesson 13.5</a>):
+fewer collision geoms, tuned solver settings. The naming isn't perfectly uniform — the Go2 has <code>go2_mjx.xml</code>,
+the Panda has <code>mjx_panda.xml</code> — so always look at the folder. Lesson
+<a href="16-02-anatomy-of-mjx-models.html">16.2</a> takes these files apart line by line.</li>
+<li><strong><code>assets/</code></strong> holds the meshes. The robot XML points there with
+<code>&lt;compiler meshdir="assets"/&gt;</code>.</li>
+</ul>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p>Don't edit files inside <code>third_party\mujoco_menagerie</code>. Your changes would be overwritten (or cause merge
+conflicts) the next time you <code>git pull</code>. To change a robot, load it into an <code>MjSpec</code> and edit it in
+code (<a href="07-03-edit-recompile.html">lesson 7.3</a>), or write your own scene file that includes it — both shown in
+lesson <a href="09-04-robots-in-arena.html">9.4</a>.</p></div>
+
+<h2>Licenses: each robot has its own</h2>
+
+<p>The Menagerie repository itself is Apache-2.0, but <em>each robot folder</em> has its own <code>LICENSE</code> file,
+because the models derive from different manufacturers' files. They are all permissive licenses (you may use them in
+research, coursework and commercial projects), but they differ in what you must keep — usually the copyright notice. If
+you ever publish a project that ships a Menagerie model, copy that robot's <code>LICENSE</code> along with it.</p>
+
+<p>The following program checks that the robots this course cares about are present, loads each one, and reads the
+first lines of its <code>LICENSE</code> to classify it:</p>
+
+<pre data-file="examples/ch09/menagerie_overview.py"><code class="language-python">"""Check which Menagerie robots you have, and print their size and license."""
+from pathlib import Path
+
+import mujoco
+
+MENAGERIE = Path(__file__).resolve().parents[2] / "third_party" / "mujoco_menagerie"
+
+ROBOTS = {  # folder -&gt; scene file to load
+    "franka_emika_panda": "scene.xml", "franka_fr3": "scene.xml",
+    "universal_robots_ur5e": "scene.xml", "kinova_gen3": "scene.xml",
+    "kuka_iiwa_14": "scene.xml", "robotiq_2f85": "scene.xml",
+    "shadow_hand": "scene_right.xml", "unitree_go2": "scene.xml",
+    "unitree_g1": "scene.xml", "boston_dynamics_spot": "scene.xml",
+    "skydio_x2": "scene.xml", "bitcraze_crazyflie_2": "scene.xml",
+    "aloha": "scene.xml",
+}
+
+
+def license_name(folder):
+    """Very small license detector: look at the first lines of LICENSE."""
+    text = (folder / "LICENSE").read_text(encoding="utf-8", errors="ignore")[:1500]
+    if "Apache License" in text:
+        return "Apache-2.0"
+    if "MIT License" in text or "Permission is hereby granted" in text:
+        return "MIT"
+    if "Neither the name" in text:  # the clause that BSD-3 adds to BSD-2
+        return "BSD-3-Clause"
+    if "Redistribution and use" in text:
+        return "BSD-2-Clause"
+    return "see LICENSE"
+
+
+print(f"{'folder':24s} {'nq':&gt;3s} {'nv':&gt;3s} {'nu':&gt;3s}  license")
+for name, scene in ROBOTS.items():
+    folder = MENAGERIE / name
+    if not folder.is_dir():
+        print(f"{name:24s} MISSING - update your clone (git pull)")
+        continue
+    model = mujoco.MjModel.from_xml_path(str(folder / scene))
+    xmls = ", ".join(sorted(p.name for p in folder.glob("*.xml")))
+    print(f"{name:24s} {model.nq:3d} {model.nv:3d} {model.nu:3d}  "
+          f"{license_name(folder)}")
+    print(f"    files: {xmls}")</code></pre>
+<pre class="output">folder                    nq  nv  nu  license
+franka_emika_panda         9   9   8  Apache-2.0
+    files: hand.xml, mjx_hand.xml, mjx_panda.xml, mjx_panda_nohand.xml, mjx_scene.xml, mjx_single_cube.xml, panda.xml, panda_nohand.xml, scene.xml
+franka_fr3                 7   7   7  Apache-2.0
+    files: fr3.xml, scene.xml
+universal_robots_ur5e      6   6   6  BSD-3-Clause
+    files: scene.xml, ur5e.xml
+kinova_gen3                7   7   7  BSD-3-Clause
+    files: gen3.xml, scene.xml
+kuka_iiwa_14               7   7   7  BSD-3-Clause
+    files: iiwa14.xml, scene.xml
+robotiq_2f85              15  14   1  BSD-2-Clause
+    files: 2f85.xml, scene.xml
+shadow_hand               31  30  20  Apache-2.0
+    files: keyframes.xml, left_hand.xml, right_hand.xml, scene_left.xml, scene_right.xml
+unitree_go2               19  18  12  BSD-3-Clause
+    files: go2.xml, go2_mjx.xml, scene.xml, scene_mjx.xml
+unitree_g1                36  35  29  BSD-3-Clause
+    files: g1.xml, g1_mjlab.xml, g1_mjx.xml, g1_with_hands.xml, scene.xml, scene_mjx.xml, scene_with_hands.xml
+boston_dynamics_spot      19  18  12  BSD-3-Clause
+    files: scene.xml, scene_arm.xml, spot.xml, spot_arm.xml
+skydio_x2                  7   6   4  Apache-2.0
+    files: scene.xml, x2.xml
+bitcraze_crazyflie_2       7   6   4  MIT
+    files: cf2.xml, scene.xml
+aloha                     16  16  14  BSD-3-Clause
+    files: aloha.xml, filtered_cartesian_actuators.xml, joint_position_actuators.xml, keyframe_ctrl.xml, keyframe_no_act.xml, scene.xml</pre>
+
+<p>A few things to notice:</p>
+<ul>
+<li><code>nq</code> and <code>nv</code> differ when a model has a free joint (7 position numbers but 6 velocities, as you saw
+in <a href="03-03-generalized-coords.html">lesson 3.3</a>): the legged robots and drones float freely, and the
+<code>robotiq_2f85</code> scene contains a free-floating test box.</li>
+<li><code>nu</code> is the number of actuators. The Panda has 8 for 9 joints (both fingers share one actuator — lesson
+<a href="10-06-grippers.html">10.6</a> explains how). The 2F-85 gripper has 8 joints but a single actuator.</li>
+<li>The drones have <code>nu = 4</code>: one thrust actuator per propeller (chapter 11).</li>
+<li>The license detector is deliberately crude; when it matters, read the file. The detected values match the table in
+Menagerie's README.</li>
+</ul>
+
+<h2>A tour of the robots useful to you</h2>
+
+<p>The local clone used for this course contains 72 robot folders. These are the ones this course (and a robotics student interested in drones,
+manipulation and RL) is most likely to use:</p>
+
+<table>
+<tr><th>Kind</th><th>Folder</th><th>What it is</th></tr>
+<tr><td>Arms</td><td><code>franka_emika_panda</code></td><td>7-DoF research arm with parallel gripper — <em>the</em> standard
+manipulation benchmark robot. Used throughout chapter 10.</td></tr>
+<tr><td></td><td><code>franka_fr3</code></td><td>Its successor (Franka Research 3), arm only, with an <code>attachment_site</code>
+for a gripper.</td></tr>
+<tr><td></td><td><code>universal_robots_ur5e</code></td><td>6-DoF industrial cobot, very common in labs and factories.</td></tr>
+<tr><td></td><td><code>kinova_gen3</code></td><td>7-DoF lightweight arm, popular for assistive robotics.</td></tr>
+<tr><td></td><td><code>kuka_iiwa_14</code></td><td>7-DoF torque-sensing industrial arm.</td></tr>
+<tr><td>Gripper</td><td><code>robotiq_2f85</code></td><td>The Robotiq 2F-85 two-finger adaptive gripper, ready to attach to an arm.</td></tr>
+<tr><td>Hand</td><td><code>shadow_hand</code></td><td>24-DoF dexterous hand (left and right versions).</td></tr>
+<tr><td>Bimanual</td><td><code>aloha</code></td><td>Two arms on a table frame (the ALOHA teleoperation setup).</td></tr>
+<tr><td>Legged</td><td><code>unitree_go2</code></td><td>Quadruped; chapter 12 uses it.</td></tr>
+<tr><td></td><td><code>boston_dynamics_spot</code></td><td>Quadruped (also with an arm: <code>spot_arm.xml</code>).</td></tr>
+<tr><td></td><td><code>unitree_g1</code></td><td>Humanoid, with or without hands.</td></tr>
+<tr><td>Drones</td><td><code>skydio_x2</code></td><td>Quadrotor with four thrust actuators.</td></tr>
+<tr><td></td><td><code>bitcraze_crazyflie_2</code></td><td>The 27-gram Crazyflie nano-quadrotor.</td></tr>
+</table>
+
+<p>Here is what most of them look like, each loaded from its <code>scene.xml</code> and reset to its first keyframe:</p>
+
+<figure><img src="../img/ch09/contact_sheet.png" alt="A 4 by 3 grid of rendered robots: Panda, FR3, UR5e, Kinova Gen3, KUKA iiwa, Robotiq 2F-85, Shadow Hand, ALOHA, Go2, G1, Spot, Skydio X2" width="640">
+<figcaption>Twelve Menagerie robots rendered offscreen with <code>mujoco.Renderer</code>.</figcaption></figure>
+
+<p>The program that made this picture is a nice review of chapter 4: it loads each scene, aims a free camera
+(<a href="04-05-viewer-camera-code.html">lesson 4.5</a>) at the box that contains all body origins, renders offscreen
+(<a href="04-06-offscreen-renderer.html">lesson 4.6</a>) and pastes the tiles into one image with Pillow.</p>
+
+<pre data-file="examples/ch09/menagerie_contact_sheet.py"><code class="language-python">"""Render a grid of Menagerie robots into one image (site/img/ch09/contact_sheet.png)."""
+from pathlib import Path
+
+import mujoco
+import numpy as np
+from PIL import Image, ImageDraw
+
+ROOT = Path(__file__).resolve().parents[2]
+MENAGERIE = ROOT / "third_party" / "mujoco_menagerie"
+OUT = ROOT / "site" / "img" / "ch09" / "contact_sheet.png"
+
+# (label, scene file, camera azimuth, zoom factor)
+ROBOTS = [
+    ("franka_emika_panda", "scene.xml", 135, 1.0),
+    ("franka_fr3", "scene.xml", 135, 1.0),
+    ("universal_robots_ur5e", "scene.xml", 135, 1.0),
+    ("kinova_gen3", "scene.xml", 135, 1.0),
+    ("kuka_iiwa_14", "scene.xml", 135, 1.0),
+    ("robotiq_2f85", "scene.xml", 135, 0.6),
+    ("shadow_hand", "scene_right.xml", 160, 0.6),
+    ("aloha", "scene.xml", 90, 0.75),
+    ("unitree_go2", "scene.xml", 135, 1.2),
+    ("unitree_g1", "scene.xml", 150, 1.25),
+    ("boston_dynamics_spot", "scene.xml", 135, 1.0),
+    ("skydio_x2", "scene.xml", 135, 3.0),
+]
+TILE_W, TILE_H, COLS = 240, 200, 4
+
+
+def render_robot(folder, scene, azimuth, zoom):
+    model = mujoco.MjModel.from_xml_path(str(MENAGERIE / folder / scene))
+    data = mujoco.MjData(model)
+    if model.nkey &gt; 0:
+        mujoco.mj_resetDataKeyframe(model, data, 0)  # use the robot's first keyframe
+    mujoco.mj_forward(model, data)
+
+    cam = mujoco.MjvCamera()
+    # Aim the camera at the box that contains all body origins.
+    pts = data.xpos[1:]                       # world positions of all bodies (skip world)
+    center = (pts.min(axis=0) + pts.max(axis=0)) / 2
+    radius = np.linalg.norm(pts - center, axis=1).max() + 0.15
+    cam.lookat[:] = center
+    cam.distance = 2.6 * radius * zoom
+    cam.azimuth, cam.elevation = azimuth, -20
+    with mujoco.Renderer(model, height=TILE_H, width=TILE_W) as renderer:
+        renderer.update_scene(data, camera=cam)
+        return renderer.render()
+
+
+sheet = Image.new("RGB", (COLS * TILE_W, 3 * TILE_H), "white")
+draw = ImageDraw.Draw(sheet)
+for k, (folder, scene, az, zoom) in enumerate(ROBOTS):
+    x, y = (k % COLS) * TILE_W, (k // COLS) * TILE_H
+    sheet.paste(Image.fromarray(render_robot(folder, scene, az, zoom)), (x, y))
+    draw.rectangle([x, y, x + TILE_W, y + 16], fill=(0, 0, 0))
+    draw.text((x + 4, y + 2), folder, fill=(255, 255, 255))
+    print(f"rendered {folder}/{scene}")
+
+sheet = sheet.quantize(colors=256)  # palette PNG: much smaller file
+sheet.save(OUT, optimize=True)
+print("saved", OUT.relative_to(ROOT), f"({OUT.stat().st_size // 1024} KB)")</code></pre>
+
+<p>The only new idea is the automatic framing: <code>data.xpos[1:]</code> is an <code>(nbody-1, 3)</code> array of every
+body's world position (row 0 is the world body, which we skip). Taking the column-wise <code>min</code> and
+<code>max</code> gives the corners of a box around the robot, its middle is the camera target, and the largest distance
+from that middle tells us how far back the camera must stand. The per-robot <code>zoom</code> numbers are hand-tuned —
+a drone has only one body, so the box says nothing about its propellers.</p>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>Both Menagerie drones model each propeller as a <em>force</em> applied at a site, not as a spinning body: there are
+no rotor joints, so <code>nv = 6</code> (the free joint only). That is the standard trick for multirotor simulation,
+and lesson <a href="11-01-quadrotor-modelling.html">11.1</a> explains why it is a good one.
+<a href="11-06-menagerie-drones.html">Lesson 11.6</a> flies both of them.</p></div>
+
+<h2>Looking at one robot interactively</h2>
+
+<p>The fastest way to get a feel for a model is still the interactive viewer (<a href="04-01-interactive-viewer.html">lesson
+4.1</a>). From the project root:</p>
+
+<pre><code class="language-powershell">.venv\Scripts\python.exe -m mujoco.viewer --mjcf=third_party\mujoco_menagerie\franka_emika_panda\scene.xml</code></pre>
+
+<p>Open the <em>Control</em> panel on the right and drag the actuator sliders: the Panda's sliders are labelled
+<code>actuator1</code>…<code>actuator8</code> and move the joints to angles, not torques. In the left panel, the
+<em>Group enable</em> section lets you switch on geom group 3 to see the collision shapes that hide under the pretty
+meshes, and the <em>Simulation</em> section has a <em>Key</em> slider and a <em>Load key</em> button to jump to the
+<code>home</code> keyframe. Lesson <a href="09-02-exploring-a-robot.html">9.2</a>
+shows how to get all this information from code instead of by clicking.</p>
+
+<div class="callout ros2"><div class="callout-title">Looking ahead to ROS 2</div>
+<p>In ROS, robot descriptions come as URDF packages (for example <code>franka_description</code>). Menagerie's README for
+each robot links the exact URDF it was derived from, so you can keep your ROS and MuJoCo descriptions consistent —
+the topic of <a href="14-04-urdf-mjcf.html">lesson 14.4</a>.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>You want to put a UR5e on your own table. Which file do you
+load: <code>ur5e.xml</code> or <code>scene.xml</code>? Why?</p>
+<details class="solution"><summary>Show Solution</summary><p><code>ur5e.xml</code>. It contains only the robot.
+<code>scene.xml</code> adds Menagerie's own floor, lights and skybox, which would clash with (or duplicate) the ones in
+your arena.</p></details></div>
+<div class="question"><p><strong>Question #2</strong></p><p>Why does the Skydio X2 report <code>nq = 7</code> but
+<code>nv = 6</code>?</p>
+<details class="solution"><summary>Show Solution</summary><p>Its only joint is a free joint: 3 position + 4 quaternion
+numbers in <code>qpos</code>, but 3 linear + 3 angular velocities in <code>qvel</code>.</p></details></div>
+<div class="question"><p><strong>Question #3</strong></p><p>A friend fixed a bug in the Panda by editing
+<code>third_party\mujoco_menagerie\franka_emika_panda\panda.xml</code>. What will go wrong, and what should they do
+instead?</p>
+<details class="solution"><summary>Show Solution</summary><p>The next <code>git pull</code> either fails with a conflict
+or the fix gets mixed with upstream changes, and nobody else on the project has the fix. Instead, load the file into an
+<code>MjSpec</code> and change it in code, or include it from their own XML and override things there (lesson 9.4). If
+it is a genuine bug, report it upstream on GitHub.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

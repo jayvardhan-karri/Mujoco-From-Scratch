@@ -1,0 +1,350 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="8.6">
+<article class="lesson">
+
+<p>Time to put chapters 7 and 8 together. In this project you build a <strong>reusable test arena</strong>: a walled
+6 m × 6 m room with a textured floor, a ramp and platform, obstacles, a movable ball, a goal marker, lights and
+cameras — plus a Python helper, <code>make_arena()</code>, that drops <em>any</em> robot spec into it and can sprinkle
+random obstacles. You'll test it with the home-made rover from <a href="08-04-include.html">lesson 8.4</a>, and in
+<a href="09-04-robots-in-arena.html">lesson 9.4</a> you'll put Menagerie robots into the very same arena.</p>
+
+<h2>The design</h2>
+
+<p>Three decisions shape the project. Each comes from an earlier lesson:</p>
+<ol>
+<li><strong>The arena is a hand-written XML file</strong> with its own <code>assets/</code> folder. A human designs it
+once, so XML is the right tool (<a href="07-01-why-mjspec.html">lesson 7.1</a>). It contains <em>no robot</em> — like a
+Menagerie scene without the include.</li>
+<li><strong>Robots are attached, not included.</strong> Each robot is loaded from its own file (or built in code) as a
+separate spec and attached to a frame, so asset paths stay correct and names get a prefix
+(<a href="07-04-attach.html">lesson 7.4</a>, <a href="08-04-include.html">lesson 8.4</a>).</li>
+<li><strong>Randomness lives in Python.</strong> Random obstacles are added with a seeded generator and rejection
+sampling (<a href="07-05-procedural-worlds.html">lesson 7.5</a>), so every random arena can be rebuilt exactly.</li>
+</ol>
+
+<pre data-label="folder layout"><code class="language-bash">examples/ch08/
+├── arena/
+│   ├── arena.xml               (the arena)
+│   ├── make_arena_assets.py    (makes the two asset files below)
+│   └── assets/
+│       ├── floor.png           (floor tile texture, 1 tile = 1 m)
+│       └── ramp.obj            (ramp mesh)
+├── make_arena.py               (the make_arena() helper)
+└── arena_demo.py               (rover + arena demo)</code></pre>
+
+<h2>Step 1: the assets</h2>
+
+<p>The floor texture is a 256×256 image that the material repeats once per metre, with dark lines at its border and
+fainter ones through the middle. That gives the floor a <strong>1 m grid with 0.5 m sub-lines</strong>, which makes it
+easy to judge distances in pictures and videos. The ramp is a wedge mesh written as OBJ text, like in
+<a href="08-01-meshes.html">lesson 8.1</a>:</p>
+
+<pre data-file="examples/ch08/arena/make_arena_assets.py"><code class="language-python">"""Create the arena's asset files: a floor tile texture (PNG) and a ramp mesh (OBJ)."""
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+ASSETS = Path(__file__).parent / "assets"
+ASSETS.mkdir(exist_ok=True)
+
+# Floor tile: 256 x 256 pixels = 1 m x 1 m (the material repeats it once per metre),
+# light concrete-like noise with a dark border, so the floor shows a 1 m grid.
+rng = np.random.default_rng(0)
+tile = 180 + 12 * rng.standard_normal((256, 256))
+tile[:4, :] = tile[-4:, :] = tile[:, :4] = tile[:, -4:] = 90        # grid lines
+tile[126:130, :] = tile[:, 126:130] = 140                            # fainter 0.5 m lines
+rgb = np.stack([tile, tile * 1.02, tile * 1.06], axis=-1)            # a slightly cool grey
+Image.fromarray(np.clip(rgb, 0, 255).astype(np.uint8)).save(ASSETS / "floor.png")
+
+# Ramp: a wedge 1 m long (x), 1 m wide (y), 0.25 m high, rising towards +x
+ramp = """v 0 -0.5 0
+v 1 -0.5 0
+v 1 -0.5 0.25
+v 0  0.5 0
+v 1  0.5 0
+v 1  0.5 0.25
+f 1 2 3
+f 4 6 5
+f 1 4 5 2
+f 2 5 6 3
+f 1 3 6 4
+"""
+(ASSETS / "ramp.obj").write_text(ramp)
+print("wrote", sorted(p.name for p in ASSETS.iterdir()))</code></pre>
+<pre class="output">wrote ['floor.png', 'ramp.obj']</pre>
+
+<h2>Step 2: the arena file</h2>
+
+<pre data-file="examples/ch08/arena/arena.xml"><code class="language-xml">&lt;mujoco model="arena"&gt;
+  &lt;!-- A reusable 6 m x 6 m test arena. It contains no robot: robots are attached in code
+       (see make_arena.py). All paths are relative to this file. --&gt;
+  &lt;compiler assetdir="assets"/&gt;
+
+  &lt;visual&gt;
+    &lt;headlight ambient="0.25 0.25 0.25" diffuse="0.4 0.4 0.4" specular="0 0 0"/&gt;
+    &lt;global offwidth="1280" offheight="960"/&gt;
+    &lt;quality shadowsize="4096"/&gt;
+  &lt;/visual&gt;
+
+  &lt;default&gt;
+    &lt;default class="wall"&gt;
+      &lt;geom type="box" material="wall" group="0"/&gt;
+    &lt;/default&gt;
+    &lt;default class="obstacle"&gt;
+      &lt;geom material="obstacle" friction="0.8"/&gt;
+    &lt;/default&gt;
+  &lt;/default&gt;
+
+  &lt;asset&gt;
+    &lt;texture name="sky" type="skybox" builtin="gradient" rgb1="0.55 0.7 0.9" rgb2="0.15 0.2 0.3"
+             width="512" height="512"/&gt;
+    &lt;texture name="floor" type="2d" file="floor.png"/&gt;
+    &lt;material name="floor" texture="floor" texuniform="true" texrepeat="1 1" reflectance="0.05"/&gt;
+    &lt;material name="wall" rgba="0.85 0.82 0.75 1"/&gt;
+    &lt;material name="obstacle" rgba="0.8 0.35 0.2 1"/&gt;
+    &lt;material name="ramp" rgba="0.3 0.55 0.75 1"/&gt;
+    &lt;material name="goal" rgba="0.2 0.8 0.3 0.6"/&gt;
+    &lt;mesh name="ramp" file="ramp.obj"/&gt;
+  &lt;/asset&gt;
+
+  &lt;worldbody&gt;
+    &lt;light name="sun" pos="0 0 6" dir="0.2 0.3 -1" type="directional" diffuse="0.6 0.6 0.6"/&gt;
+    &lt;light name="spot" pos="-2.5 -2.5 3" dir="1 1 -1" diffuse="0.3 0.3 0.3" castshadow="false"/&gt;
+
+    &lt;camera name="overview" pos="0 -6.2 5.0" xyaxes="1 0 0 0 0.63 0.78"/&gt;
+    &lt;camera name="top" pos="0 0 8.5" xyaxes="1 0 0 0 1 0"/&gt;
+
+    &lt;geom name="floor" type="plane" size="3 3 0.1" material="floor"/&gt;
+
+    &lt;!-- walls: 0.1 m thick, 0.4 m high --&gt;
+    &lt;geom name="wall_north" class="wall" pos="0 3.05 0.2" size="3.1 0.05 0.2"/&gt;
+    &lt;geom name="wall_south" class="wall" pos="0 -3.05 0.2" size="3.1 0.05 0.2"/&gt;
+    &lt;geom name="wall_east" class="wall" pos="3.05 0 0.2" size="0.05 3.0 0.2"/&gt;
+    &lt;geom name="wall_west" class="wall" pos="-3.05 0 0.2" size="0.05 3.0 0.2"/&gt;
+
+    &lt;!-- a ramp up to a platform, and a ramp back down --&gt;
+    &lt;geom name="ramp_up" type="mesh" mesh="ramp" material="ramp" pos="-0.8 1.6 0"/&gt;
+    &lt;geom name="platform" type="box" material="ramp" pos="0.6 1.6 0.125" size="0.4 0.5 0.125"/&gt;
+    &lt;geom name="ramp_down" type="mesh" mesh="ramp" material="ramp" pos="2.0 1.6 0" euler="0 0 180"/&gt;
+
+    &lt;!-- static obstacles --&gt;
+    &lt;geom name="crate1" class="obstacle" type="box" pos="-1.8 0.4 0.2" size="0.2 0.2 0.2"/&gt;
+    &lt;geom name="crate2" class="obstacle" type="box" pos="-1.0 -1.8 0.15" size="0.3 0.15 0.15" euler="0 0 30"/&gt;
+    &lt;geom name="pillar1" class="obstacle" type="cylinder" pos="1.2 -1.0 0.3" size="0.12 0.3"/&gt;
+    &lt;geom name="pillar2" class="obstacle" type="cylinder" pos="2.0 -2.0 0.3" size="0.12 0.3"/&gt;
+    &lt;geom name="bump" class="obstacle" type="capsule" fromto="-2.5 0 0 -1.5 0 0" size="0.04"/&gt;
+
+    &lt;!-- a goal marker you can see but not hit --&gt;
+    &lt;site name="goal" pos="2.3 -0.6 0.005" type="cylinder" size="0.3 0.005" material="goal"/&gt;
+
+    &lt;!-- a movable ball to push around --&gt;
+    &lt;body name="ball" pos="0 -1.0 0.15"&gt;
+      &lt;freejoint/&gt;
+      &lt;geom type="sphere" size="0.15" rgba="0.95 0.85 0.2 1" mass="0.3"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;</code></pre>
+
+<p>Things worth noticing:</p>
+<ul>
+<li><code>&lt;compiler assetdir="assets"/&gt;</code> points both mesh and texture lookups at the arena's own folder.
+Because the arena is loaded with <code>MjSpec.from_file</code>, this is resolved relative to <code>arena.xml</code>, whatever folder
+you run Python from.</li>
+<li><code>texuniform="true" texrepeat="1 1"</code> means "one texture copy per metre" regardless of the floor's size.</li>
+<li><code>&lt;visual&gt;&lt;global offwidth="1280" offheight="960"/&gt;</code> raises the offscreen buffer so you can render
+bigger images than the default 640×480 (<a href="04-06-offscreen-renderer.html">lesson 4.6</a>), and a larger
+<code>shadowsize</code> makes shadows crisper.</li>
+<li>Two <strong>default classes</strong> (<code>wall</code>, <code>obstacle</code>) keep the geoms short.</li>
+<li>All static scenery is geoms of the world body. Only the ball is a body with a free joint, so it can be pushed around.</li>
+<li>The <strong>goal</strong> is a <em>site</em>, not a geom: sites are drawn but never collide (lesson 2.12), which is exactly
+what a target marker should do. Controllers can read its position with <code>data.site("goal").xpos</code>.</li>
+<li>Two fixed cameras, <code>overview</code> and <code>top</code>, give the same views every time — useful for comparing runs.</li>
+</ul>
+
+<h2>Step 3: the <code>make_arena()</code> helper</h2>
+
+<pre data-file="examples/ch08/make_arena.py"><code class="language-python">"""make_arena(): load the reusable arena and attach any robot spec to it (lesson 8.6)."""
+from pathlib import Path
+
+import mujoco
+import numpy as np
+
+ARENA_XML = Path(__file__).parent / "arena" / "arena.xml"
+
+
+def add_random_boxes(arena, n, seed, keep_out, min_dist=0.7):
+    """Add n static boxes at random free spots. keep_out: list of (x, y, radius) circles to avoid."""
+    rng = np.random.default_rng(seed)
+    # avoid the arena's own obstacles too: look them up in the spec by name
+    for geom in arena.geoms:
+        if geom.name.startswith(("crate", "pillar")):
+            keep_out.append((geom.pos[0], geom.pos[1], 0.6))
+    placed = []
+    for _ in range(2000):                       # rejection sampling, as in lesson 7.5
+        if len(placed) == n:
+            break
+        x, y = rng.uniform(-2.6, 2.6), rng.uniform(-2.6, 0.9)   # stay off the ramp strip (y &gt; 1)
+        if any(np.hypot(x - kx, y - ky) &lt; r for kx, ky, r in keep_out):
+            continue
+        if any(np.hypot(x - px, y - py) &lt; min_dist for px, py in placed):
+            continue
+        placed.append((x, y))
+        size = rng.uniform(0.08, 0.2)
+        arena.worldbody.add_geom(name=f"random_box{len(placed)}", type=mujoco.mjtGeom.mjGEOM_BOX,
+                                 pos=[x, y, size], size=[size, size, size],
+                                 euler=[0, 0, rng.uniform(0, 90)], material="obstacle")
+    return placed
+
+
+def make_arena(robot=None, prefix="robot/", pos=(0.0, 0.0, 0.0), yaw=0.0,
+               n_random_boxes=0, seed=None):
+    """Return an MjSpec of the arena, with `robot` (an MjSpec) attached at pos/yaw (degrees)."""
+    arena = mujoco.MjSpec.from_file(str(ARENA_XML))
+    if n_random_boxes:
+        goal = arena.site("goal").pos
+        keep_out = [(pos[0], pos[1], 0.8), (goal[0], goal[1], 0.6)]
+        add_random_boxes(arena, n_random_boxes, seed, keep_out)
+    if robot is not None:
+        frame = arena.worldbody.add_frame(pos=list(pos), euler=[0, 0, yaw])
+        arena.attach(robot, prefix=prefix, frame=frame)
+    return arena</code></pre>
+
+<p>The helper does three things: loads a <em>fresh</em> arena spec on every call (so calls never interfere with each
+other), optionally adds random boxes, and attaches the robot at a frame with the requested position and heading.
+Some details:</p>
+<ul>
+<li><code>add_random_boxes</code> avoids keep-out circles around the robot's start, the goal, and the arena's own crates
+and pillars. It finds those by looping over <code>arena.geoms</code> and checking names — a nice use of spec lookups
+(<a href="07-03-edit-recompile.html">lesson 7.3</a>). It also stays out of the ramp strip (<i>y</i> &gt; 1 m).</li>
+<li>Box sizes and rotations are random too; <code>pos</code> z equals the half-size so each box rests on the floor.</li>
+<li><code>yaw</code> is in degrees, because <code>euler</code> in a spec is in degrees by default
+(<a href="07-02-mjspec-basics.html">lesson 7.2</a>).</li>
+<li>The robot can be <em>any</em> spec: loaded from MJCF, converted from URDF (lesson 8.5), or built in code. It may
+have a free joint (a mobile robot, a drone) or none (a fixed arm bolted to the floor at <code>pos</code>).</li>
+</ul>
+
+<h2>Step 4: a robot in the arena</h2>
+
+<p>The test robot is the rover from lesson 8.4. Before attaching it, we give it one extra element — a camera that
+follows it (<code>mode=mjCAMLIGHT_TRACKCOM</code> keeps its position relative to the rover but not its rotation; lesson
+4.4). Adding things to a robot spec before attaching is a common pattern: sensors, cameras or markers that only this
+experiment needs, without touching the robot's file.</p>
+
+<pre data-file="examples/ch08/arena_demo.py"><code class="language-python">"""Put the home-made rover (lesson 8.4) into the arena and drive it over the ramp."""
+from pathlib import Path
+
+import mujoco
+from PIL import Image
+from make_arena import make_arena
+from snapshot import IMG_DIR
+
+ROVER_XML = Path(__file__).parent / "include_demo" / "rover" / "rover.xml"
+
+rover = mujoco.MjSpec.from_file(str(ROVER_XML))
+rover.body("rover").add_camera(name="chase", pos=[-0.9, 0, 0.45], xyaxes=[0, -1, 0, 0.4, 0, 1],
+                               mode=mujoco.mjtCamLight.mjCAMLIGHT_TRACKCOM)
+arena = make_arena(rover, prefix="rover/", pos=(-2.2, 1.6, 0), yaw=0, n_random_boxes=6, seed=3)
+
+model = arena.compile()
+data = mujoco.MjData(model)
+print(f"{model.nbody} bodies, {model.ngeom} geoms, {model.nu} actuators, cameras:",
+      [model.camera(i).name for i in range(model.ncam)])
+
+
+def save_view(camera, filename):
+    with mujoco.Renderer(model, height=480, width=640) as renderer:
+        renderer.update_scene(data, camera=camera)
+        Image.fromarray(renderer.render()).save(IMG_DIR / "ch08" / filename)
+
+
+data.ctrl[:] = [12, 12]                                  # both wheels: drive straight ahead
+for t in [1, 2, 3, 4, 5, 6, 7]:
+    while data.time &lt; t:
+        mujoco.mj_step(model, data)
+    x, y, z = data.body("rover/rover").xpos
+    print(f"t={t} s  x={x:+.2f}  y={y:+.2f}  z={z:.3f}")
+    if t == 3:
+        save_view("overview", "arena_overview.png")
+        save_view("rover/chase", "arena_chase.png")
+save_view("top", "arena_top.png")</code></pre>
+<pre class="output">5 bodies, 25 geoms, 2 actuators, cameras: ['overview', 'top', 'rover/chase']
+t=1 s  x=-1.59  y=+1.60  z=0.070
+t=2 s  x=-0.91  y=+1.60  z=0.070
+t=3 s  x=-0.31  y=+1.60  z=0.194
+t=4 s  x=+0.32  y=+1.60  z=0.320
+t=5 s  x=+0.99  y=+1.60  z=0.315
+t=6 s  x=+1.71  y=+1.60  z=0.145
+t=7 s  x=+2.37  y=+1.60  z=0.070</pre>
+
+<figure><img src="../img/ch08/arena_overview.png" alt="Overview of a walled arena with a grid floor, a blue ramp and platform, orange crates and pillars, a yellow ball, a green goal disc, and a small rover on the ramp" width="640">
+<figcaption>The <code>overview</code> camera at t = 3 s: the rover is climbing the ramp. The six smaller orange boxes are the random ones (seed 3).</figcaption></figure>
+
+<div style="display:flex; flex-wrap:wrap; gap:1em">
+<figure><img src="../img/ch08/arena_chase.png" alt="View from behind the orange rover as it drives up the blue ramp" width="320">
+<figcaption>The rover's own <code>rover/chase</code> camera at t = 3 s.</figcaption></figure>
+<figure><img src="../img/ch08/arena_top.png" alt="Top view of the arena with the rover near the east wall after crossing the platform" width="320">
+<figcaption>The <code>top</code> camera at t = 7 s: the rover has crossed the platform.</figcaption></figure>
+</div>
+
+<p>The printed trace tells the story: the rover drives along <i>y</i> = 1.6 at about 0.65 m/s, climbs the ramp between
+<i>t</i> = 2 and 4 s (its centre rises from 0.07 m to 0.32 m: the 0.25 m platform plus its own height), crosses the
+platform, and rolls down the far side. The rover came from a different folder with its own mesh, and the arena has its
+own assets; attaching kept both sets of paths right, and every rover name now starts with <code>rover/</code>.</p>
+
+<div class="callout best-practice"><div class="callout-title">Best practice</div>
+<p>Separate <strong>world</strong>, <strong>robot</strong> and <strong>experiment</strong>. The world file knows nothing
+about robots, the robot file knows nothing about worlds, and a short Python script (the experiment) decides which robot
+goes where, what is randomised, and which cameras and sensors are added. You can then test any robot in any world, and
+an RL environment's <code>reset()</code> is just a call to <code>make_arena(..., seed=episode_seed)</code> followed by
+<code>compile()</code>.</p></div>
+
+<div class="callout tip"><div class="callout-title">Tip</div>
+<p>To look around interactively, save the assembled world with <code>arena.to_file("arena_with_rover.xml")</code> and open it
+with <code>python -m mujoco.viewer --mjcf=arena_with_rover.xml</code>, or pass the compiled model to
+<code>mujoco.viewer.launch(model)</code>. The arena is drawn with the same lights and cameras; in the viewer you can switch to
+the <code>overview</code>, <code>top</code> or <code>rover/chase</code> camera from the left panel.</p></div>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>The arena works for drones too: attach your quadrotor from <a href="11-02-build-quadrotor.html">lesson 11.2</a> with
+<code>pos=(0, 0, 1)</code> and it starts hovering height above the floor. The walls keep a misbehaving controller from
+flying off to infinity, the goal site is a natural waypoint, and <code>n_random_boxes</code> turns the room into a
+cluttered indoor course. For outdoor flying, combine the same <code>make_...</code> pattern with the forest from lesson 7.5
+— that's the plan for <a href="11-09-obstacle-course.html">lesson 11.9</a>.</p></div>
+
+<h2>Ideas for extending the arena</h2>
+<ul>
+<li>A <code>floor="hfield"</code> option that swaps the flat floor for the rough terrain of <a href="08-03-heightfields.html">lesson 8.3</a>.</li>
+<li>A <code>goal=(x, y)</code> argument that moves the goal site (it's in the spec: <code>arena.site("goal").pos = ...</code>).</li>
+<li>Randomised friction of the floor and ramp for domain randomisation (lesson 7.3).</li>
+<li>Several robots: call <code>attach</code> several times with different prefixes (that's exercise 2 of the chapter quiz).</li>
+</ul>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>Why does <code>make_arena</code> call
+<code>MjSpec.from_file</code> every time instead of loading the arena once and reusing the spec?</p>
+<details class="solution"><summary>Show Solution</summary><p>Attaching moves the robot into the arena spec and adding
+random boxes changes it. Reusing one spec would pile up robots and boxes from earlier calls (and attaching a second robot
+with the same prefix would clash). A fresh load is cheap and keeps calls independent. (<code>base.copy()</code> of a
+spec loaded once would work too.)</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>The goal is a <code>site</code>. What would change if it were
+a cylinder <code>geom</code> with default settings?</p>
+<details class="solution"><summary>Show Solution</summary><p>A default geom collides: the robot would bump into the goal
+disc (a 5 mm step) and the disc would add contacts. A site is purely a marker. (A geom with
+<code>contype="0" conaffinity="0"</code> would also work.)</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

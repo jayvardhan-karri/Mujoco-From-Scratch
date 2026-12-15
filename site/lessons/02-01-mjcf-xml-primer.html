@@ -1,0 +1,333 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="2.1">
+<article class="lesson">
+
+<p>In <a href="00-07-first-simulation.html">lesson 0.7</a> you simulated a falling box, and the box was described by a few
+lines of text inside a Python string. That text was <strong>MJCF</strong>, MuJoCo's model format. Before you can describe
+robots, drones and arenas with it, you need to be comfortable with the language it is written in: <strong>XML</strong>.
+This lesson is a short XML primer, plus a tour of the error messages MuJoCo prints when the XML is wrong. You will see
+those messages often, so it pays to learn to read them now.</p>
+
+<h2>Why a text file?</h2>
+
+<p>A simulator needs to know <em>what</em> it is simulating: which objects exist, their shapes and masses, how they are
+connected, where the lights are, how big the time step is. MuJoCo could ask you to set all of that from Python, one
+number at a time (and in <a href="07-01-why-mjspec.html">chapter 7</a> you will see that you can). But most of the time a
+model is easier to write, read, share and version-control as a plain text file. That file format is called
+<strong>MJCF</strong> (MuJoCo Format), and it is a dialect of XML.</p>
+
+<p>The pipeline looks like this:</p>
+
+<table>
+<tr><th>Step</th><th>What happens</th><th>Who does it</th></tr>
+<tr><td>1. Write</td><td>You write <code>robot.xml</code> in a text editor</td><td>You</td></tr>
+<tr><td>2. Parse</td><td>The text is split into elements and attributes</td><td>MuJoCo's XML parser</td></tr>
+<tr><td>3. Compile</td><td>Defaults are filled in, masses computed, everything checked and packed into arrays</td><td>MuJoCo's <em>model compiler</em></td></tr>
+<tr><td>4. Simulate</td><td>The compiled model (<code>mujoco.MjModel</code>) is stepped forward in time</td><td><code>mj_step</code></td></tr>
+</table>
+
+<p>Steps 2 and 3 both happen inside one Python call, <code>mujoco.MjModel.from_xml_path("robot.xml")</code> (or
+<code>from_xml_string</code> for a string). If anything is wrong, that call raises an error, and the message tells you
+which of the two steps failed.</p>
+
+<h2>XML in five minutes</h2>
+
+<p>Here is a complete MJCF file. It is the falling-ball world we will use to name the parts of XML. Every MJCF model in
+this chapter is saved in <code>examples/ch02/</code> so you can open it yourself.</p>
+
+<pre data-file="examples/ch02/primer.xml"><code class="language-xml">&lt;!-- primer.xml: a tiny world used to explain XML syntax (lesson 2.1) --&gt;
+&lt;mujoco model="primer"&gt;
+
+  &lt;!-- Everything that exists in the world lives inside &lt;worldbody&gt;. --&gt;
+  &lt;worldbody&gt;
+    &lt;!-- A light, so the scene is not dark (lesson 2.9). --&gt;
+    &lt;light pos="0 0 3" dir="0 0 -1"/&gt;
+
+    &lt;!-- The floor: an infinite plane, drawn as a 2 m x 2 m patch. --&gt;
+    &lt;geom name="floor" type="plane" size="1 1 0.1" rgba="0.8 0.8 0.8 1"/&gt;
+
+    &lt;!-- A body that can move. Its child elements describe it. --&gt;
+    &lt;body name="ball" pos="0 0 1"&gt;
+      &lt;freejoint/&gt;
+      &lt;geom name="ball_geom" type="sphere" size="0.1" rgba="0.9 0.2 0.2 1"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+
+&lt;/mujoco&gt;</code></pre>
+
+<h3>Elements and tags</h3>
+
+<p>An <strong>element</strong> is a named thing in the document: <code>mujoco</code>, <code>worldbody</code>,
+<code>light</code>, <code>geom</code>, <code>body</code>, <code>freejoint</code>. An element is written with
+<strong>tags</strong> in angle brackets. Most elements have an opening tag and a closing tag, and everything in between
+belongs to that element:</p>
+
+<pre><code class="language-xml">&lt;body name="ball" pos="0 0 1"&gt;      &lt;!-- opening tag --&gt;
+  ...children go here...
+&lt;/body&gt;                             &lt;!-- closing tag: same name, with a slash --&gt;</code></pre>
+
+<p>An element with nothing inside can use the short <strong>self-closing</strong> form, with the slash at the end:
+<code>&lt;freejoint/&gt;</code> means exactly the same as <code>&lt;freejoint&gt;&lt;/freejoint&gt;</code>. In MJCF you will see this form constantly, because
+most geoms, joints and lights have no children.</p>
+
+<h3>Attributes</h3>
+
+<p>Inside the opening tag, an element can carry <strong>attributes</strong>: <code>name="value"</code> pairs that configure it. In
+<code>&lt;geom type="sphere" size="0.1"/&gt;</code> the element is <code>geom</code> and it has two attributes, <code>type</code> and <code>size</code>. Rules:</p>
+
+<ul>
+<li>The value is always in quotes, single or double: <code>size="0.1"</code> or <code>size='0.1'</code>. No quotes is an error.</li>
+<li>The value is always text. MuJoCo converts it: <code>"0.1"</code> becomes a number, <code>"sphere"</code> a keyword,
+<code>"0 0 1"</code> a list of three numbers.</li>
+<li><strong>Lists are separated by spaces, not commas.</strong> <code>pos="0 0 1"</code>, never <code>pos="0, 0, 1"</code>.</li>
+<li>Each attribute may appear only once per element, and the order of attributes does not matter.</li>
+</ul>
+
+<h3>Nesting: XML is a tree</h3>
+
+<p>Elements nest inside other elements, which makes the document a <strong>tree</strong>. In our file,
+<code>&lt;mujoco&gt;</code> is the <strong>root element</strong> (there is exactly one, and for MJCF it must be called <code>mujoco</code>). It
+contains <code>&lt;worldbody&gt;</code>, which contains a light, a geom and a body, and the body contains a joint and a geom. We say the
+<code>body</code> element is the <strong>parent</strong> of its geom and the geom is a <strong>child</strong> of the body.</p>
+
+<p>Indentation is only for humans: XML ignores whitespace between tags. But indent anyway, two spaces per level, so the
+tree is visible at a glance. In MJCF the nesting is not just organisation: a geom inside a body is <em>attached</em> to
+that body and moves with it. That idea is the heart of <a href="02-04-bodies-tree.html">lesson 2.4</a>.</p>
+
+<h3>Comments</h3>
+
+<p>Anything between <code>&lt;!--</code> and <code>--&gt;</code> is a <strong>comment</strong> and is ignored. Comments can span several lines.
+Use them generously in models: future you will not remember why the damping is 0.37. A comment cannot contain another
+comment, and if you forget the closing <code>--&gt;</code>, everything after it disappears into the comment (MuJoCo reports
+<code>XML_ERROR_PARSING_COMMENT</code>).</p>
+
+<div class="callout tip"><div class="callout-title">Tip</div>
+<p>To switch part of a model off temporarily, wrap it in a comment instead of deleting it. In VS Code, select the lines
+and press <kbd>Ctrl</kbd> + <kbd>/</kbd> to toggle an XML comment.</p></div>
+
+<h3>Case matters</h3>
+
+<p>XML is <strong>case-sensitive</strong>. <code>&lt;geom&gt;</code> is a geom; <code>&lt;Geom&gt;</code> is an unknown element. The same goes for
+keywords inside values: <code>type="sphere"</code> works, <code>type="Sphere"</code> does not. MJCF element and attribute names are all
+lowercase. (A few keyword values have capitals, for example the integrator name <code>Euler</code> that you will meet in
+<a href="02-10-option-compiler.html">lesson 2.10</a>; copy them exactly.)</p>
+
+<h3>Special characters</h3>
+
+<p>Because <code>&lt;</code> and <code>&amp;</code> start tags and entities, they cannot appear raw inside a value. If you ever need them (in a model
+name, for example), write <code>&amp;lt;</code> and <code>&amp;amp;</code>. In practice MJCF values are numbers and simple names, so this rarely
+matters, but it explains strange errors when someone writes <code>model="R&amp;D arm"</code>.</p>
+
+<h2>Loading the file</h2>
+
+<p>Here is a tiny program that loads any MJCF file you give it on the command line and prints a summary. We will reuse it
+throughout this chapter. (<code>sys.argv</code> is the list of words you typed on the command line; <code>sys.argv[1]</code> is the first word
+after the script's name.)</p>
+
+<pre data-file="examples/ch02/check_model.py"><code class="language-python">"""Load an MJCF file and print a short summary of what MuJoCo built.
+
+Usage (from the project root):
+    .venv\\Scripts\\python.exe examples\\ch02\\check_model.py examples\\ch02\\primer.xml
+"""
+import sys
+
+import mujoco
+
+path = sys.argv[1]                      # the file name typed after the script name
+model = mujoco.MjModel.from_xml_path(path)
+
+print(f"loaded {path}")
+print(f"bodies: {model.nbody}   geoms: {model.ngeom}   joints: {model.njnt}")
+print(f"nq: {model.nq}   nv: {model.nv}   timestep: {model.opt.timestep} s")</code></pre>
+
+<p>Run it from the project folder, passing the model file:</p>
+
+<pre><code class="language-powershell">.venv\Scripts\python.exe examples\ch02\check_model.py examples\ch02\primer.xml</code></pre>
+
+<pre class="output">loaded examples\ch02\primer.xml
+bodies: 2   geoms: 2   joints: 1
+nq: 7   nv: 6   timestep: 0.002 s</pre>
+
+<p>Two bodies? We wrote only one <code>&lt;body&gt;</code>. The extra one is the <strong>world body</strong>, which always exists
+(more in <a href="02-04-bodies-tree.html">lesson 2.4</a>). Two geoms: the floor and the ball. One joint: the
+<code>freejoint</code>, which lets the ball fly around in 3D, which is why there are 7 position numbers (<code>nq</code>) and 6 velocity
+numbers (<code>nv</code>). <a href="02-06-joints.html">Lesson 2.6</a> explains those numbers.</p>
+
+<p>To look at the model, open it in the interactive viewer you met in <a href="00-08-first-viewer.html">lesson 0.8</a>:</p>
+
+<pre><code class="language-powershell">.venv\Scripts\python.exe -m mujoco.viewer --mjcf=examples\ch02\primer.xml</code></pre>
+
+<p>The ball drops onto the grey floor and stops. With the viewer open you can edit the XML in VS Code, save, and press the
+<strong>Reload</strong> button in the viewer's left panel to see the change. You can also drag and drop any XML file onto
+the viewer window. This edit-save-reload loop is the fastest way to learn MJCF: do it for every model in this chapter.</p>
+
+<div class="callout best-practice"><div class="callout-title">Best practice</div>
+<p>Keep models in <code>.xml</code> files (not long Python strings) as soon as they are more than a few lines. You get
+syntax highlighting, the viewer can open them directly, and error messages report useful line numbers.</p></div>
+
+<h2>When the XML is wrong</h2>
+
+<p>Here is a file with a classic bug. Look closely at line 6:</p>
+
+<pre data-file="examples/ch02/broken_model.xml"><code class="language-xml">&lt;!-- broken_model.xml: deliberately broken (lesson 2.1). Can you spot the bug? --&gt;
+&lt;mujoco model="broken"&gt;
+  &lt;worldbody&gt;
+    &lt;body name="ball" pos="0 0 1"&gt;
+      &lt;freejoint/&gt;
+      &lt;geom type="sphere" size="0.1"&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;</code></pre>
+
+<pre class="output">Traceback (most recent call last):
+  File "D:\Robotics\mujoco-from-scratch\examples\ch02\check_model.py", line 11, in &lt;module&gt;
+    model = mujoco.MjModel.from_xml_path(path)
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+ValueError: XML parse error 14:
+Error=XML_ERROR_MISMATCHED_ELEMENT ErrorID=14 (0xe) Line number=6: XMLElement name=geom</pre>
+
+<p>Read a Python error from the <em>bottom</em> up. The last line holds the actual message: a
+<code>MISMATCHED_ELEMENT</code> error at line 6, element <code>geom</code>. The geom tag on line 6 was opened (no slash before <code>&gt;</code>) and never
+closed, so when the parser reached <code>&lt;/body&gt;</code> on line 7 it expected <code>&lt;/geom&gt;</code> instead. The line number points to the tag
+that was <em>opened</em> and never closed, not to where the parser noticed. The fix is one character:
+<code>&lt;geom type="sphere" size="0.1"/&gt;</code>.</p>
+
+<h3>A gallery of real error messages</h3>
+
+<p>The next program feeds MuJoCo ten small broken models and prints each message. Each model is a single line, so every
+error says "line 1"; in a real file you get the true line number. <code>try</code>/<code>except</code> lets the program catch each error and
+carry on with the next model instead of stopping at the first one.</p>
+
+<pre data-file="examples/ch02/xml_errors.py"><code class="language-python">"""Feed MuJoCo some broken XML and print the error message for each (lesson 2.1)."""
+import mujoco
+
+BROKEN = {
+    "tag never closed":     '&lt;mujoco&gt;&lt;worldbody&gt;&lt;geom size="0.1"&gt;&lt;/worldbody&gt;&lt;/mujoco&gt;',
+    "end tag misspelled":   '&lt;mujoco&gt;&lt;worldbody&gt;&lt;geom size="0.1"/&gt;&lt;/worldbod&gt;&lt;/mujoco&gt;',
+    "value without quotes": '&lt;mujoco&gt;&lt;worldbody&gt;&lt;geom size=0.1/&gt;&lt;/worldbody&gt;&lt;/mujoco&gt;',
+    "attribute misspelled": '&lt;mujoco&gt;&lt;worldbody&gt;&lt;geom sise="0.1"/&gt;&lt;/worldbody&gt;&lt;/mujoco&gt;',
+    "element misspelled":   '&lt;mujoco&gt;&lt;worldbody&gt;&lt;goem size="0.1"/&gt;&lt;/worldbody&gt;&lt;/mujoco&gt;',
+    "capital letter":       '&lt;mujoco&gt;&lt;worldbody&gt;&lt;Geom size="0.1"/&gt;&lt;/worldbody&gt;&lt;/mujoco&gt;',
+    "keyword capitalized":  '&lt;mujoco&gt;&lt;worldbody&gt;&lt;geom type="Sphere" size="0.1"/&gt;&lt;/worldbody&gt;&lt;/mujoco&gt;',
+    "commas in a list":     '&lt;mujoco&gt;&lt;worldbody&gt;&lt;geom size="0.1" pos="0, 0, 1"/&gt;&lt;/worldbody&gt;&lt;/mujoco&gt;',
+    "too few numbers":      '&lt;mujoco&gt;&lt;worldbody&gt;&lt;geom size="0.1" pos="0 1"/&gt;&lt;/worldbody&gt;&lt;/mujoco&gt;',
+    "geom outside world":   '&lt;mujoco&gt;&lt;geom size="0.1"/&gt;&lt;/mujoco&gt;',
+}
+
+for label, xml in BROKEN.items():
+    try:
+        mujoco.MjModel.from_xml_string(xml)
+        print(f"--- {label}: loaded fine?!")
+    except ValueError as err:           # MuJoCo reports bad XML as a ValueError
+        print(f"--- {label}")
+        print(str(err).strip())</code></pre>
+
+<pre class="output">--- tag never closed
+XML parse error 14:
+Error=XML_ERROR_MISMATCHED_ELEMENT ErrorID=14 (0xe) Line number=1: XMLElement name=geom
+--- end tag misspelled
+XML parse error 14:
+Error=XML_ERROR_MISMATCHED_ELEMENT ErrorID=14 (0xe) Line number=1: XMLElement name=worldbody
+--- value without quotes
+XML parse error 7:
+Error=XML_ERROR_PARSING_ATTRIBUTE ErrorID=7 (0x7) Line number=1: XMLElement name=geom
+--- attribute misspelled
+XML Error: Schema violation: unrecognized attribute: 'sise'
+Element 'geom', line 1
+--- element misspelled
+XML Error: Schema violation: unrecognized element
+Element 'goem', line 1
+--- capital letter
+XML Error: Schema violation: unrecognized element
+Element 'Geom', line 1
+--- keyword capitalized
+XML Error: invalid keyword: 'Sphere'
+Element 'geom', line 1
+--- commas in a list
+XML Error: bad format in attribute 'pos'
+Element 'geom', line 1
+--- too few numbers
+XML Error: attribute 'pos' does not have enough data
+Element 'geom', line 1
+--- geom outside world
+XML Error: Schema violation: unrecognized element
+Element 'geom', line 1</pre>
+
+<p>The messages come in three families, and recognising the family tells you where to look:</p>
+
+<table>
+<tr><th>Message starts with</th><th>Meaning</th><th>Typical causes</th></tr>
+<tr><td><code>XML parse error</code></td><td>The text is not valid XML at all. MuJoCo never got to look at the meaning.</td>
+<td>Unclosed or misspelled tags, missing quotes, a broken comment</td></tr>
+<tr><td><code>XML Error: Schema violation</code></td><td>Valid XML, but an element or attribute that MJCF does not allow <em>in
+that place</em></td><td>Typos (<code>sise</code>, <code>goem</code>), wrong capitalisation, an element in the wrong parent</td></tr>
+<tr><td><code>XML Error: …</code> / <code>Error: …</code></td><td>The structure is fine, but a value is not</td>
+<td>Bad keyword, commas in lists, wrong number of values, a size that must be positive</td></tr>
+</table>
+
+<p>The last example is worth a second look: <code>&lt;geom&gt;</code> is a perfectly good MJCF element, yet it is reported as
+"unrecognized" because a geom directly under <code>&lt;mujoco&gt;</code> is not allowed. Geoms live in <code>&lt;worldbody&gt;</code> or in a
+<code>&lt;body&gt;</code>. The <a href="https://mujoco.readthedocs.io/en/latest/XMLreference.html">XML reference</a> lists, for every
+element, which parent it may appear in and which attributes it accepts.</p>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div>
+<p>MuJoCo is strict: an unknown attribute is an error, not something silently ignored. That is a gift. A typo like
+<code>dampping="1"</code> stops the load with the exact line number, instead of giving you an undamped robot and an
+afternoon of confusion.</p></div>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p>The schema check catches misspelled <em>names</em>, but not wrong <em>numbers</em>. <code>size="1"</code> when you meant
+<code>size="0.1"</code> loads fine and gives you a ball ten times too big. When a simulation looks odd, open it in the
+viewer before suspecting the physics.</p></div>
+
+<h2>Where to read about every element</h2>
+
+<p>This chapter teaches the elements you need day to day. The full list (hundreds of attributes) is in the official
+<a href="https://mujoco.readthedocs.io/en/latest/XMLreference.html">XML reference</a>, and the
+<a href="https://mujoco.readthedocs.io/en/latest/modeling.html">modeling guide</a> explains the ideas behind them. Keep
+the reference open in a browser tab while you work through the chapter; by the end you will be able to read it
+comfortably.</p>
+
+<div class="callout ros2"><div class="callout-title">Looking ahead to ROS 2</div>
+<p>ROS describes robots in <strong>URDF</strong>, which is also XML, with different element names
+(<code>&lt;link&gt;</code>, <code>&lt;joint&gt;</code>). Everything in this lesson (tags, attributes, nesting, comments)
+applies to URDF too. MuJoCo can even load URDF files directly, as you'll see in
+<a href="08-05-urdf.html">lesson 8.5</a>.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>In <code>&lt;joint name="elbow" type="hinge"/&gt;</code>, name the element and its
+attributes. Is it self-closing?</p>
+<details class="solution"><summary>Show Solution</summary><p>The element is <code>joint</code>. Its attributes are
+<code>name</code> (value <code>elbow</code>) and <code>type</code> (value <code>hinge</code>). Yes, it is self-closing:
+the <code>/</code> before <code>&gt;</code> means it has no children and needs no separate closing tag.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>What is wrong with each line?</p>
+<pre><code class="language-xml">&lt;geom type="box" size="0.1,0.2,0.3"/&gt;
+&lt;Body name="arm"&gt;
+&lt;geom type="capsule" size="0.05 0.2"&gt;</code></pre>
+<details class="solution"><summary>Show Solution</summary><p>Line 1: lists use spaces, not commas
+(<code>XML Error: bad format in attribute 'size'</code>). Line 2: element names are lowercase; <code>Body</code> is an
+unrecognized element. Line 3: the tag is not self-closing and has no <code>&lt;/geom&gt;</code>, so the parser will
+report <code>XML_ERROR_MISMATCHED_ELEMENT</code> when the parent closes. Write <code>.../&gt;</code>.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>You get <code>XML Error: Schema violation: unrecognized
+attribute: 'colour'</code>. Is the problem in the XML syntax, or in what MJCF allows? How do you find the right
+name?</p>
+<details class="solution"><summary>Show Solution</summary><p>The XML syntax is fine (otherwise you would see
+<code>XML parse error</code>). MJCF simply has no attribute called <code>colour</code>. Look the element up in the XML
+reference: colours are set with <code>rgba</code> (lesson 2.8).</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="7.x">
+<article class="lesson">
+
+<h2>Chapter review</h2>
+
+<p>This chapter moved model building from hand-written XML into Python with <code>mujoco.MjSpec</code>.</p>
+
+<ul>
+<li><a href="07-01-why-mjspec.html">7.1 — Why build models in code?</a> Generating XML strings with f-strings works for
+tiny jobs but turns into text bookkeeping (NumPy arrays print with brackets, errors appear late, merging files is manual).
+<code>MjSpec</code> is the editable stage between XML and <code>MjModel</code>: XML → spec → <code>compile()</code> →
+model → data.</li>
+<li><a href="07-02-mjspec-basics.html">7.2 — Creating bodies, geoms and joints with MjSpec.</a> Every XML element has an
+<code>add_…()</code> method on its parent (bodies, geoms, joints, sites, cameras, lights on a body; actuators, sensors,
+assets, keys on the spec). Keyword arguments mirror XML attributes; types are enums
+(<code>mujoco.mjtGeom.mjGEOM_BOX</code>); sizes always have three slots; angles in the spec are degrees by default.
+Actuators need <code>target</code> + <code>trntype</code> and helpers like <code>set_to_position(kp=…)</code>.
+<code>to_xml()</code> shows the compiled model as MJCF.</li>
+<li><a href="07-03-edit-recompile.html">7.3 — Loading, editing and recompiling XML.</a>
+<code>MjSpec.from_file</code>/<code>from_string</code> load XML into a spec; <code>spec.body("name")</code>,
+<code>spec.geom(...)</code> find elements (or return <code>None</code>); set attributes, <code>spec.delete(...)</code>,
+then compile again — the old model never changes. <code>model, data = spec.recompile(model, data)</code> keeps the
+simulation state. Domain randomization: copy a base spec, randomize, compile — or, for plain numbers, write straight
+into <code>MjModel</code> arrays without recompiling.</li>
+<li><a href="07-04-attach.html">7.4 — Attaching one model to another.</a>
+<code>parent.attach(child, prefix="name/", site=... | frame=...)</code> merges a whole model (tree, actuators, sensors,
+tendons, equalities, assets, defaults, keyframes) at a mounting point, renaming everything with the prefix. By default
+the child is moved, so attach a spec once or set <code>parent.copy_during_attach = True</code>. Conflicting global
+options produce a warning and the parent's values win.</li>
+<li><a href="07-05-procedural-worlds.html">7.5 — Procedural worlds.</a> Four recipes: a grid from a formula, a seeded random
+forest with minimum spacing by rejection sampling, heightfield terrain from a NumPy array (heights are rescaled to 0…1,
+row 0 at −y, assets need names), and a staircase generator. Write features as
+<code>add_feature(parent, ..., seed)</code> functions.</li>
+</ul>
+
+<h2>Glossary</h2>
+<table>
+<tr><th>Term</th><th>Meaning</th></tr>
+<tr><td>MjSpec</td><td>An editable, uncompiled model description; the Python face of MuJoCo's model-editing API.</td></tr>
+<tr><td>Spec element</td><td>An object inside a spec (<code>MjsBody</code>, <code>MjsGeom</code>, <code>MjsActuator</code>…), returned by <code>add_…()</code> or found by name.</td></tr>
+<tr><td>Compile</td><td>Turning a spec into an <code>MjModel</code>: resolving names, computing inertias, checking for errors.</td></tr>
+<tr><td>Recompile</td><td><code>spec.recompile(model, data)</code>: compile again and carry the current state into a new model/data pair.</td></tr>
+<tr><td>Enum</td><td>A named integer constant such as <code>mujoco.mjtJoint.mjJNT_HINGE</code>, used instead of XML strings.</td></tr>
+<tr><td>Transmission (<code>trntype</code>)</td><td>What an actuator acts on: a joint, tendon, site, body…</td></tr>
+<tr><td>Attach</td><td>Merging one spec (or body subtree) into another at a site, frame or body.</td></tr>
+<tr><td>Prefix</td><td>Text added to every name that comes from an attached child, to keep names unique.</td></tr>
+<tr><td>Frame</td><td>A body-less coordinate frame used to position things, e.g. a mounting point for <code>attach</code>.</td></tr>
+<tr><td>Domain randomization</td><td>Simulating many variants of a model with randomized parameters so controllers become robust.</td></tr>
+<tr><td>Seed</td><td>The number that initialises a random generator; same seed, same "random" sequence.</td></tr>
+<tr><td>Rejection sampling</td><td>Drawing random candidates and discarding those that violate a rule (e.g. too close to others).</td></tr>
+<tr><td>Procedural generation</td><td>Creating content (worlds, obstacles, terrain) with an algorithm instead of by hand.</td></tr>
+<tr><td>Static geom</td><td>A geom attached to the world body: it never moves and is not collision-checked against other static geoms.</td></tr>
+</table>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+
+<div class="question"><p><strong>Question #1</strong></p><p>Put these in the order they are created when you load a
+model from XML and simulate it, and say which of them you edit to <em>delete a body</em>: <code>MjData</code>, XML text,
+<code>MjModel</code>, <code>MjSpec</code>.</p>
+<details class="solution"><summary>Show Solution</summary><p>XML text → <code>MjSpec</code> → <code>MjModel</code> →
+<code>MjData</code>. Structural changes such as deleting a body are made in the <code>MjSpec</code> (then you compile
+again).</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>What's wrong with this model, and what is the error?</p>
+<pre><code class="language-python">spec = mujoco.MjSpec()
+body = spec.worldbody.add_body(name="ball", pos=[0, 0, 1])
+body.add_freejoint()
+body.add_geom(type=mujoco.mjtGeom.mjGEOM_SPHERE, rgba=[1, 0, 0, 1])
+model = spec.compile()</code></pre>
+<details class="solution"><summary>Show Solution</summary><p>The sphere has no size, so its size stays
+<code>[0, 0, 0]</code>. <code>compile()</code> raises <code>ValueError: Error: size 0 must be positive in geom</code>.
+Add <code>size=[0.1, 0, 0]</code>.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>This loop is meant to add a new box every second while the
+simulation runs, but the boxes never appear. Why?</p>
+<pre><code class="language-python">while data.time &lt; 5:
+    mujoco.mj_step(model, data)
+    if step_count % 500 == 0:
+        add_box(spec)
+        spec.recompile(model, data)
+    step_count += 1</code></pre>
+<details class="solution"><summary>Show Solution</summary><p>In Python, <code>recompile</code> returns a <em>new</em>
+model and data; it doesn't modify the ones you pass in. The loop keeps stepping the old objects. Write
+<code>model, data = spec.recompile(model, data)</code>.</p></details></div>
+
+<div class="question"><p><strong>Question #4</strong></p><p>Two bodies called <code>base</code> exist: one in your arm
+spec, one in a gripper spec. You attach the gripper with <code>prefix="tool/"</code>. What are the two body names in the
+compiled model? What if you had passed no prefix at all?</p>
+<details class="solution"><summary>Show Solution</summary><p><code>base</code> and <code>tool/base</code>. Without a
+prefix the attached names get a leading slash (<code>/base</code>), so in this case they would still not clash — but a
+second unprefixed attachment would, and the names are ugly. Always pass a prefix.</p></details></div>
+
+<div class="question"><p><strong>Question #5</strong></p><p>For RL you want to randomize, every episode: (a) the
+friction of a drone's landing legs, (b) the number of trees in the forest, (c) the drone's motor gear. Which ones need
+the spec and a recompile, and which can be written directly into the compiled model?</p>
+<details class="solution"><summary>Show Solution</summary><p>(b) changes the structure (number of geoms), so it needs the
+spec and a compile. (a) and (c) are plain numbers in <code>model.geom_friction</code> and
+<code>model.actuator_gear</code>; write them directly into the model between episodes.</p></details></div>
+
+<div class="question"><p><strong>Question #6</strong></p><p>Exercise: write a function
+<code>add_maze(body, w, h, cell, seed)</code> that adds the walls of a random <code>w</code>×<code>h</code> maze to a body
+using box geoms, with an entrance in the bottom-left cell and an exit in the top-right cell. Build an 8×8 maze with
+0.6 m cells, put a ball at the entrance and render it from above.</p>
+<p>Hint: a classic way to make a maze is a <em>randomized depth-first search</em>. Start in a cell, repeatedly move to a
+random unvisited neighbour (remembering the passage you opened), and when there is none, step back along your path. Every
+wall that is not an opened passage gets a box.</p>
+<details class="solution"><summary>Show Solution</summary>
+<pre data-file="examples/ch07/exercise_maze.py"><code class="language-python">"""Chapter 7 exercise solution: a random maze (depth-first search) built with MjSpec."""
+import mujoco
+import numpy as np
+from snapshot import snapshot, IMG_DIR
+
+
+def carve_maze(w, h, rng):
+    """Randomized depth-first search. Returns the set of open passages between neighbour cells."""
+    visited = np.zeros((w, h), dtype=bool)
+    stack, passages = [(0, 0)], set()
+    visited[0, 0] = True
+    while stack:
+        x, y = stack[-1]
+        options = [(x + dx, y + dy) for dx, dy in [(1, 0), (-1, 0), (0, 1), (0, -1)]
+                   if 0 &lt;= x + dx &lt; w and 0 &lt;= y + dy &lt; h and not visited[x + dx, y + dy]]
+        if not options:
+            stack.pop()                                  # dead end: walk back
+            continue
+        nxt = options[rng.integers(len(options))]
+        passages.add(frozenset([(x, y), nxt]))
+        visited[nxt] = True
+        stack.append(nxt)
+    return passages
+
+
+def add_maze(body, w=8, h=8, cell=0.6, wall_h=0.3, thick=0.04, seed=0):
+    passages = carve_maze(w, h, np.random.default_rng(seed))
+    n = 0
+    for x in range(-1, w):                               # walls between (x, y) and (x+1, y)
+        for y in range(h):
+            is_door = (x, y) in [(-1, 0), (w - 1, h - 1)]  # entrance and exit
+            if not is_door and frozenset([(x, y), (x + 1, y)]) not in passages:
+                body.add_geom(type=mujoco.mjtGeom.mjGEOM_BOX, pos=[(x + 1) * cell, (y + 0.5) * cell, wall_h / 2],
+                              size=[thick, cell / 2 + thick, wall_h / 2], rgba=[0.3, 0.4, 0.7, 1])
+                n += 1
+    for y in range(-1, h):                               # walls between (x, y) and (x, y+1)
+        for x in range(w):
+            if frozenset([(x, y), (x, y + 1)]) not in passages:
+                body.add_geom(type=mujoco.mjtGeom.mjGEOM_BOX, pos=[(x + 0.5) * cell, (y + 1) * cell, wall_h / 2],
+                              size=[cell / 2 + thick, thick, wall_h / 2], rgba=[0.3, 0.4, 0.7, 1])
+                n += 1
+    return n
+
+
+spec = mujoco.MjSpec()
+spec.worldbody.add_geom(type=mujoco.mjtGeom.mjGEOM_PLANE, size=[4, 4, 0.1], pos=[2.4, 2.4, 0])
+spec.worldbody.add_light(pos=[2.4, 2.4, 6], dir=[0, 0, -1], type=mujoco.mjtLightType.mjLIGHT_DIRECTIONAL)
+print("walls:", add_maze(spec.worldbody, seed=1))
+ball = spec.worldbody.add_body(name="ball", pos=[0.3, 0.3, 0.1])
+ball.add_freejoint()
+ball.add_geom(size=[0.1, 0, 0], rgba=[0.9, 0.2, 0.1, 1])
+
+model = spec.compile()
+data = mujoco.MjData(model)
+mujoco.mj_forward(model, data)
+snapshot(model, data, IMG_DIR / "ch07" / "exercise_maze.png", lookat=[2.4, 2.4, 0], distance=7.0,
+         azimuth=90, elevation=-90, width=480, height=480, orthographic=True)</code></pre>
+<pre class="output">walls: 79</pre>
+<figure><img src="../img/ch07/exercise_maze.png" alt="Top view of a blue-walled maze on a grey floor, red ball at the bottom-left entrance" width="480">
+<figcaption>An 8×8 maze from seed 1. The entrance is on the left of the bottom-left cell, the exit on the right of the top-right cell.</figcaption></figure>
+<p>Passages are stored as <code>frozenset</code>s of two cells, so the passage between A and B is the same whether you
+walk from A to B or from B to A. The wall loops cover one extra row/column (starting at −1) so the outer border gets
+walls too. Each wall is made slightly longer than a cell (<code>cell / 2 + thick</code>) so corners close neatly.</p>
+</details></div>
+
+<div class="question"><p><strong>Question #7</strong></p><p>Exercise: write <code>make_pendulum(length)</code> that
+returns a spec with one hinge pendulum (a capsule hanging along −z). Then build a world with five pendulums of random
+length (0.2–0.8 m, seed 0) hanging 0.3 m apart at a height of 1 m, by <em>attaching</em> each pendulum to a frame. Start
+all of them at 30° and print each one's angle after 1 s.</p>
+<details class="solution"><summary>Show Solution</summary>
+<pre data-file="examples/ch07/exercise_pendulums.py"><code class="language-python">"""Chapter 7 exercise solution: five pendulums of random length, attached to frames in a row."""
+import mujoco
+import numpy as np
+
+
+def make_pendulum(length):
+    spec = mujoco.MjSpec()
+    rod = spec.worldbody.add_body(name="rod")
+    rod.add_joint(name="hinge", axis=[0, 1, 0])
+    rod.add_geom(type=mujoco.mjtGeom.mjGEOM_CAPSULE, fromto=[0, 0, 0, 0, 0, -length], size=[0.02, 0, 0])
+    return spec
+
+
+rng = np.random.default_rng(seed=0)
+world = mujoco.MjSpec()
+lengths = rng.uniform(0.2, 0.8, size=5)
+for i, length in enumerate(lengths):
+    frame = world.worldbody.add_frame(pos=[0.3 * i, 0, 1.0])
+    world.attach(make_pendulum(length), prefix=f"p{i}/", frame=frame)   # a new spec each time
+
+model = world.compile()
+data = mujoco.MjData(model)
+data.qpos[:] = np.radians(30)              # every hinge starts at 30 degrees
+while data.time &lt; 1.0:
+    mujoco.mj_step(model, data)
+
+for i, length in enumerate(lengths):
+    angle = np.degrees(data.joint(f"p{i}/hinge").qpos[0])
+    print(f"p{i}: length {length:.2f} m -&gt; angle after 1 s: {angle:6.1f} deg")</code></pre>
+<pre class="output">p0: length 0.58 m -&gt; angle after 1 s:    5.2 deg
+p1: length 0.36 m -&gt; angle after 1 s:   29.7 deg
+p2: length 0.22 m -&gt; angle after 1 s:    4.7 deg
+p3: length 0.21 m -&gt; angle after 1 s:   -2.7 deg
+p4: length 0.69 m -&gt; angle after 1 s:   -6.2 deg</pre>
+<p>Calling <code>make_pendulum</code> once per attachment gives a fresh child spec each time, so
+<code>copy_during_attach</code> is not needed. Because all five joints are hinges, <code>data.qpos</code> has exactly five
+entries and <code>data.qpos[:] = ...</code> sets them all. The short pendulums swing faster, so after 1 s they are at very
+different phases.</p>
+</details></div>
+
+</div>
+
+<p>Next, chapter 8 deals with the things that make worlds look and collide realistically: meshes, heightfields, files
+that include other files, URDF robots, and a reusable arena.</p>
+
+</article>
+</body>
+</html>

@@ -1,0 +1,292 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="3.6">
+<article class="lesson">
+
+<p>So far we've mostly let simulations start from the default pose and run. Real programs need more control: start the
+robot in a particular pose, give it an initial push, check where its hand is <em>before</em> any time passes, run an
+experiment, put everything back and run it again. This lesson covers the three functions that make this possible:
+<code>mj_forward</code>, <code>mj_kinematics</code> and <code>mj_resetData</code>, and the standard recipe for setting an
+initial state.</p>
+
+<h2>The bug: editing qpos and reading positions</h2>
+
+<p>Here's the situation. You put the double pendulum's arm out horizontally by writing <code>qpos</code>, and want to
+know where the tip is now:</p>
+
+<pre data-file="examples/ch03/forgot_forward.py"><code class="language-python">from pathlib import Path
+
+import mujoco
+import numpy as np
+
+np.set_printoptions(precision=4, suppress=True)
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "double_pendulum.xml"))
+data = mujoco.MjData(model)
+tip = model.site("tip").id
+
+mujoco.mj_forward(model, data)
+print("hanging, tip at:             ", data.site_xpos[tip])
+
+data.qpos[:] = [np.pi / 2, 0.0]        # swing the arm out horizontally
+print("tip right after editing qpos:", data.site_xpos[tip])   # BUG: stale value
+
+mujoco.mj_forward(model, data)         # recompute everything from qpos/qvel
+print("tip after mj_forward:        ", data.site_xpos[tip])
+print("time is still", data.time)      # mj_forward does not advance time</code></pre>
+<pre class="output">hanging, tip at:              [0.  0.  0.6]
+tip right after editing qpos: [0.  0.  0.6]
+tip after mj_forward:         [-1.   0.   1.6]
+time is still 0.0</pre>
+
+<p>The second line is the bug. After editing <code>qpos</code>, <code>site_xpos</code> still says (0, 0, 0.6) — the tip
+position for the <em>hanging</em> arm, computed by the first <code>mj_forward</code>. Nothing is wrong with MuJoCo:
+writing a number into <code>data.qpos</code> is just writing a number into an array. MuJoCo doesn't notice, and doesn't
+recompute anything until you ask it to. And the stale value is perfectly plausible — it's a real position the tip had a
+moment ago — so this bug can survive for a long time.</p>
+
+<p>After <code>mj_forward</code>, the tip is where it should be: 1 m out along −x, at shoulder height. And the time is
+still 0.</p>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div>
+<p>Whenever you change the state yourself (<code>qpos</code>, <code>qvel</code>, <code>ctrl</code>…) and then want to
+<em>read</em> anything computed from it, call <code>mujoco.mj_forward(model, data)</code> first. The state is the input;
+everything else is output, and outputs only update when MuJoCo runs.</p></div>
+
+<h2>What mj_forward does</h2>
+
+<p><code>mj_forward</code> is the first half of <code>mj_step</code> without the second half: it computes everything a step
+would compute for the current state — positions and orientations of all bodies, geoms and sites, contacts, forces,
+accelerations (<code>qacc</code>), sensor readings, energy — but it does <strong>not</strong> integrate. <code>qpos</code>,
+<code>qvel</code> and <code>time</code> are left exactly as they were. You can call it as often as you like; calling it
+twice in a row gives the same results.</p>
+
+<p>Typical uses:</p>
+<ul>
+<li>after setting an initial state, to make all derived quantities consistent before the first step or the first
+picture (renderers and viewers draw from <code>xpos</code>/<code>xmat</code>, so they need it too);</li>
+<li>to evaluate "what if": put the robot in a pose, compute, read results, restore;</li>
+<li>to fix the half-step lag from <a href="03-05-global-quantities.html">lesson 3.5</a> after a step, when you need
+exactly matching values.</li>
+</ul>
+
+<h2>mj_kinematics: the cheaper option</h2>
+
+<p>Often you only need <em>where things are</em> — body, geom and site positions and orientations. For that,
+<code>mujoco.mj_kinematics(model, data)</code> does just the kinematics part. Here's what each function fills in, for the
+same state:</p>
+
+<pre data-file="examples/ch03/what_kinematics_computes.py"><code class="language-python">from pathlib import Path
+
+import mujoco
+import numpy as np
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "double_pendulum.xml"))
+data = mujoco.MjData(model)
+
+
+def report(label):
+    print(f"{label}: tip={data.site('tip').xpos}  sensors={data.sensordata}  "
+          f"energy={data.energy.round(2)}  qacc={data.qacc.round(2)}")
+
+
+data.qpos[:] = [np.pi / 2, 0.0]
+data.qvel[:] = [1.0, 0.0]
+
+mujoco.mj_kinematics(model, data)      # positions and orientations only
+report("mj_kinematics")
+
+mujoco.mj_forward(model, data)         # everything
+report("mj_forward   ")</code></pre>
+<pre class="output">mj_kinematics: tip=[-1.   0.   1.6]  sensors=[0. 0. 0. 0.]  energy=[0. 0.]  qacc=[0. 0.]
+mj_forward   : tip=[-1.   0.   1.6]  sensors=[ 0.  -1.   0.   1.6]  energy=[31.39  0.34]  qacc=[-24.34  31.12]</pre>
+
+<p>Both give the correct tip position. Only <code>mj_forward</code> fills in the sensor values, the energy and the joint
+accelerations (and also contacts, forces, <code>subtree_com</code> and velocity quantities like <code>cvel</code>). The
+difference in cost is large. On the Unitree Go2 quadruped from Menagerie:</p>
+
+<pre data-file="examples/ch03/forward_vs_kinematics.py"><code class="language-python">import time
+from pathlib import Path
+
+import mujoco
+
+MENAGERIE = Path(__file__).resolve().parents[2] / "third_party" / "mujoco_menagerie"
+model = mujoco.MjModel.from_xml_path(str(MENAGERIE / "unitree_go2" / "scene.xml"))
+data = mujoco.MjData(model)
+mujoco.mj_resetDataKeyframe(model, data, 0)    # standing pose (lesson 3.7)
+
+N = 20_000
+for func in (mujoco.mj_kinematics, mujoco.mj_forward):
+    start = time.perf_counter()
+    for _ in range(N):
+        func(model, data)
+    micro = (time.perf_counter() - start) / N * 1e6
+    print(f"{func.__name__:14s} {micro:6.1f} microseconds per call")</code></pre>
+<pre class="output">mj_kinematics     2.9 microseconds per call
+mj_forward       50.6 microseconds per call</pre>
+
+<p>Your exact numbers will differ, but kinematics is typically more than ten times cheaper, because it skips collision
+detection, the contact solver and everything to do with forces. (A plain <code>mj_step</code> on this model can even be
+faster than repeated <code>mj_forward</code> calls, because a step "warm-starts" the contact solver from the previous
+step's solution, while calling <code>mj_forward</code> over and over on the same state doesn't — a detail you can ignore
+for now.)</p>
+
+<div class="callout best-practice"><div class="callout-title">Best practice</div>
+<p>Use <code>mj_forward</code> by default after changing the state — it's always correct. Switch to
+<code>mj_kinematics</code> only where speed matters and you need nothing but positions and orientations, for example
+inside an inverse-kinematics loop that calls it thousands of times (lesson
+<a href="10-03-inverse-kinematics.html">10.3</a>).</p></div>
+
+<h2>mj_resetData: back to the beginning</h2>
+
+<p>To start an experiment over, you don't need to create a new <code>MjData</code>. <code>mj_resetData</code> puts the
+existing one back to its initial state:</p>
+
+<pre data-file="examples/ch03/reset_data.py"><code class="language-python">from pathlib import Path
+
+import mujoco
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "falling_box.xml"))
+data = mujoco.MjData(model)
+
+print("model.qpos0 (default pose):", model.qpos0)
+
+data.qvel[0] = 2.0                         # give it a push along x
+mujoco.mj_step(model, data, 250)           # 250 steps in one call (0.5 s)
+print(f"after 0.5 s: time={data.time:.2f} qpos[:3]={data.qpos[:3].round(3)}")
+
+mujoco.mj_resetData(model, data)           # back to the start
+print(f"after reset: time={data.time:.2f} qpos[:3]={data.qpos[:3]} qvel={data.qvel}")</code></pre>
+<pre class="output">model.qpos0 (default pose): [0. 0. 1. 1. 0. 0. 0.]
+after 0.5 s: time=0.50 qpos[:3]=[0.872 0.    0.094]
+after reset: time=0.00 qpos[:3]=[0. 0. 1.] qvel=[0. 0. 0. 0. 0. 0.]</pre>
+
+<p>After the reset:</p>
+<ul>
+<li><code>data.time</code> is 0;</li>
+<li><code>data.qpos</code> equals <code>model.qpos0</code>, the default pose (for the box: 1 m up, no rotation — not all
+zeros!);</li>
+<li><code>data.qvel</code>, <code>data.ctrl</code> and other inputs are zero;</li>
+<li>all computed quantities (<code>xpos</code>, contacts, sensor data…) are cleared to zero as well. So, again: call
+<code>mj_forward</code> after a reset if you want to read positions before stepping.</li>
+</ul>
+
+<p>Resetting reuses the same memory, so any views you stored (lesson <a href="03-04-named-access.html">3.4</a>) still
+work. It's also fast, so resetting thousands of times — as reinforcement learning does at the start of every episode — is
+no problem.</p>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p><code>mj_resetData</code> resets the <em>data</em> only. Changes you made to the <em>model</em> — a different gravity, a
+new mass, a red colour — stay in effect. That's often what you want (it's how the helper in
+<a href="03-01-mjmodel-mjdata.html">lesson 3.1</a> compared Earth and Moon). To undo model changes, change them back or
+load the model again.</p></div>
+
+<h2>The recipe for a custom initial state</h2>
+
+<p>Putting it together, every "start from here" in this course follows the same four steps:</p>
+
+<ol>
+<li><strong>Reset</strong> (<code>mj_resetData</code>), so nothing is left over from a previous run;</li>
+<li><strong>write</strong> the parts of the state you care about: <code>qpos</code>, <code>qvel</code> (and later
+<code>ctrl</code>);</li>
+<li><strong>call <code>mj_forward</code></strong>, so all derived quantities match;</li>
+<li><strong>step</strong>.</li>
+</ol>
+
+<p>Here we throw the box: start 2 m up, tilted by 30° about x, moving sideways and up, and spinning:</p>
+
+<pre data-file="examples/ch03/set_initial_state.py"><code class="language-python">from pathlib import Path
+
+import mujoco
+import numpy as np
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "falling_box.xml"))
+data = mujoco.MjData(model)
+box = model.body("box").id
+
+# Start pose: 2 m up, tilted 30 degrees about x. Start velocity: thrown sideways and spinning.
+angle = np.radians(30)
+data.qpos[0:3] = [0.0, 0.0, 2.0]
+data.qpos[3:7] = [np.cos(angle / 2), np.sin(angle / 2), 0.0, 0.0]
+data.qvel[0:3] = [1.5, 0.0, 3.0]           # m/s, world frame
+data.qvel[3:6] = [0.0, 0.0, 4.0]           # rad/s, box frame
+mujoco.mj_forward(model, data)             # make xpos/xmat match the new qpos
+
+print(f"start:  box at {data.xpos[box].round(3)}, z-axis {data.xmat[box].reshape(3, 3)[:, 2].round(3)}")
+
+while data.time &lt; 0.5:
+    mujoco.mj_step(model, data)
+mujoco.mj_forward(model, data)             # sync world-frame values with final qpos
+print(f"t=0.5s: box at {data.xpos[box].round(3)}, speed up = {data.qvel[2]:.3f} m/s")</code></pre>
+<pre class="output">start:  box at [0. 0. 2.], z-axis [ 0.    -0.5    0.866]
+t=0.5s: box at [0.75  0.    2.269], speed up = -1.905 m/s</pre>
+
+<p>A fresh <code>MjData</code> is already in its reset state, so step 1 is skipped here. The tilt quaternion uses half the
+angle, as in lesson <a href="01-06-rotations.html">1.6</a>: <code>[cos 15°, sin 15°, 0, 0]</code>. The box's z axis
+(third column of its rotation matrix) now leans towards −y, as a 30° rotation about +x should make it. Half a second
+later the box has moved 0.75 m along x (1.5 m/s × 0.5 s), risen and started falling again: its vertical speed went from
++3 to −1.9 m/s, a change of 9.81 × 0.5 ≈ 4.9 m/s.</p>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p>You can write <code>qpos</code> at any time, even in the middle of a simulation — that "teleports" the bodies. The
+velocities don't change, and the physics doesn't know the jump happened. Be careful not to teleport objects
+<em>into</em> each other: overlapping geoms produce huge contact forces on the next step, and the objects shoot apart.
+Teleporting a robot to a pose where its feet are inside the floor is a classic way to make it launch into the
+sky.</p></div>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>When you train a drone hover policy, each episode should start from a slightly different state so the policy learns
+to recover from many situations. The reset function of such an environment is exactly the recipe above:
+<code>mj_resetData</code>, then add small random offsets to the position (<code>qpos[0:3]</code>), the orientation
+(<code>qpos[3:7]</code>, keeping the quaternion normalised) and the velocities (<code>qvel[0:6]</code>), then
+<code>mj_forward</code>. Gymnasium's MuJoCo environments do this in a method called <code>set_state</code>, which writes
+<code>qpos</code> and <code>qvel</code> and then calls <code>mj_forward</code> — you'll write your own in
+<a href="13-03-custom-env.html">lesson 13.3</a>.</p></div>
+
+<div class="callout advanced"><div class="callout-title">For advanced readers</div>
+<p><code>mj_forward</code> is itself a sequence of stages: a <em>position</em> stage (<code>mj_kinematics</code>,
+<code>mj_comPos</code>, camera/light positions, tendons, the mass matrix, collision detection, constraints…), a
+<em>velocity</em> stage (<code>mj_comVel</code>, passive forces such as damping, bias forces), and an
+<em>acceleration</em> stage (actuator forces, then solving for <code>qacc</code> and the constraint forces). Sensors are
+evaluated along the way. You can call many of these functions individually; the
+<a href="https://mujoco.readthedocs.io/en/latest/computation/index.html">Computation chapter</a> of the documentation
+describes the pipeline. The full simulation state is also a bit more than <code>qpos</code> and <code>qvel</code> (it
+includes <code>time</code>, actuator activations <code>act</code>, mocap poses and more); MuJoCo can save and restore all
+of it with <code>mj_getState</code>/<code>mj_setState</code> and the <code>mjtState</code> flags.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>Which of these change <code>data.time</code>:
+<code>mj_step</code>, <code>mj_forward</code>, <code>mj_kinematics</code>, <code>mj_resetData</code>?</p>
+<details class="solution"><summary>Show Solution</summary><p><code>mj_step</code> (adds one timestep) and
+<code>mj_resetData</code> (sets it back to 0). <code>mj_forward</code> and <code>mj_kinematics</code> only compute, they
+never change the state.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>This program is supposed to print the initial height of the
+box's corner site. What does it print, and how do you fix it?</p>
+<pre data-label="snippet"><code class="language-python">model = mujoco.MjModel.from_xml_path("falling_box.xml")
+data = mujoco.MjData(model)
+print(data.site("corner").xpos)</code></pre>
+<details class="solution"><summary>Show Solution</summary><p>It prints <code>[0. 0. 0.]</code>: a fresh
+<code>MjData</code> has no computed positions yet. Add <code>mujoco.mj_forward(model, data)</code> (or
+<code>mj_kinematics</code>) before the print; then it shows <code>[0.1 0.1 1.1]</code>.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>You need to compute the tip position of an arm for 10 000
+different joint configurations, as fast as possible, and you don't need forces or sensors. Which function do you call after
+setting each <code>qpos</code>?</p>
+<details class="solution"><summary>Show Solution</summary><p><code>mujoco.mj_kinematics(model, data)</code>, then read
+<code>data.site_xpos</code>. It computes positions and orientations without collision detection or dynamics, which is
+much cheaper than <code>mj_forward</code>.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

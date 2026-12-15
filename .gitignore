@@ -1,0 +1,28 @@
+# Python environment and caches
+.venv/
+__pycache__/
+*.pyc
+
+# Third-party clone (get it with: git clone https://github.com/google-deepmind/mujoco_menagerie.git third_party/mujoco_menagerie)
+third_party/
+
+# Generated while running examples
+MUJOCO_LOG.TXT
+examples/**/output/
+examples/ch13/runs/**/*.zip
+examples/ch13/runs/**/events.*
+
+# Local tool settings
+.claude/
+_authoring/run_report*.txt
+
+# Private planning and authoring notes, and run logs (they contain local paths)
+_authoring/
+NEXT-COURSES-PLAN.md
+examples/**/runs/logs/
+
+# Local-only study chapter (Reachy Mini, Microduck): kept on your machine, never published
+site/assets/toc.local.js
+site/lessons/18-*
+site/img/ch18/
+examples/ch18/

@@ -1,0 +1,309 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="2.3">
+<article class="lesson">
+
+<p>Everything you can see or bump into in MuJoCo is a <strong>geom</strong>. Geoms have two jobs at once: they are the
+shapes the collision detector tests against each other, and (unless you say otherwise) they are what the viewer draws.
+They also supply a body's mass, as you saw in the last lesson. This lesson covers the shapes MuJoCo offers, and the one
+rule about their sizes that trips up nearly every beginner.</p>
+
+<h2>The primitive shapes</h2>
+
+<p>MuJoCo has a small set of built-in <em>primitive</em> shapes, chosen because collisions between them can be computed
+quickly and exactly. Here they all are in one model:</p>
+
+<pre data-file="examples/ch02/geom_gallery.xml"><code class="language-xml">&lt;mujoco model="geom gallery"&gt;
+  &lt;worldbody&gt;
+    &lt;light pos="0 -1 3" dir="0 0.3 -1"/&gt;           &lt;!-- lights: lesson 2.9 --&gt;
+
+    &lt;!-- plane: size = "x-half y-half grid-spacing" --&gt;
+    &lt;geom name="plane" type="plane" size="1.6 1.6 0.1" pos="0 0.8 0" rgba="0.85 0.85 0.8 1"/&gt;
+
+    &lt;!-- sphere: size = "radius" --&gt;
+    &lt;geom name="sphere" type="sphere" size="0.15"
+          pos="-1.2 0 0.15" rgba="0.9 0.3 0.3 1"/&gt;
+
+    &lt;!-- capsule: size = "radius half-length" (half-length of the cylinder part) --&gt;
+    &lt;geom name="capsule" type="capsule" size="0.1 0.15"
+          pos="-0.6 0 0.25" rgba="0.95 0.6 0.2 1"/&gt;
+
+    &lt;!-- ellipsoid: size = "x-radius y-radius z-radius" --&gt;
+    &lt;geom name="ellipsoid" type="ellipsoid" size="0.2 0.1 0.15"
+          pos="0 0 0.15" rgba="0.9 0.8 0.2 1"/&gt;
+
+    &lt;!-- cylinder: size = "radius half-height" --&gt;
+    &lt;geom name="cylinder" type="cylinder" size="0.15 0.15"
+          pos="0.6 0 0.15" rgba="0.3 0.7 0.4 1"/&gt;
+
+    &lt;!-- box: size = "x-half y-half z-half" --&gt;
+    &lt;geom name="box" type="box" size="0.15 0.1 0.15"
+          pos="1.2 0 0.15" rgba="0.3 0.5 0.9 1"/&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;</code></pre>
+
+<figure><img src="../img/ch02/geom_gallery.png" alt="Five shapes on a grey floor, left to right: red sphere, orange upright capsule, yellow ellipsoid, green cylinder, blue box, each labelled with its name" width="640"><figcaption>geom_gallery.xml. Left to right: sphere, capsule, ellipsoid, cylinder, box, all standing on a plane. The labels are the geom names, drawn by the renderer.</figcaption></figure>
+
+<p>Open it in the viewer and rotate the camera to look at each shape:</p>
+
+<pre><code class="language-powershell">.venv\Scripts\python.exe -m mujoco.viewer --mjcf=examples\ch02\geom_gallery.xml</code></pre>
+
+<h2>Sizes are half-sizes</h2>
+
+<p>Every geom has a <code>size</code> attribute, but what the numbers mean depends on the type. The rule to remember:
+<strong>MuJoCo sizes are measured from the centre</strong>, so they are radii and <em>half</em>-lengths, never full
+widths.</p>
+
+<table>
+<tr><th>type</th><th>size means</th><th>Example</th><th>Full extent of the example</th></tr>
+<tr><td><code>sphere</code></td><td>radius</td><td><code>size="0.15"</code></td><td>30 cm across</td></tr>
+<tr><td><code>capsule</code></td><td>radius, half-length of the cylinder part</td><td><code>size="0.1 0.15"</code></td><td>2·0.15 + 2·0.1 = 50 cm tall, 20 cm wide</td></tr>
+<tr><td><code>ellipsoid</code></td><td>x, y, z radii</td><td><code>size="0.2 0.1 0.15"</code></td><td>40 × 20 × 30 cm</td></tr>
+<tr><td><code>cylinder</code></td><td>radius, half-height</td><td><code>size="0.15 0.15"</code></td><td>30 cm across, 30 cm tall</td></tr>
+<tr><td><code>box</code></td><td>x, y, z half-sizes</td><td><code>size="0.15 0.1 0.15"</code></td><td>30 × 20 × 30 cm</td></tr>
+<tr><td><code>plane</code></td><td>x half-size, y half-size, grid spacing (for drawing)</td><td><code>size="1.6 1.6 0.1"</code></td><td>drawn as 3.2 × 3.2 m; infinite for collisions</td></tr>
+</table>
+
+<p>Look at the gallery picture again: the capsule's size is <code>0.1 0.15</code>, and it is clearly taller than 15 cm.
+That is because the capsule's second number is the half-length of its straight middle part only; the two
+hemispherical caps (radius 0.1 each) are added on top. Capsules, cylinders and the long axis of every shape point along
+the geom's local <strong>z axis</strong>, which is why both stand upright.</p>
+
+<p>Inside the compiled model, every geom's size is stored as exactly three numbers, with unused slots set to 0:</p>
+
+<pre data-file="examples/ch02/geom_sizes.py"><code class="language-python">"""Print how MuJoCo stores the size of each geom in geom_gallery.xml (lesson 2.3)."""
+from pathlib import Path
+
+import mujoco
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "geom_gallery.xml"))
+
+for i in range(model.ngeom):
+    name = model.geom(i).name
+    kind = mujoco.mjtGeom(model.geom_type[i]).name
+    print(f"{name:10s} {kind:16s} size = {model.geom_size[i]}")</code></pre>
+
+<pre class="output">plane      mjGEOM_PLANE     size = [1.6 1.6 0.1]
+sphere     mjGEOM_SPHERE    size = [0.15 0.   0.  ]
+capsule    mjGEOM_CAPSULE   size = [0.1  0.15 0.  ]
+ellipsoid  mjGEOM_ELLIPSOID size = [0.2  0.1  0.15]
+cylinder   mjGEOM_CYLINDER  size = [0.15 0.15 0.  ]
+box        mjGEOM_BOX       size = [0.15 0.1  0.15]</pre>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p>A box written as <code>size="1 1 1"</code> is a 2 m cube, not a 1 m cube. If you copy dimensions from a CAD drawing or
+a datasheet, divide them by two. A drone frame that comes out twice as big also comes out eight times as heavy.</p></div>
+
+<p>If you give too few numbers, the compiler complains, because a size of zero makes no sense. For example
+<code>&lt;geom type="capsule" size="0.1"/&gt;</code> gives:</p>
+
+<pre class="output">Error: size 1 must be positive in geom
+Element name '', id 0, line 1</pre>
+
+<p>"size 1" means the slot with index 1, the second number (counting from zero, like Python): the capsule's half-length
+is missing.</p>
+
+<h3>The plane is special</h3>
+
+<p>A <code>plane</code> is a <em>half-space</em>: its surface is the geom's local x-y plane, and everything below it
+counts as inside the ground. For collisions it is infinite in x and y whatever its size says; the first two size values
+only control how big it is <em>drawn</em> (set them to 0 to draw it to the horizon), and the third is the spacing of the
+grid lines the renderer uses. Planes may only belong to static bodies: putting one in a moving body is a compile error
+(<code>plane only allowed in static bodies</code>). Use a plane for the floor, and a thin box for anything that has to
+move or have edges, like a table top.</p>
+
+<h2>Placing shapes: pos, and fromto</h2>
+
+<p>The <code>pos</code> attribute sets where the geom's <em>centre</em> is. That's why in the gallery each shape has a z
+position equal to its own half-height: a box with z half-size 0.15 placed at z = 0.15 rests exactly on the floor. Rotating
+geoms is the topic of <a href="02-05-pos-orientation.html">lesson 2.5</a>.</p>
+
+<p>For long, thin shapes there is a much more convenient option: <code>fromto="x1 y1 z1 x2 y2 z2"</code> gives the two
+end points, and MuJoCo works out the position, the orientation and the length for you. It works for capsules,
+cylinders, boxes and ellipsoids. With <code>fromto</code> the <code>size</code> attribute only needs the radius (for a
+box or ellipsoid, the first size value is used as the half-width of the cross-section).</p>
+
+<pre data-file="examples/ch02/fromto_demo.xml"><code class="language-xml">&lt;mujoco model="fromto demo"&gt;
+  &lt;worldbody&gt;
+    &lt;light pos="0 -1 3" dir="0 0.3 -1"/&gt;
+    &lt;geom type="plane" size="1.5 1.5 0.1" rgba="0.85 0.85 0.8 1"/&gt;
+
+    &lt;!-- A capsule from point A to point B. size = radius only. --&gt;
+    &lt;geom name="capsule" type="capsule" fromto="-0.9 0 0.1  -0.5 0 0.6" size="0.05"
+          rgba="0.95 0.6 0.2 1"/&gt;
+
+    &lt;!-- A cylinder lying along the y axis. --&gt;
+    &lt;geom name="cylinder" type="cylinder" fromto="-0.1 -0.3 0.1  -0.1 0.3 0.1" size="0.08"
+          rgba="0.3 0.7 0.4 1"/&gt;
+
+    &lt;!-- A box from A to B: the first size value is the half-width of its cross-section. --&gt;
+    &lt;geom name="box" type="box" fromto="0.4 0 0.05  0.9 0 0.45" size="0.05"
+          rgba="0.3 0.5 0.9 1"/&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;</code></pre>
+
+<figure><img src="../img/ch02/fromto_demo.png" alt="An orange capsule leaning diagonally, a green cylinder lying on the floor, and a blue square-section bar leaning diagonally" width="640"><figcaption>fromto_demo.xml: a slanted capsule, a cylinder lying along the y axis and a slanted box, each defined only by its two end points and a radius.</figcaption></figure>
+
+<p>What did MuJoCo compute from the end points?</p>
+
+<pre data-file="examples/ch02/fromto_sizes.py"><code class="language-python">"""Print the sizes MuJoCo computed for the geoms in fromto_demo.xml (lesson 2.3)."""
+from pathlib import Path
+
+import mujoco
+import numpy as np
+
+np.set_printoptions(precision=3, suppress=True)   # print 3 decimals
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "fromto_demo.xml"))
+
+for name in ["capsule", "cylinder", "box"]:
+    geom = model.geom(name)             # look a geom up by its name
+    print(f"{name:9s} pos = {geom.pos}   size = {geom.size}")</code></pre>
+
+<pre class="output">capsule   pos = [-0.7   0.    0.35]   size = [0.05 0.32 0.  ]
+cylinder  pos = [-0.1  0.   0.1]   size = [0.08 0.3  0.  ]
+box       pos = [0.65 0.   0.25]   size = [0.05 0.05 0.32]</pre>
+
+<p>The capsule's centre is the midpoint of its two end points, and its half-length is half their distance:
+√(0.4² + 0.5²) / 2 = 0.32 m. For the box, the computed half-length lands in the third slot, because the long axis is the
+box's local z. (Here <code>model.geom("capsule")</code> looks a geom up by its name; <a href="03-04-named-access.html">lesson
+3.4</a> covers this <em>named access</em> in detail.)</p>
+
+<div class="callout tip"><div class="callout-title">Tip</div>
+<p>With <code>fromto</code>, a capsule's <em>straight part</em> runs from point A to point B, and the round caps stick out
+one radius beyond each end. That's exactly what you want for limbs and robot links: two capsules sharing an end point
+overlap smoothly at the "joint", like the arms of the drone below.</p></div>
+
+<p>You cannot combine <code>fromto</code> with a sphere (a sphere has no direction), and the compiler says so:
+<code>fromto requires capsule, cylinder, box or ellipsoid in geom</code>.</p>
+
+<h2>Shapes made from files: mesh and hfield</h2>
+
+<p>Two more geom types build their shape from data rather than a few numbers:</p>
+
+<ul>
+<li><code>type="mesh"</code> uses a triangle mesh loaded from an STL or OBJ file (a robot link from CAD, for example). It
+needs a <code>&lt;mesh&gt;</code> asset; without one the compiler stops with <code>mesh geom '' (id = 0) must have valid
+meshid</code>. Meshes are <a href="08-01-meshes.html">lesson 8.1</a>.</li>
+<li><code>type="hfield"</code> is a <em>height field</em>: a grid of heights, perfect for uneven terrain. It needs an
+<code>&lt;hfield&gt;</code> asset. Height fields are <a href="08-03-heightfields.html">lesson 8.3</a>.</li>
+</ul>
+
+<p>(There is also an advanced <code>sdf</code> type for shapes defined by signed distance functions via plugins; you are
+unlikely to need it soon.)</p>
+
+<div class="callout mj4"><div class="callout-title">MuJoCo 4 note</div>
+<p>The MuJoCo 4.1 changelog mentions a new geom type, <code>mjGEOM_DISC</code> (flat discs and rings). It is a
+<em>rendering-only</em> type, meant for drawing markers from code, not a shape you can write in MJCF. We checked:</p>
+
+<pre data-file="examples/ch02/disc_check.py"><code class="language-python">"""Is "disc" an MJCF geom type? Let's ask MuJoCo 4.1 (lesson 2.3)."""
+import mujoco
+
+XML = '&lt;mujoco&gt;&lt;worldbody&gt;&lt;geom type="disc" size="0.1"/&gt;&lt;/worldbody&gt;&lt;/mujoco&gt;'
+try:
+    mujoco.MjModel.from_xml_string(XML)
+except ValueError as err:
+    print("MJCF says:", str(err).strip())
+
+for name in ["mjGEOM_PLANE", "mjGEOM_BOX", "mjGEOM_MESH", "mjGEOM_ARROW", "mjGEOM_DISC"]:
+    print(f"{name:14s} = {int(getattr(mujoco.mjtGeom, name))}")</code></pre>
+
+<pre class="output">MJCF says: XML Error: invalid keyword: 'disc'
+Element 'geom', line 1
+mjGEOM_PLANE   = 0
+mjGEOM_BOX     = 6
+mjGEOM_MESH    = 7
+mjGEOM_ARROW   = 100
+mjGEOM_DISC    = 109</pre>
+
+<p>The physical geom types are numbered 0 to 8; numbers from 100 up (arrows, lines, labels, and now the disc) are
+decorations the visualiser can draw. You'll use those in <a href="04-09-vis-options-markers.html">lesson 4.9</a>. To
+model a flat disc in a world, use a very short cylinder.</p></div>
+
+<h2>Choosing shapes for the physics</h2>
+
+<p>Collision speed and robustness differ between shapes. Spheres and capsules are the cheapest and smoothest:
+contacts with them are computed analytically and behave well when things roll or slide. Boxes are fine too. Cylinders
+and ellipsoids are handled by a more general (and slower) algorithm. Meshes are the most expensive. That is why
+simulation models of robots are often built from capsules even when the real robot is not capsule-shaped.</p>
+
+<div class="callout best-practice"><div class="callout-title">Best practice</div>
+<p>Prefer spheres, capsules and boxes for anything that collides. Keep detailed shapes (meshes) for what you <em>see</em>,
+and give them simple collision stand-ins. <a href="08-02-collision-visual.html">Lesson 8.2</a> shows how to separate the
+two.</p></div>
+
+<h2>Drone corner: a frame from primitives</h2>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>A quadrotor frame needs only three primitive types: a box for the central body, four capsules for the arms (using
+<code>fromto</code>, so the arms point exactly at the motors), short cylinders for the motors and very flat cylinders for
+the spinning propeller discs. The arms are 15 cm long at ±45° (0.15·cos 45° ≈ 0.106 m in x and y). The front arms are
+red, a common convention so you can tell which way the drone faces.</p></div>
+
+<pre data-file="examples/ch02/quad_frame_geoms.xml"><code class="language-xml">&lt;mujoco model="quad frame (geoms only)"&gt;
+  &lt;!-- Lesson 2.3: a quadrotor frame made of primitive geoms, all fixed to the world. --&gt;
+  &lt;worldbody&gt;
+    &lt;light pos="0 -0.5 2" dir="0 0.25 -1"/&gt;
+    &lt;geom type="plane" size="0.5 0.5 0.05" rgba="0.85 0.85 0.8 1"/&gt;
+
+    &lt;!-- central body: a flat box, 12 x 8 x 4 cm (half-sizes!) --&gt;
+    &lt;geom name="core" type="box" size="0.06 0.04 0.02" pos="0 0 0.1" rgba="0.2 0.2 0.25 1"/&gt;
+
+    &lt;!-- four arms in an X: capsules from the centre to the motor positions --&gt;
+    &lt;geom name="arm_fr" type="capsule" size="0.01" fromto="0 0 0.1   0.106 -0.106 0.1" rgba="0.8 0.2 0.2 1"/&gt;
+    &lt;geom name="arm_fl" type="capsule" size="0.01" fromto="0 0 0.1   0.106  0.106 0.1" rgba="0.8 0.2 0.2 1"/&gt;
+    &lt;geom name="arm_bl" type="capsule" size="0.01" fromto="0 0 0.1  -0.106  0.106 0.1" rgba="0.3 0.3 0.3 1"/&gt;
+    &lt;geom name="arm_br" type="capsule" size="0.01" fromto="0 0 0.1  -0.106 -0.106 0.1" rgba="0.3 0.3 0.3 1"/&gt;
+
+    &lt;!-- motors: short cylinders at the arm tips --&gt;
+    &lt;geom name="motor_fr" type="cylinder" size="0.015 0.012" pos=" 0.106 -0.106 0.11" rgba="0.1 0.1 0.1 1"/&gt;
+    &lt;geom name="motor_fl" type="cylinder" size="0.015 0.012" pos=" 0.106  0.106 0.11" rgba="0.1 0.1 0.1 1"/&gt;
+    &lt;geom name="motor_bl" type="cylinder" size="0.015 0.012" pos="-0.106  0.106 0.11" rgba="0.1 0.1 0.1 1"/&gt;
+    &lt;geom name="motor_br" type="cylinder" size="0.015 0.012" pos="-0.106 -0.106 0.11" rgba="0.1 0.1 0.1 1"/&gt;
+
+    &lt;!-- propeller discs: very flat, semi-transparent cylinders (there is no "disc" geom type) --&gt;
+    &lt;geom name="prop_fr" type="cylinder" size="0.06 0.002" pos=" 0.106 -0.106 0.125" rgba="0.6 0.8 1 0.4"/&gt;
+    &lt;geom name="prop_fl" type="cylinder" size="0.06 0.002" pos=" 0.106  0.106 0.125" rgba="0.6 0.8 1 0.4"/&gt;
+    &lt;geom name="prop_bl" type="cylinder" size="0.06 0.002" pos="-0.106  0.106 0.125" rgba="0.6 0.8 1 0.4"/&gt;
+    &lt;geom name="prop_br" type="cylinder" size="0.06 0.002" pos="-0.106 -0.106 0.125" rgba="0.6 0.8 1 0.4"/&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;</code></pre>
+
+<figure><img src="../img/ch02/quad_frame_geoms.png" alt="A small quadrotor frame: dark central box, four arms in an X shape (two red at the front), black motors and pale blue transparent propeller discs" width="640"><figcaption>quad_frame_geoms.xml: a quadrotor frame built from a box, four capsules and eight cylinders.</figcaption></figure>
+
+<p>This version has a problem you may have spotted: every single geom repeats the height <code>0.1</code>, and all of
+them are attached to the static world, so nothing can fly. To move the frame we would have to edit fourteen positions.
+The next lesson fixes both problems with <em>bodies</em>.</p>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>Write a geom for a box that is 1 m long (x), 40 cm wide (y)
+and 2 cm thick (z), resting on the floor at the origin.</p>
+<details class="solution"><summary>Show Solution</summary><p>Half-sizes 0.5, 0.2, 0.01, and the centre one half-thickness
+above the floor:</p>
+<pre><code class="language-xml">&lt;geom type="box" size="0.5 0.2 0.01" pos="0 0 0.01"/&gt;</code></pre>
+</details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>How tall is <code>&lt;geom type="capsule" size="0.05
+0.3"/&gt;</code> from tip to tip?</p>
+<details class="solution"><summary>Show Solution</summary><p>Cylinder part 2·0.3 = 0.6 m, plus two caps of radius 0.05:
+0.7 m.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>Write a capsule of radius 2 cm that runs from the origin to
+the point (0, 0, −0.5), like a pendulum rod hanging down. What position and half-length will MuJoCo compute?</p>
+<details class="solution"><summary>Show Solution</summary>
+<pre><code class="language-xml">&lt;geom type="capsule" fromto="0 0 0  0 0 -0.5" size="0.02"/&gt;</code></pre>
+<p>Centre at the midpoint (0, 0, −0.25), half-length 0.25 m.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

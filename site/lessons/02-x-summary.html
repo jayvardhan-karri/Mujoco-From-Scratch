@@ -1,0 +1,358 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="2.x">
+<article class="lesson">
+
+<p>You can now read and write MuJoCo's model format. Every model in the rest of the course, including the Menagerie
+robots of chapter 9 and the drone of chapter 11, is built from the elements in this chapter. Here is a recap, a
+glossary, and a quiz to check that it stuck.</p>
+
+<h2>Chapter recap</h2>
+
+<ul>
+<li><a href="02-01-mjcf-xml-primer.html">2.1 — What is MJCF?</a> MJCF is MuJoCo's XML model format: elements, attributes
+(always quoted, lists separated by spaces), nesting, comments, all case-sensitive. Errors come in three families:
+<code>XML parse error</code> (not valid XML), <code>Schema violation</code> (not valid MJCF there), and value errors.</li>
+<li><a href="02-02-smallest-model.html">2.2 — The smallest possible model</a> <code>&lt;mujoco/&gt;</code> is valid and
+already has a world body, a 2 ms time step, gravity and the Euler integrator. Geoms directly in
+<code>&lt;worldbody&gt;</code> are static; to move, a geom needs a body with a joint. Every omitted attribute gets a
+default.</li>
+<li><a href="02-03-geoms.html">2.3 — Geoms</a> plane, sphere, capsule, ellipsoid, cylinder, box (plus mesh, hfield).
+Sizes are radii and <em>half</em>-lengths. <code>fromto</code> places capsules, cylinders, boxes and ellipsoids between
+two points. The 4.1 <code>mjGEOM_DISC</code> is rendering-only, not an MJCF type.</li>
+<li><a href="02-04-bodies-tree.html">2.4 — Bodies and the kinematic tree</a> Bodies nest into a tree rooted at the world
+body; each body's <code>pos</code> is relative to its parent. Bodies without joints are welded to their parents. One
+rigid object = one body with many geoms.</li>
+<li><a href="02-05-pos-orientation.html">2.5 — Positions and orientations</a> <code>quat</code> (w x y z),
+<code>axisangle</code>, <code>euler</code> (+ <code>eulerseq</code>; lowercase = intrinsic), <code>xyaxes</code>,
+<code>zaxis</code>: all compile to the same quaternion. XML angles are degrees by default; the API uses radians.</li>
+<li><a href="02-06-joints.html">2.6 — Joints</a> hinge (nq 1, nv 1), slide (1, 1), ball (4, 3), free (7, 6). Joints
+live in the child body; <code>axis</code> and <code>pos</code> are in its frame. <code>range</code> (with
+autolimits), <code>damping</code>, <code>stiffness</code>/<code>springref</code>, <code>frictionloss</code> and
+<code>armature</code> make joints realistic.</li>
+<li><a href="02-07-mass-inertia.html">2.7 — Mass and inertia</a> By default computed from geoms at density 1000;
+override with <code>mass</code>, <code>density</code>, <code>shellinertia</code> or an <code>&lt;inertial&gt;</code>.
+Moving bodies must have mass. <code>settotalmass</code> is deprecated.</li>
+<li><a href="02-08-materials-textures.html">2.8 — Materials and textures</a> <code>rgba</code> for quick colour;
+<code>&lt;asset&gt;</code> materials (specular, shininess, emission, reflectance) and builtin textures (checker,
+gradient, flat) for the rest; a <code>skybox</code> texture replaces the black background.</li>
+<li><a href="02-09-lights.html">2.9 — Lights</a> spot, directional and point lights with diffuse/specular/ambient
+colours and shadows; the camera-mounted headlight, whose <code>active</code> default is <code>auto</code> in
+MuJoCo 4.</li>
+<li><a href="02-10-option-compiler.html">2.10 — Global settings</a> <code>&lt;compiler&gt;</code> (how XML is read),
+<code>&lt;option&gt;</code> (timestep, gravity, integrator; prefer <code>implicitfast</code>), <code>&lt;size
+memory&gt;</code>, <code>&lt;visual&gt;</code> (offscreen size) and <code>&lt;statistic&gt;</code>.</li>
+<li><a href="02-11-defaults.html">2.11 — Default classes</a> Nested <code>&lt;default class&gt;</code> sections,
+<code>class</code> and <code>childclass</code>; an element's own attributes always win. Defaults change nothing in the
+compiled model except saving you from repeating yourself.</li>
+<li><a href="02-12-sites-frames.html">2.12 — Sites and frames</a> Sites are massless, non-colliding named points (end
+effectors, sensor and thrust attachment points). Frames transform a group of elements and then disappear. Cameras look
+along their −z axis.</li>
+</ul>
+
+<h2>Glossary</h2>
+
+<table>
+<tr><th>Term</th><th>Meaning</th></tr>
+<tr><td>MJCF</td><td>MuJoCo's XML model format</td></tr>
+<tr><td>element / attribute</td><td>A tag such as <code>&lt;geom&gt;</code> / a <code>name="value"</code> setting on it</td></tr>
+<tr><td>schema</td><td>The rules for which elements and attributes are allowed where</td></tr>
+<tr><td>model compiler</td><td>The part of MuJoCo that turns MJCF into an <code>MjModel</code>, filling in defaults and computing masses</td></tr>
+<tr><td>world body</td><td>Body 0, the fixed root of every model, written as <code>&lt;worldbody&gt;</code></td></tr>
+<tr><td>body</td><td>A rigid object with a frame, mass and inertia</td></tr>
+<tr><td>kinematic tree</td><td>The parent–child structure of all bodies</td></tr>
+<tr><td>geom</td><td>A shape attached to a body: collision, drawing and (by default) mass</td></tr>
+<tr><td>joint / DOF</td><td>An allowed motion between a body and its parent / one independent direction of motion</td></tr>
+<tr><td>nq / nv</td><td>Number of position numbers (qpos) / velocity numbers (qvel) in the model</td></tr>
+<tr><td>half-size</td><td>Distance from a geom's centre to its surface, the convention for all MuJoCo sizes</td></tr>
+<tr><td>inertia (principal)</td><td>Resistance to rotation; stored as three moments along principal axes (<code>body_iquat</code>)</td></tr>
+<tr><td>armature</td><td>Extra inertia on a joint, e.g. a motor's reflected rotor inertia</td></tr>
+<tr><td>asset</td><td>A named resource (material, texture, mesh, height field) referenced by elements</td></tr>
+<tr><td>material / texture</td><td>Named appearance settings / an image (procedural or from a file) used by materials</td></tr>
+<tr><td>skybox</td><td>A cube texture drawn as the background</td></tr>
+<tr><td>headlight</td><td>A light attached to the viewing camera</td></tr>
+<tr><td>integrator</td><td>The numerical method used to step time forward (Euler, implicitfast, implicit, RK4, discrete)</td></tr>
+<tr><td>default class</td><td>A named set of attribute defaults, applied with <code>class</code> or <code>childclass</code></td></tr>
+<tr><td>site</td><td>A massless, non-colliding named point/frame on a body</td></tr>
+<tr><td>frame (element)</td><td>A transform that groups elements and is removed at compile time</td></tr>
+</table>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+
+<div class="question"><p><strong>Question #1</strong></p><p>For each item, would you model it as a geom, a body, a joint,
+a site or a frame? (a) The floor. (b) The tip of a welding torch on a robot. (c) A door's hinge. (d) A loose
+cardboard box. (e) The second of two identical chair legs at a different position, when both legs belong to the same
+chair body.</p>
+<details class="solution"><summary>Show Solution</summary><p>(a) A <code>plane</code> geom in the world body. (b) A
+site on the torch's body. (c) A hinge joint inside the door body. (d) A body with a free joint and a box geom (with a
+realistic mass). (e) Just another geom in the chair body; if you want to place a group of parts with one transform,
+wrap them in a frame.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>What's wrong with this model? Predict the error message
+before you look.</p>
+<pre><code class="language-xml">&lt;mujoco&gt;
+  &lt;worldbody&gt;
+    &lt;geom type="plane" size="2 2 0.1"/&gt;
+    &lt;body name="crate" pos="0 0 0.5"&gt;
+      &lt;freejoint/&gt;
+      &lt;geom type="box" size="0.2 0.2"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;</code></pre>
+<details class="solution"><summary>Show Solution</summary><p>A box needs three half-sizes; the missing third one
+(index 2) defaults to 0:</p>
+<pre class="output">Error: size 2 must be positive in geom
+Element name '', id 1, line 7</pre>
+<p>Fix: <code>size="0.2 0.2 0.2"</code>. (All three quiz models are in <code>examples/ch02/whats_wrong.py</code>.)</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>And this one? The author wanted a gripper that can move
+freely at the end of an arm.</p>
+<pre><code class="language-xml">&lt;mujoco&gt;
+  &lt;worldbody&gt;
+    &lt;body name="arm" pos="0 0 1"&gt;
+      &lt;joint type="hinge" axis="0 1 0"/&gt;
+      &lt;geom type="capsule" fromto="0 0 0  0.5 0 0" size="0.03"/&gt;
+      &lt;body name="gripper" pos="0.5 0 0"&gt;
+        &lt;freejoint/&gt;
+        &lt;geom type="box" size="0.05 0.05 0.05"/&gt;
+      &lt;/body&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;</code></pre>
+<details class="solution"><summary>Show Solution</summary>
+<pre class="output">Error: free joint can only be used on top level
+Element name 'gripper', id 2, line 7</pre>
+<p>Free joints are only allowed in direct children of the world body. A gripper on an arm moves through its own
+hinge and slide joints, which is what the author should use (lesson 2.6).</p></details></div>
+
+<div class="question"><p><strong>Question #4</strong></p><p>And this pointer, which should spin about the vertical
+axis?</p>
+<pre><code class="language-xml">&lt;mujoco&gt;
+  &lt;worldbody&gt;
+    &lt;body name="pointer" pos="0 0 1"&gt;
+      &lt;joint type="hinge" axis="0 0 1"/&gt;
+      &lt;site name="tip" pos="0.3 0 0"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;</code></pre>
+<details class="solution"><summary>Show Solution</summary>
+<pre class="output">Error: mass and inertia of moving bodies must be larger than mjMINVAL
+Element name 'pointer', id 1, line 4</pre>
+<p>The body has a joint but no mass: sites are massless. Add a geom (e.g. a capsule from the origin to the tip) or an
+<code>&lt;inertial&gt;</code> element (lesson 2.7).</p></details></div>
+
+<div class="question"><p><strong>Question #5</strong></p><p>This model compiles without any message. Why does the box
+look almost unrotated, and what are two ways to fix it?</p>
+<pre><code class="language-xml">&lt;mujoco&gt;
+  &lt;worldbody&gt;
+    &lt;body pos="0 0 1" euler="0 0 1.5708"&gt;
+      &lt;geom type="box" size="0.3 0.1 0.1"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;</code></pre>
+<details class="solution"><summary>Show Solution</summary><p>MJCF angles are in degrees by default, so this rotates by
+1.57° rather than 90°. Fix 1: <code>euler="0 0 90"</code>. Fix 2: add <code>&lt;compiler angle="radian"/&gt;</code>
+(which then applies to every angle in the file, including joint ranges).</p></details></div>
+
+<div class="question"><p><strong>Question #6</strong></p><p>What will <code>check_model.py</code> print for
+<code>nq</code> and <code>nv</code> on this model?</p>
+<pre><code class="language-xml">&lt;mujoco&gt;
+  &lt;worldbody&gt;
+    &lt;body name="drone"&gt;&lt;freejoint/&gt;&lt;geom size="0.1"/&gt;&lt;/body&gt;
+    &lt;body name="gimbal" pos="1 0 1"&gt;
+      &lt;joint name="pan" axis="0 0 1"/&gt;
+      &lt;geom size="0.05"/&gt;
+      &lt;body name="head"&gt;
+        &lt;joint name="tilt" axis="0 1 0"/&gt;
+        &lt;joint name="extend" type="slide" axis="1 0 0"/&gt;
+        &lt;geom size="0.03"/&gt;
+      &lt;/body&gt;
+    &lt;/body&gt;
+    &lt;body name="shoulder" pos="2 0 1"&gt;&lt;joint type="ball"/&gt;&lt;geom size="0.1"/&gt;&lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;</code></pre>
+<details class="solution"><summary>Show Solution</summary><p>Free 7 + hinge 1 + hinge 1 + slide 1 + ball 4 =
+<code>nq = 14</code>; free 6 + 1 + 1 + 1 + ball 3 = <code>nv = 12</code>. (Joints without a <code>type</code> are
+hinges.)</p></details></div>
+
+<div class="question"><p><strong>Question #7 (exercise)</strong></p><p>Build <code>table.xml</code>: a table that stands
+freely on a checkered floor (so it could be pushed over), with a 1.0 × 0.6 m top 0.74 m above the floor, four legs, a
+total mass of 15 kg, and a 0.5 kg ball of radius 6 cm released half a metre above the table top. Use a default class for
+the legs. Then write a script that prints the number of bodies, nq, nv, the two masses, and the ball's height after 2 s.
+The ball should end up resting on the table at 0.74 + 0.06 = 0.80 m.</p>
+<p>Hints: the table is <em>one</em> body (lesson 2.4) with a free joint; remember half-sizes; put the table body's
+origin on the floor so every geom's <code>pos</code> is a height above the floor; set masses on the geoms.</p>
+<details class="solution"><summary>Show Solution</summary>
+<pre data-file="examples/ch02/table.xml"><code class="language-xml">&lt;mujoco model="table and ball"&gt;
+  &lt;!-- Chapter 2 exercise solution: a free-standing table with four legs, and a ball dropped on it. --&gt;
+  &lt;option integrator="implicitfast"/&gt;
+
+  &lt;default&gt;
+    &lt;default class="leg"&gt;
+      &lt;geom type="box" size="0.03 0.03 0.35" rgba="0.45 0.3 0.15 1"/&gt;
+    &lt;/default&gt;
+  &lt;/default&gt;
+
+  &lt;asset&gt;
+    &lt;texture name="grid" type="2d" builtin="checker" rgb1="0.2 0.3 0.4" rgb2="0.1 0.2 0.3"
+             mark="edge" markrgb="0.8 0.8 0.8" width="300" height="300"/&gt;
+    &lt;material name="floor" texture="grid" texrepeat="5 5" texuniform="true" reflectance="0.2"/&gt;
+  &lt;/asset&gt;
+
+  &lt;worldbody&gt;
+    &lt;light pos="0 0 3" dir="0 0 -1" directional="true"/&gt;
+    &lt;geom name="floor" type="plane" size="3 3 0.1" material="floor"/&gt;
+
+    &lt;!-- table: 1.0 x 0.6 m top, 0.74 m high, 15 kg in total --&gt;
+    &lt;body name="table" pos="0 0 0"&gt;
+      &lt;freejoint/&gt;
+      &lt;geom name="top" type="box" size="0.5 0.3 0.02" pos="0 0 0.72" mass="10" rgba="0.6 0.4 0.2 1"/&gt;
+      &lt;geom name="leg_fl" class="leg" pos=" 0.45  0.25 0.35" mass="1.25"/&gt;
+      &lt;geom name="leg_fr" class="leg" pos=" 0.45 -0.25 0.35" mass="1.25"/&gt;
+      &lt;geom name="leg_bl" class="leg" pos="-0.45  0.25 0.35" mass="1.25"/&gt;
+      &lt;geom name="leg_br" class="leg" pos="-0.45 -0.25 0.35" mass="1.25"/&gt;
+    &lt;/body&gt;
+
+    &lt;!-- a 0.5 kg ball, released 0.5 m above the table top --&gt;
+    &lt;body name="ball" pos="0.1 0.05 1.3"&gt;
+      &lt;freejoint/&gt;
+      &lt;geom name="ball" type="sphere" size="0.06" mass="0.5" rgba="0.9 0.2 0.2 1"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;</code></pre>
+<pre data-file="examples/ch02/table_check.py"><code class="language-python">"""Check the table exercise: sizes, masses, and where the ball ends up (chapter 2 quiz)."""
+from pathlib import Path
+
+import mujoco
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "table.xml"))
+data = mujoco.MjData(model)
+
+print(f"bodies: {model.nbody}  geoms: {model.ngeom}  nq: {model.nq}  nv: {model.nv}")
+print(f"table mass: {model.body('table').mass[0]:.2f} kg   ball mass: {model.body('ball').mass[0]:.2f} kg")
+
+while data.time &lt; 2.0:
+    mujoco.mj_step(model, data)
+
+print(f"after {data.time:.1f} s: ball centre at z = {data.body('ball').xpos[2]:.3f} m, "
+      f"table top surface at z = {data.body('table').xpos[2] + 0.74:.3f} m")</code></pre>
+<pre class="output">bodies: 3  geoms: 7  nq: 14  nv: 12
+table mass: 15.00 kg   ball mass: 0.50 kg
+after 2.0 s: ball centre at z = 0.800 m, table top surface at z = 0.740 m</pre>
+<figure><img src="../img/ch02/table.png" alt="A brown wooden table with four legs on a blue checkered floor, a red ball resting on the table top" width="640"><figcaption>table.xml after 2 s of simulation: the ball has landed and come to rest on the table.</figcaption></figure>
+<p>Three bodies (world, table, ball) and two free joints: nq = 14, nv = 12. The legs are 0.7 m tall (half-size 0.35,
+centred at 0.35) and the 4 cm thick top is centred at 0.72, so its surface is at 0.74 m. Masses: 10 + 4 × 1.25 = 15 kg.
+Your numbers can differ: any table that stands and catches the ball is correct.</p></details></div>
+
+<div class="question"><p><strong>Question #8 (exercise)</strong></p><p>Make a "hexacopter" version of
+<code>quad_frame.xml</code> (lesson 2.12): six arms 60° apart, same arm length, same masses per part, so that
+<code>quad_mass.py</code> reports 0.7 + 6 × 0.075 = 1.15 kg. Keep the body name <code>quad</code> so the script still
+works.</p>
+<details class="solution"><summary>Show Solution</summary><p>Copy the file and replace the four <code>&lt;frame&gt;</code>
+blocks by six, 60° apart, with unique names. Because the default classes hold the shapes and masses and the frames
+hold the angles, nothing else changes:</p>
+<pre data-file="examples/ch02/hexa_frame.xml"><code class="language-xml">&lt;mujoco model="hexa frame"&gt;
+  &lt;!-- Chapter 2 quiz solution: quad_frame.xml turned into a hexacopter.
+       Only the frames changed; the body keeps the name "quad" so quad_mass.py still works. --&gt;
+  &lt;compiler angle="degree"/&gt;
+  &lt;option integrator="implicitfast"/&gt;
+
+  &lt;default&gt;
+    &lt;default class="quad"&gt;
+      &lt;default class="arm"&gt;
+        &lt;geom type="capsule" size="0.01" fromto="0 0 0  0.15 0 0" mass="0.03" rgba="0.3 0.3 0.3 1"/&gt;
+      &lt;/default&gt;
+      &lt;default class="motor"&gt;
+        &lt;geom type="cylinder" size="0.015 0.012" pos="0.15 0 0.01" mass="0.04" rgba="0.1 0.1 0.1 1"/&gt;
+      &lt;/default&gt;
+      &lt;default class="prop"&gt;
+        &lt;!-- visual only: no collisions, no shadow --&gt;
+        &lt;geom type="cylinder" size="0.06 0.002" pos="0.15 0 0.025" mass="0.005" rgba="0.6 0.8 1 0.4"
+              contype="0" conaffinity="0" castshadow="false"/&gt;
+      &lt;/default&gt;
+      &lt;default class="rotor"&gt;
+        &lt;site type="cylinder" size="0.008 0.002" pos="0.15 0 0.03" rgba="1 0.2 0.2 1"/&gt;
+      &lt;/default&gt;
+    &lt;/default&gt;
+  &lt;/default&gt;
+
+  &lt;asset&gt;
+    &lt;texture name="sky" type="skybox" builtin="gradient" rgb1="0.4 0.6 0.8" rgb2="0 0 0"
+             width="512" height="3072"/&gt;
+    &lt;texture name="grid" type="2d" builtin="checker" rgb1="0.2 0.3 0.4" rgb2="0.1 0.2 0.3"
+             mark="edge" markrgb="0.8 0.8 0.8" width="300" height="300"/&gt;
+    &lt;material name="floor" texture="grid" texrepeat="5 5" texuniform="true" reflectance="0.2"/&gt;
+  &lt;/asset&gt;
+
+  &lt;worldbody&gt;
+    &lt;light pos="0 0 1.5" dir="0 0 -1" directional="true"/&gt;
+    &lt;geom name="floor" type="plane" size="2 2 0.05" material="floor"/&gt;
+
+    &lt;body name="quad" pos="0 0 0.3" childclass="quad"&gt;
+      &lt;freejoint/&gt;
+      &lt;geom name="core" type="box" size="0.06 0.04 0.02" mass="0.7" rgba="0.2 0.2 0.25 1"/&gt;
+      &lt;site name="imu" pos="0 0 0.02" size="0.01" rgba="0 1 0 1"/&gt;
+      &lt;camera name="fpv" pos="0.07 0 0" xyaxes="0 -1 0  0 0 1"/&gt;   &lt;!-- looks forward (+x) --&gt;
+
+      &lt;!-- six arms, 60 degrees apart; arm_1 points forward (+x) --&gt;
+      &lt;frame name="arm1" euler="0 0 0"&gt;
+        &lt;geom name="arm_1" class="arm" rgba="0.8 0.2 0.2 1"/&gt;
+        &lt;geom name="motor_1" class="motor"/&gt;
+        &lt;geom name="prop_1" class="prop"/&gt;
+        &lt;site name="rotor_1" class="rotor"/&gt;
+      &lt;/frame&gt;
+      &lt;frame name="arm2" euler="0 0 60"&gt;
+        &lt;geom name="arm_2" class="arm"/&gt;
+        &lt;geom name="motor_2" class="motor"/&gt;
+        &lt;geom name="prop_2" class="prop"/&gt;
+        &lt;site name="rotor_2" class="rotor"/&gt;
+      &lt;/frame&gt;
+      &lt;frame name="arm3" euler="0 0 120"&gt;
+        &lt;geom name="arm_3" class="arm"/&gt;
+        &lt;geom name="motor_3" class="motor"/&gt;
+        &lt;geom name="prop_3" class="prop"/&gt;
+        &lt;site name="rotor_3" class="rotor"/&gt;
+      &lt;/frame&gt;
+      &lt;frame name="arm4" euler="0 0 180"&gt;
+        &lt;geom name="arm_4" class="arm"/&gt;
+        &lt;geom name="motor_4" class="motor"/&gt;
+        &lt;geom name="prop_4" class="prop"/&gt;
+        &lt;site name="rotor_4" class="rotor"/&gt;
+      &lt;/frame&gt;
+      &lt;frame name="arm5" euler="0 0 240"&gt;
+        &lt;geom name="arm_5" class="arm"/&gt;
+        &lt;geom name="motor_5" class="motor"/&gt;
+        &lt;geom name="prop_5" class="prop"/&gt;
+        &lt;site name="rotor_5" class="rotor"/&gt;
+      &lt;/frame&gt;
+      &lt;frame name="arm6" euler="0 0 300"&gt;
+        &lt;geom name="arm_6" class="arm"/&gt;
+        &lt;geom name="motor_6" class="motor"/&gt;
+        &lt;geom name="prop_6" class="prop"/&gt;
+        &lt;site name="rotor_6" class="rotor"/&gt;
+      &lt;/frame&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;</code></pre>
+<pre><code class="language-powershell">.venv\Scripts\python.exe examples\ch02\quad_mass.py examples\ch02\hexa_frame.xml</code></pre>
+<pre class="output">mass           = 1.150 kg
+centre of mass = [0.      0.      0.00274] m (in the body frame)
+inertia about x, y, z = [0.0043  0.00477 0.00879] kg m^2</pre>
+<figure><img src="../img/ch02/hexa_frame.png" alt="A hexacopter frame with six arms, one red arm pointing forward, six motors with red rotor-site discs and transparent propellers" width="480"><figcaption>hexa_frame.xml. Here arm 1 points straight forward; rotating every frame by 30° would let the drone fly "between" two arms instead.</figcaption></figure></details></div>
+</div>
+
+<p>Next, chapter 3 turns to the Python side: what exactly <code>MjModel</code> and <code>MjData</code> hold, how stepping
+works, and how to read and set the state of everything you just learned to describe.</p>
+
+</article>
+</body>
+</html>

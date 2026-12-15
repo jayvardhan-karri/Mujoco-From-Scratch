@@ -1,0 +1,334 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="13.1">
+<article class="lesson">
+
+<div class="callout note"><div class="callout-title">This course does not teach RL</div>
+<p>This course teaches MuJoCo. Reinforcement learning (RL) is a large subject of its own, with its own maths,
+algorithms and courses. This chapter is <strong>context</strong>: it shows what RL with MuJoCo looks like and gives you
+a few runnable examples, so that RL material makes sense when you meet it. It does not explain how the algorithms work
+or how to make them succeed. For that, use a dedicated RL course (lesson <a href="13-05-gpu-sim.html">13.5</a> lists
+good ones).</p></div>
+
+<p>RL courses teach the algorithms; they usually treat the simulator as a black box called "the environment". After
+twelve chapters you are in the opposite position: you know the simulator well. This short chapter shows where MuJoCo
+sits in an RL setup. You will see MuJoCo through the Gymnasium interface, write a small MuJoCo environment for drone
+hover, run one off-the-shelf training job on it, and see how thousands of simulations run at once on a GPU — just
+enough to recognise every piece later.</p>
+
+<p>This first lesson is the vocabulary. Every RL word is translated into something you already know how to do with
+<code>MjModel</code> and <code>MjData</code>.</p>
+
+<h2>The problem RL solves</h2>
+
+<p>In chapters 5, 10 and 11 you wrote controllers by hand: PD loops, gravity compensation, a cascaded drone controller.
+That works when you understand the dynamics well enough to design the controller. In
+<a href="12-03-why-walking-is-hard.html">lesson 12.3</a> you saw a problem — legged walking — where that gets very hard.</p>
+
+<p>RL flips the job around. Instead of writing the controller, you write down <em>what you want</em> as a number to
+maximize (the <strong>reward</strong>), and an algorithm searches for a controller (the <strong>policy</strong>) by trial
+and error in simulation. The price: millions of simulated trials, careful design of what the policy sees and what it is
+rewarded for, and a controller (a neural network) that is hard to analyse.</p>
+
+<h2>The loop</h2>
+
+<figure>
+<svg viewBox="0 0 640 305" width="640" style="max-width:100%;height:auto" role="img"
+ aria-label="Agent-environment loop: the policy sends an action to MuJoCo, which writes it to data.ctrl and runs several mj_step calls; MuJoCo returns an observation and a reward to the policy">
+<defs>
+<marker id="arr131" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+<path d="M0,0 L10,5 L0,10 z" style="fill:var(--text)"/></marker>
+</defs>
+<rect x="20" y="95" width="200" height="110" rx="10" style="fill:var(--bg-elev);stroke:var(--accent);stroke-width:2"/>
+<text x="120" y="128" text-anchor="middle" style="fill:var(--text);font-size:17px;font-weight:bold">Agent</text>
+<text x="120" y="153" text-anchor="middle" style="fill:var(--text);font-size:14px">policy π(a | o)</text>
+<text x="120" y="176" text-anchor="middle" style="fill:var(--text-soft);font-size:13px">a neural network</text>
+<rect x="400" y="70" width="220" height="160" rx="10" style="fill:var(--bg-elev);stroke:var(--link);stroke-width:2"/>
+<text x="510" y="100" text-anchor="middle" style="fill:var(--text);font-size:17px;font-weight:bold">Environment</text>
+<text x="510" y="125" text-anchor="middle" style="fill:var(--text);font-size:14px">data.ctrl ← action</text>
+<text x="510" y="148" text-anchor="middle" style="fill:var(--text);font-size:14px">mj_step × frame_skip</text>
+<text x="510" y="171" text-anchor="middle" style="fill:var(--text);font-size:14px">obs ← qpos, qvel, sensors</text>
+<text x="510" y="194" text-anchor="middle" style="fill:var(--text);font-size:14px">reward ← f(data)</text>
+<text x="510" y="217" text-anchor="middle" style="fill:var(--text-soft);font-size:13px">MjModel + MjData</text>
+<path d="M220,120 C290,60 330,60 398,95" style="fill:none;stroke:var(--text);stroke-width:2" marker-end="url(#arr131)"/>
+<text x="310" y="55" text-anchor="middle" style="fill:var(--text);font-size:15px">action a<tspan baseline-shift="sub" font-size="11">t</tspan></text>
+<path d="M398,205 C330,250 290,250 222,180" style="fill:none;stroke:var(--text);stroke-width:2" marker-end="url(#arr131)"/>
+<text x="290" y="290" text-anchor="middle" style="fill:var(--text);font-size:15px">observation o<tspan baseline-shift="sub" font-size="11">t+1</tspan>, reward r<tspan baseline-shift="sub" font-size="11">t+1</tspan>, done?</text>
+<text x="510" y="252" text-anchor="middle" style="fill:var(--text-soft);font-size:13px">reset(): mj_resetData + randomize</text>
+</svg>
+<figcaption>The agent–environment loop. One trip around the loop is one environment step.</figcaption>
+</figure>
+
+<p>Everything in RL happens inside this loop. The <strong>agent</strong> looks at an observation and picks an action.
+The <strong>environment</strong> applies the action, advances time, and answers with a new observation and a reward.
+Repeat until the episode ends, then reset and start again. An RL algorithm watches millions of these trips and
+gradually changes the policy so that actions leading to more reward become more likely.</p>
+
+<h2>The vocabulary, in MuJoCo terms</h2>
+
+<table>
+<tr><th>RL term</th><th>Meaning</th><th>In MuJoCo</th></tr>
+<tr><td><strong>State</strong> s</td><td>Everything needed to predict the future</td><td>The simulation state in
+<code>MjData</code>: <code>time</code>, <code>qpos</code>, <code>qvel</code>, <code>act</code>, plus the model
+parameters</td></tr>
+<tr><td><strong>Observation</strong> o</td><td>What the policy gets to see (a vector of numbers)</td><td>A
+<code>get_obs()</code> function you write: a selection of <code>qpos</code>, <code>qvel</code>,
+<code>sensordata</code>, <code>xmat</code>, target errors, …</td></tr>
+<tr><td><strong>Action</strong> a</td><td>What the policy decides</td><td>Values written to <code>data.ctrl</code>,
+usually normalized to [−1, 1] and mapped onto <code>actuator_ctrlrange</code></td></tr>
+<tr><td><strong>Transition</strong></td><td>How the state changes after an action</td><td>Write ctrl, then call
+<code>mj_step</code> several times (frame skip)</td></tr>
+<tr><td><strong>Reward</strong> r</td><td>A number saying how good that step was</td><td>A Python function of
+<code>data</code> (and the action): e.g. −distance to target − effort</td></tr>
+<tr><td><strong>Episode</strong></td><td>One attempt, from reset to the end</td><td>From <code>reset()</code> until
+termination or truncation</td></tr>
+<tr><td><strong>Reset</strong></td><td>Start a new episode</td><td><code>mj_resetData</code> (or
+<code>mj_resetDataKeyframe</code>), then randomize the start state, then <code>mj_forward</code></td></tr>
+<tr><td><strong>Termination</strong></td><td>The episode ended because of what happened (fell, crashed, reached a
+goal)</td><td>A check on <code>data</code>: height too low, tilt too large, out of bounds</td></tr>
+<tr><td><strong>Truncation</strong></td><td>The episode was cut off by a time limit</td><td>A step counter reached
+<code>max_steps</code></td></tr>
+<tr><td><strong>Policy</strong> π</td><td>The controller: observation → action</td><td>A function; in deep RL a small
+neural network (e.g. 2 layers of 64–256 units)</td></tr>
+<tr><td><strong>Return</strong> G</td><td>Total (discounted) reward of an episode</td><td><code>G = r₀ + γ r₁ + γ² r₂ +
+…</code>, with a discount γ ≈ 0.99</td></tr>
+</table>
+
+<p>The formal name for this setup is a <strong>Markov decision process</strong> (MDP). "Markov" means the future depends
+only on the current state, not on how you got there — which is literally true for MuJoCo: <code>MjModel</code> plus the
+state in <code>MjData</code> determines the next <code>mj_step</code>.</p>
+
+<h2>The whole loop in plain MuJoCo</h2>
+
+<p>Before using any RL library, here is every concept above as one small program. A cart-pole (a pole balanced on a
+sliding cart) is the "hello world" of control. It has the functions every RL environment has:
+<code>reset()</code>, <code>get_obs()</code>, and <code>step(action)</code>, and it runs two policies: random actions and
+a hand-written linear policy.</p>
+
+<pre data-file="examples/ch13/rl_loop_by_hand.py"><code class="language-python">"""Lesson 13.1: every RL concept as plain MuJoCo code (no RL library).
+
+A cart-pole: observation, action, reward, reset with randomization, frame skip,
+termination vs truncation, policy, return.
+"""
+import mujoco
+import numpy as np
+
+XML = """
+&lt;mujoco&gt;
+  &lt;option timestep="0.002"/&gt;
+  &lt;worldbody&gt;
+    &lt;body name="cart"&gt;
+      &lt;joint name="slide" type="slide" axis="1 0 0" range="-1 1"/&gt;
+      &lt;geom type="box" size="0.1 0.05 0.03" mass="1"/&gt;
+      &lt;body name="pole"&gt;
+        &lt;joint name="hinge" type="hinge" axis="0 1 0"/&gt;
+        &lt;geom type="capsule" fromto="0 0 0 0 0 0.6" size="0.02" mass="0.1"/&gt;
+      &lt;/body&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+  &lt;actuator&gt;
+    &lt;motor joint="slide" gear="10" ctrlrange="-1 1"/&gt;
+  &lt;/actuator&gt;
+&lt;/mujoco&gt;
+"""
+model = mujoco.MjModel.from_xml_string(XML)
+data = mujoco.MjData(model)
+FRAME_SKIP = 10            # 10 physics steps of 2 ms = one 20 ms decision (50 Hz)
+MAX_STEPS = 500            # 500 decisions = 10 s, then the episode is truncated
+rng = np.random.default_rng(seed=0)
+
+
+def reset():
+    mujoco.mj_resetData(model, data)
+    data.qpos[:] = rng.uniform(-0.05, 0.05, size=2)    # randomized start state
+    mujoco.mj_forward(model, data)
+    return get_obs()
+
+
+def get_obs():
+    return np.concatenate([data.qpos, data.qvel])       # [x, angle, x_dot, angle_dot]
+
+
+def step(action):
+    data.ctrl[0] = np.clip(action, -1.0, 1.0)
+    for _ in range(FRAME_SKIP):
+        mujoco.mj_step(model, data)
+    obs = get_obs()
+    reward = 1.0                                         # +1 for every step the pole stays up
+    terminated = abs(obs[1]) &gt; 0.2 or abs(obs[0]) &gt; 0.9  # pole fell or cart hit the end
+    return obs, reward, terminated
+
+
+def run_episode(policy, gamma=0.99):
+    obs = reset()
+    ret, disc_ret = 0.0, 0.0
+    for t in range(MAX_STEPS):
+        obs, reward, terminated = step(policy(obs))
+        ret += reward
+        disc_ret += gamma**t * reward
+        if terminated:
+            return ret, disc_ret, "terminated"
+    return ret, disc_ret, "truncated"                    # time limit, not failure
+
+
+def random_policy(obs):
+    return rng.uniform(-1, 1)
+
+
+def linear_policy(obs):                                  # hand-tuned weights
+    return float(np.dot([1.0, 20.0, 1.0, 2.0], obs))
+
+
+for name, policy in [("random", random_policy), ("linear", linear_policy)]:
+    for episode in range(3):
+        ret, disc, end = run_episode(policy)
+        print(f"{name:6s} episode {episode}: return {ret:5.0f}  "
+              f"discounted {disc:5.1f}  ({end})")</code></pre>
+<pre class="output">random episode 0: return    28  discounted  24.5  (terminated)
+random episode 1: return    48  discounted  38.3  (terminated)
+random episode 2: return    12  discounted  11.4  (terminated)
+linear episode 0: return   500  discounted  99.3  (truncated)
+linear episode 1: return   500  discounted  99.3  (truncated)
+linear episode 2: return   500  discounted  99.3  (truncated)</pre>
+
+<p>Let's map the code to the vocabulary.</p>
+
+<ul>
+<li><strong>Observation:</strong> <code>get_obs()</code> returns 4 numbers: cart position, pole angle, and their
+velocities. Including the velocities matters: from positions alone you can't tell whether the pole is falling or
+rising — the observation would not be Markov.</li>
+<li><strong>Action:</strong> one number in [−1, 1], written to <code>data.ctrl[0]</code>. The motor's
+<code>gear="10"</code> turns it into at most 10 N on the cart.</li>
+<li><strong>Reward:</strong> +1 per step while the pole is up. Simple and <em>sparse-ish</em>: it says nothing about
+<em>how</em> to balance.</li>
+<li><strong>Reset with randomization:</strong> every episode starts from a slightly different random state, so the
+policy can't memorize one trajectory.</li>
+<li><strong>Termination vs truncation:</strong> random actions drop the pole within 12–48 steps
+(<code>terminated</code>). The linear policy balances it until the 500-step limit (<code>truncated</code>).</li>
+<li><strong>Return:</strong> 500 for the good policy. The <em>discounted</em> return with γ = 0.99 is at most
+1/(1 − γ) = 100 for a reward of 1 per step, here 99.3 — discounting makes rewards far in the future count less.</li>
+<li><strong>Policy:</strong> <code>linear_policy</code> is just <code>action = w · obs</code> with four weights the author
+guessed. RL algorithms search for exactly such weights — except that the function is a neural network with thousands
+of weights, and the search is driven by the reward instead of by intuition.</li>
+</ul>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div><p>A policy is just a function from
+observation to action — the same kind of thing as your PD controller. The linear policy above <em>is</em> a PD-style
+controller on the pole angle and cart position. Training a policy is a search for a good function, guided by reward.
+Nothing about MuJoCo changes: you still write <code>data.ctrl</code> and call <code>mj_step</code>.</p></div>
+
+<h2>Termination vs truncation: why the difference matters</h2>
+
+<p>Both end the episode, but they mean opposite things for learning. <strong>Termination</strong> is part of the task:
+the drone crashed, there is no future reward to collect. <strong>Truncation</strong> is an artefact of training: you
+stopped the clock after 10 s, but the drone was hovering fine and would have kept earning reward. Algorithms like PPO
+estimate "how much reward is still to come" (the <strong>value</strong>). At termination that is zero; at truncation it
+is <em>not</em>, and the algorithm must keep estimating it. That is why Gymnasium's <code>step()</code> returns the two
+flags separately, and why mixing them up is a classic, silent bug that makes training worse.</p>
+
+<h2>Frame skip: physics rate vs decision rate</h2>
+
+<p>The physics runs at 500 Hz (<code>timestep = 0.002</code>), but the policy decides only every 10 steps, at 50 Hz.
+This is called <strong>frame skip</strong> or <strong>control decimation</strong>. The action is held constant between
+decisions.</p>
+<ul>
+<li>Physics needs small timesteps for stability (<a href="06-06-integrators-stability.html">lesson 6.6</a>).</li>
+<li>Policies don't need to decide 500 times a second, and each decision costs a neural-network evaluation. Fewer
+decisions per episode also make the credit-assignment problem ("which action caused this reward?") easier.</li>
+<li>Real robots run their policies at 30–100 Hz, with fast low-level loops underneath (like the PD loop of
+<a href="12-02-standing.html">lesson 12.2</a>).</li>
+</ul>
+<p>Rule of thumb: pick the lowest decision rate at which the task is still controllable. Too low and the policy can't
+react in time; too high and learning is slower.</p>
+
+<h2>Designing observations, actions and rewards</h2>
+
+<p>The RL algorithm is mostly off-the-shelf. The environment design is where <em>you</em> make the difference:</p>
+
+<h3>Observations</h3>
+<ul>
+<li>Include what's needed to act, including velocities. Prefer <em>relative</em> quantities (error to target) over
+absolute ones (world position), so the policy generalizes.</li>
+<li>Represent orientation without discontinuities. Euler angles jump at ±180°; a rotation matrix (9 numbers) or
+a quaternion is better (<a href="01-06-rotations.html">lesson 1.6</a>). Note that <code>q</code> and <code>−q</code>
+are the same rotation, so quaternions have a sign ambiguity; the rotation matrix doesn't.</li>
+<li>Only include what a real sensor could measure if you plan to run on hardware. In simulation you can see
+everything (exact velocities, contact forces); the real robot can't.</li>
+</ul>
+
+<h3>Actions</h3>
+<ul>
+<li>Normalize to [−1, 1]. Most algorithms assume this, and start with actions around 0.</li>
+<li>Choose what 0 means carefully. If 0 maps to "half thrust", an untrained drone policy starts by accelerating
+upwards. You will see in <a href="13-04-sb3-ppo.html">lesson 13.4</a> how much this matters.</li>
+<li>Higher-level actions (joint targets for a PD loop, desired attitude for a drone) are usually easier to learn
+than raw torques or motor commands.</li>
+</ul>
+
+<h3>Rewards</h3>
+<ul>
+<li>A <strong>sparse</strong> reward (+1 only when the goal is reached) is honest but very hard to learn from. A
+<strong>dense</strong>, <em>shaped</em> reward (−distance every step) gives a signal everywhere.</li>
+<li>Typical shaped reward = task term + small penalties (effort, jerkiness, tilt) + maybe an alive bonus.</li>
+<li>The policy will exploit any loophole: if lying still earns more than trying and failing, it will lie still. Always
+watch videos of trained policies, not only reward curves.</li>
+</ul>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div><p>Here is the drone-hover MDP you will build in
+<a href="13-03-custom-env.html">lesson 13.3</a>. Observation: position error, velocity, orientation (rotation matrix),
+body angular velocity from the gyro — 18 numbers. Action: 4 normalized rotor thrusts, mapped onto the X2's
+<code>ctrlrange</code> of 0–13 N. Reward: closeness to the target, staying upright, not spinning, low effort.
+Termination: crash, flip or flying out of bounds. Truncation: 10 s. Reset: random start position, tilt and drone
+mass.</p></div>
+
+<div class="callout advanced"><div class="callout-title">For advanced readers</div><p>RL algorithms fall into two big
+families. <strong>On-policy</strong> methods such as PPO learn only from data collected by the current policy and throw
+it away after each update; they are simple, robust and love many parallel environments. <strong>Off-policy</strong>
+methods such as SAC and TD3 keep a replay buffer of old experience and are more sample-efficient, which matters when
+simulation is slow or you train on real hardware. Model-based RL learns a model of the dynamics as well. Your course
+will cover all of these; the environment interface is the same for all of them.</p></div>
+
+<div class="callout ros2"><div class="callout-title">Looking ahead to ROS 2</div><p>On a robot, the
+<em>environment</em> is the real world, and the loop is a ROS 2 node: a timer at the policy rate reads the latest
+sensor messages (that is <code>get_obs()</code>), runs the network, and publishes commands (that is writing
+<code>data.ctrl</code>). Rewards and resets exist only during training. If your observation function uses data a real
+sensor can't provide, you discover it at exactly this point — design for it from the start.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>A drone-hover episode ends after 10 s while the drone is
+hovering perfectly. Is that a termination or a truncation? What about the drone hitting the floor?</p>
+<details class="solution"><summary>Show Solution</summary><p>The 10 s limit is a <strong>truncation</strong> (the clock
+ran out; the drone could have kept collecting reward). Hitting the floor is a <strong>termination</strong> (the task
+itself ended, no more reward is possible).</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>Physics runs with <code>timestep = 0.005</code> and you
+want the policy to act at 20 Hz. What frame skip do you need, and how many <code>mj_step</code> calls does a
+1000-step episode perform?</p>
+<details class="solution"><summary>Show Solution</summary><p>One decision every 1/20 = 0.05 s = 10 physics steps, so
+frame skip = 10. A 1000-step episode performs 10 000 <code>mj_step</code> calls (50 s of simulated time).</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>Why does the cart-pole observation include
+<code>qvel</code>? What would go wrong with only <code>qpos</code>?</p>
+<details class="solution"><summary>Show Solution</summary><p>Without velocities, the observation does not determine the
+future: a pole at 0.05 rad could be falling or recovering. The policy could not tell those situations apart, so it
+could not act correctly in both. (The observation would not be Markov.) Policies without velocity inputs sometimes
+compensate by stacking several past observations.</p></details></div>
+
+<div class="question"><p><strong>Question #4</strong></p><p>With reward +1 per step and γ = 0.99, what is the largest
+possible discounted return of an infinitely long episode? Of a 500-step one?</p>
+<details class="solution"><summary>Show Solution</summary><p>Infinite: 1 + 0.99 + 0.99² + … = 1/(1 − 0.99) = 100.
+500 steps: (1 − 0.99⁵⁰⁰)/(1 − 0.99) ≈ 99.3, which is exactly what the program printed.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

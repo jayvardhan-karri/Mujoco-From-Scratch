@@ -1,0 +1,306 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="1.3">
+<article class="lesson">
+
+<p>Here is a bug that almost everyone writes in their first week with MuJoCo. You want to record a trajectory, so you
+append <code>data.qpos</code> to a list after every step. Then you plot it — and get a perfectly flat line. Every
+"recorded" row contains the same numbers: the <em>last</em> state. Nothing crashed, nothing warned you. This lesson
+explains why, using the idea of <strong>views</strong> versus <strong>copies</strong>, and shows the simple habits that
+prevent it. It also clears up how to write into MuJoCo arrays like <code>data.ctrl</code> correctly.</p>
+
+<h2>Names, views and copies in NumPy</h2>
+
+<p>In Python, a variable is a <strong>name</strong> attached to an object, not a box that holds a value. Assignment
+<code>b = a</code> attaches a second name to the <em>same</em> object; it copies nothing. NumPy adds a second idea: a
+<strong>view</strong>, a new array object that looks at (part of) the <em>same memory</em> as another array. Change the
+memory through either one and both see it. A <strong>copy</strong>, by contrast, has its own memory.</p>
+
+<pre data-file="examples/ch01/views_numpy.py"><code class="language-python">import numpy as np
+
+a = np.array([10.0, 20.0, 30.0, 40.0])
+
+# 1. Plain assignment: no copy at all, just a second name for the same array.
+b = a
+b[0] = -1.0
+print("after b[0] = -1    a =", a, " (b is a:", b is a, ")")
+
+# 2. A slice is a VIEW: a window onto the same memory.
+s = a[1:3]
+s[0] = 99.0
+print("after s[0] = 99    a =", a, " shares memory:", np.shares_memory(a, s))
+
+# 3. .copy() (or np.copy) makes an independent array.
+c = a.copy()
+c[0] = 123.0
+print("after c[0] = 123   a =", a, " shares memory:", np.shares_memory(a, c))
+
+# 4. Indexing with a list (or a boolean mask) gives a COPY, not a view.
+f = a[[0, 1]]
+f[0] = 555.0
+print("after f[0] = 555   a =", a)
+
+# 5. In-place maths changes the array; normal maths makes a new one.
+v = a[0:2]
+v += 1             # in place: modifies a
+v = v * 10         # new array: the name v now points elsewhere, a is untouched
+print("after v += 1; v = v * 10    a =", a, " v =", v)</code></pre>
+
+<pre class="output">after b[0] = -1    a = [-1. 20. 30. 40.]  (b is a: True )
+after s[0] = 99    a = [-1. 99. 30. 40.]  shares memory: True
+after c[0] = 123   a = [-1. 99. 30. 40.]  shares memory: False
+after f[0] = 555   a = [-1. 99. 30. 40.]
+after v += 1; v = v * 10    a = [  0. 100.  30.  40.]  v = [   0. 1000.]</pre>
+
+<p>Case by case:</p>
+<ol>
+<li><code>b = a</code>: one array, two names. <code>b is a</code> is <code>True</code>.</li>
+<li><code>s = a[1:3]</code>: a <strong>basic slice is a view</strong>. Writing <code>s[0]</code> wrote into
+<code>a[1]</code>. <code>np.shares_memory</code> confirms it.</li>
+<li><code>a.copy()</code> (same as <code>np.copy(a)</code>) allocates new memory. Changes to <code>c</code> don't
+touch <code>a</code>.</li>
+<li>Indexing with a list of indices (<code>a[[0, 1]]</code>) or a boolean mask is "fancy indexing", and it always
+returns a <strong>copy</strong>.</li>
+<li><code>v += 1</code> modifies the array <em>in place</em> (through the view, so <code>a</code> changes), while
+<code>v = v * 10</code> computes a <em>new</em> array and re-points the name <code>v</code> at it — <code>a</code> is
+untouched.</li>
+</ol>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div>
+<p>Slices are views; <code>.copy()</code> is a copy; plain assignment is neither — it's just another name. In-place
+operations (<code>x[...] = </code>, <code>+=</code>, <code>*=</code>) change the existing memory; ordinary expressions
+(<code>x + 1</code>, <code>x * 10</code>) create a new array.</p></div>
+
+<h2>Why this matters so much in MuJoCo</h2>
+
+<p>MuJoCo keeps its state in C memory and updates it in place on every <code>mj_step</code>. The Python attributes
+<code>data.qpos</code>, <code>data.qvel</code>, <code>data.xpos</code>, <code>data.ctrl</code>… are NumPy arrays that
+<strong>view MuJoCo's memory directly</strong>. That's what makes the bindings fast, and it's also the trap. Here is the
+classic bug, with a ball sliding down a vertical slide joint:</p>
+
+<pre data-file="examples/ch01/views_bug_qpos.py"><code class="language-python"># The classic MuJoCo logging bug: storing data.qpos without copying it.
+import mujoco
+import numpy as np
+
+XML = """
+&lt;mujoco&gt;
+  &lt;worldbody&gt;
+    &lt;body pos="0 0 1"&gt;
+      &lt;joint name="slide" type="slide" axis="0 0 1"/&gt;
+      &lt;geom type="sphere" size="0.1" mass="1"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;
+"""
+model = mujoco.MjModel.from_xml_string(XML)
+data = mujoco.MjData(model)
+
+wrong, right = [], []
+for step in range(5):
+    for _ in range(50):
+        mujoco.mj_step(model, data)
+    wrong.append(data.qpos)          # BUG: stores a reference to MuJoCo's live array
+    right.append(data.qpos.copy())   # FIX: stores a snapshot of the current values
+
+print("wrong:", np.array(wrong).ravel())
+print("right:", np.array(right).ravel())
+print("all 'wrong' entries are the same object:", all(x is wrong[0] for x in wrong))
+print("...and that object is data.qpos itself:", wrong[0] is data.qpos)</code></pre>
+
+<pre class="output">wrong: [-1.231155 -1.231155 -1.231155 -1.231155 -1.231155]
+right: [-0.050031 -0.198162 -0.444393 -0.788724 -1.231155]
+all 'wrong' entries are the same object: True
+...and that object is data.qpos itself: True</pre>
+
+<p>The <code>wrong</code> list holds five references to the very same array — <code>data.qpos</code> itself — so all
+five "rows" show whatever <code>qpos</code> contains <em>now</em>, i.e. the final value. The <code>right</code> list holds
+five independent snapshots. (The slide joint's <code>qpos</code> is the displacement from the starting position, so it
+goes negative as the ball falls — see <a href="02-06-joints.html">lesson 2.6</a>.)</p>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p>Whenever you store an array from <code>data</code> or <code>model</code> for later — in a list, a dict, an attribute,
+a replay buffer — <strong>copy it</strong>: <code>data.qpos.copy()</code>. This applies to every array:
+<code>qvel</code>, <code>xpos</code>, <code>sensordata</code>, <code>data.body("ball").xpos</code>, and to slices of them.
+The bug is silent: no error, just wrong data.</p></div>
+
+<h2>What updates by itself, and what doesn't?</h2>
+
+<p>It helps to know exactly which reads are "live" and which are frozen snapshots:</p>
+
+<pre data-file="examples/ch01/views_mujoco_slices.py"><code class="language-python"># Which MuJoCo reads update by themselves, and which are frozen snapshots?
+import mujoco
+
+XML = """
+&lt;mujoco&gt;
+  &lt;worldbody&gt;
+    &lt;body name="ball" pos="0 0 1"&gt;
+      &lt;freejoint/&gt;
+      &lt;geom type="sphere" size="0.1"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;
+"""
+model = mujoco.MjModel.from_xml_string(XML)
+data = mujoco.MjData(model)
+
+z = data.qpos[2]                 # ONE element -&gt; a plain number (a snapshot)
+pos = data.qpos[0:3]             # a slice -&gt; a view into data.qpos
+pos_copy = data.qpos[0:3].copy() # a slice, copied -&gt; a snapshot
+xpos = data.body("ball").xpos    # named access also returns a view (lesson 3.4)
+
+for _ in range(250):             # simulate 0.5 s
+    mujoco.mj_step(model, data)
+
+print(f"z        = {z}   (number taken before stepping: unchanged)")
+print(f"pos      = {pos}   (view: follows the simulation)")
+print(f"pos_copy = {pos_copy}   (copy: unchanged)")
+print(f"xpos     = {xpos}   (view of data.xpos)")</code></pre>
+
+<pre class="output">z        = 1.0   (number taken before stepping: unchanged)
+pos      = [ 0.        0.       -0.231155]   (view: follows the simulation)
+pos_copy = [0. 0. 1.]   (copy: unchanged)
+xpos     = [ 0.        0.       -0.221345]   (view of data.xpos)</pre>
+
+<ul>
+<li><code>data.qpos[2]</code> — indexing a <strong>single element</strong> returns a plain number (a NumPy
+<code>float64</code> scalar), copied out at that moment. Safe to store. That's why the logging in
+<a href="00-07-first-simulation.html">lesson 0.7</a> worked without <code>.copy()</code>.</li>
+<li><code>data.qpos[0:3]</code> — a slice: a <strong>view</strong>. It kept following the simulation.</li>
+<li><code>data.qpos[0:3].copy()</code> — a snapshot.</li>
+<li><code>data.body("ball").xpos</code> — named access also returns views into <code>data.xpos</code>.</li>
+</ul>
+
+<p>Did you notice that <code>xpos</code> (−0.2213) is not equal to <code>pos</code> (−0.2312)? That's the
+"<code>xpos</code> lags one step behind <code>qpos</code>" effect from the warning in lesson 0.7, visible in real numbers:
+<code>mj_step</code> computes <code>xpos</code> from the state at the start of the last step.</p>
+
+<div class="callout tip"><div class="callout-title">Tip</div>
+<p>Holding a view on purpose can be convenient: <code>pos = data.qpos[0:3]</code> once, before the loop, and
+<code>pos</code> always shows the current position. Just never put it in a list.</p></div>
+
+<h2>Writing into MuJoCo arrays: <code>data.ctrl</code> and friends</h2>
+
+<p>The same ideas apply in the other direction, when you <em>send</em> values to MuJoCo — motor commands in
+<code>data.ctrl</code>, a new state in <code>data.qpos</code>. Here's what works and what silently doesn't, on a model
+with two motors:</p>
+
+<pre data-file="examples/ch01/ctrl_assignment.py"><code class="language-python"># Writing into MuJoCo's arrays: what works, and the traps.
+import mujoco
+import numpy as np
+
+XML = """
+&lt;mujoco&gt;
+  &lt;worldbody&gt;
+    &lt;body&gt;
+      &lt;joint name="hinge" type="hinge" axis="0 1 0"/&gt;
+      &lt;geom type="capsule" fromto="0 0 0 0.5 0 0" size="0.05"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+  &lt;actuator&gt;
+    &lt;motor name="m1" joint="hinge"/&gt;
+    &lt;motor name="m2" joint="hinge"/&gt;
+  &lt;/actuator&gt;
+&lt;/mujoco&gt;
+"""
+model = mujoco.MjModel.from_xml_string(XML)
+data = mujoco.MjData(model)
+original = data.ctrl                       # remember the array object MuJoCo gave us
+
+data.ctrl[:] = [0.5, -0.5]                 # 1. slice assignment: writes INTO the array
+print("1.", data.ctrl)
+
+data.ctrl[0] = 2.0                         # 2. element assignment: also in place
+print("2.", data.ctrl)
+
+data.ctrl = np.array([3.0, 4.0])           # 3. whole-attribute assignment: MuJoCo copies the values in
+print("3.", data.ctrl, "| still the same array object:", data.ctrl is original)
+
+ctrl = data.ctrl                           # 4. TRAP: rebinding a local name changes nothing in data
+ctrl = np.array([7.0, 7.0])
+print("4.", data.ctrl)
+
+u = data.ctrl.copy()                       # 5. TRAP: editing a copy changes nothing in data
+u[:] = 9.0
+print("5.", data.ctrl)
+
+try:                                       # 6. the size must match model.nu
+    data.ctrl = [1.0, 2.0, 3.0]
+except ValueError as err:
+    print("6. ValueError:", err)</code></pre>
+
+<pre class="output">1. [ 0.5 -0.5]
+2. [ 2.  -0.5]
+3. [3. 4.] | still the same array object: True
+4. [3. 4.]
+5. [3. 4.]
+6. ValueError: could not broadcast input array from shape (3,) into shape (2,)</pre>
+
+<ol>
+<li><code>data.ctrl[:] = [...]</code> writes <strong>into</strong> MuJoCo's array. This is the idiom you'll see in most
+MuJoCo code; it reads as "replace the contents".</li>
+<li>Assigning one element, <code>data.ctrl[0] = 2.0</code>, is also in place.</li>
+<li><code>data.ctrl = np.array([3.0, 4.0])</code> — in plain NumPy this would just re-point a name. But
+<code>data.ctrl</code> is an attribute of a MuJoCo object, and the bindings handle the assignment by <strong>copying the
+values into MuJoCo's existing array</strong>. The program proves it: afterwards <code>data.ctrl</code> is still the same
+array object as before. So in MuJoCo 4.1 both forms work.</li>
+<li>The real trap is a <strong>local name</strong>: <code>ctrl = data.ctrl</code> followed by
+<code>ctrl = np.array(...)</code> only re-points your variable <code>ctrl</code>; MuJoCo never sees the new values.
+(<code>ctrl[:] = ...</code> would have worked, because <code>ctrl</code> was a view.)</li>
+<li>Likewise, editing a <code>.copy()</code> changes only the copy.</li>
+<li>The number of values must match: <code>data.ctrl</code> has exactly <code>model.nu</code> entries (one per actuator),
+and a wrong size raises <code>ValueError</code>.</li>
+</ol>
+
+<div class="callout best-practice"><div class="callout-title">Best practice</div>
+<p>Write <code>data.ctrl[:] = u</code> (or <code>data.qpos[:] = ...</code>). It works with every version of the bindings,
+makes the "write into MuJoCo" intent obvious to readers, and works identically on views and local names. Read with
+<code>.copy()</code> whenever you keep the value.</p></div>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>A drone controller typically does <code>motor_cmds = mixer(thrust, torques)</code> then
+<code>data.ctrl[:] = motor_cmds</code> every step. And in RL, observations built from <code>data.qpos</code> must be
+copies (<code>np.concatenate</code> already returns a new array, so <code>np.concatenate([data.qpos, data.qvel])</code> is
+safe) — otherwise every stored observation in a replay buffer would silently change to the latest state.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>What does this print?</p>
+<pre><code class="language-python">import numpy as np
+a = np.zeros(4)
+b = a[2:]
+b[:] = 7
+c = a[[0, 1]]
+c[:] = 5
+print(a)</code></pre>
+<details class="solution"><summary>Show Solution</summary><p><code>[0. 0. 7. 7.]</code>. <code>b</code> is a slice,
+a view, so writing it changes <code>a</code>. <code>c</code> came from fancy indexing (a list of indices), so it's a
+copy and <code>a</code> is unaffected.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>Which of these lines store values that will <em>not</em>
+change on later <code>mj_step</code> calls? (a) <code>log.append(data.qvel)</code>, (b)
+<code>log.append(data.qvel[0])</code>, (c) <code>log.append(data.qvel[0:3])</code>, (d)
+<code>log.append(data.qvel.copy())</code>, (e) <code>log.append(np.linalg.norm(data.qvel))</code></p>
+<details class="solution"><summary>Show Solution</summary><p>(b), (d) and (e). (b) is a single element → a scalar;
+(d) is an explicit copy; (e) computes a new number. (a) is the live array and (c) is a view of it.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>This controller never moves the robot. Why?</p>
+<pre><code class="language-python">u = data.ctrl
+for step in range(1000):
+    u = np.array([0.5, -0.5])
+    mujoco.mj_step(model, data)</code></pre>
+<details class="solution"><summary>Show Solution</summary><p><code>u = np.array(...)</code> re-points the local name
+<code>u</code> at a new array; MuJoCo's <code>data.ctrl</code> stays zero. Write <code>u[:] = [0.5, -0.5]</code> or
+better, <code>data.ctrl[:] = [0.5, -0.5]</code>.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

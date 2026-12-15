@@ -1,0 +1,550 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="17.6">
+<article class="lesson">
+
+<p>Studio's full interface is great for inspecting a model. For a demo, a recording or a dashboard next to a real
+drone it is mostly in the way. The Studio documentation (<code>doc/studio/python_plugins.rst</code>) names the
+alternative a <strong>minimal viewport</strong>: leave out <code>studio_app.App()</code> and register only your own
+<code>plugin.ViewerPlugin</code>. You get a clean window with Studio's Filament renderer, and nothing on it you didn't
+put there.</p>
+
+<p>The catch: <code>App</code> was doing a lot of work. Without it, nobody moves the camera when you drag the mouse,
+nobody draws a panel, nobody reacts to keys. In this lesson we put back exactly what a drone view needs: a follow
+camera, mouse orbit, 3D markers for the waypoints and the trail, and a safe way to get data from the simulation
+thread to the viewer thread.</p>
+
+<h2>What a ViewerPlugin gets</h2>
+
+<p>A <code>ViewerPlugin</code> runs on the viewer thread. Its <code>self.viewer</code> (filled in by Studio before
+your first handler runs) gives you:</p>
+
+<table>
+<tr><th>Attribute</th><th>What it is</th></tr>
+<tr><td><code>model</code>, <code>data</code></td><td>The viewer's own copies. <code>data</code> has the newest state
+from the simulation thread, after <code>mj_forward</code>. Read them; never write them.</td></tr>
+<tr><td><code>camera</code></td><td>The <code>MjvCamera</code> the scene is drawn from. Yours to move.</td></tr>
+<tr><td><code>vis_options</code>, <code>perturb</code></td><td>The <code>MjvOption</code> and <code>MjvPerturb</code>
+the renderer uses.</td></tr>
+<tr><td><code>extra_geoms</code></td><td>A Python list of <code>MjvGeom</code>, drawn every frame on top of the model.</td></tr>
+<tr><td><code>upload_image(...)</code></td><td>Turns an image into a GUI texture (next lesson).</td></tr>
+<tr><td><code>send_to_sim(message)</code></td><td>Sends an event or snapshot to the simulation thread.</td></tr>
+<tr><td><code>client_camera</code></td><td><code>None</code> in a window; set in the browser, where the browser moves the
+camera itself (lesson 17.8).</td></tr>
+</table>
+
+<p>And these lifecycle events, in this order (from the "Lifecycle Events" table of the docs):</p>
+
+<table>
+<tr><th>Event</th><th>When</th></tr>
+<tr><td><code>ViewerInitEvent</code></td><td>Once at start-up (<code>self.viewer</code> is set here).</td></tr>
+<tr><td><code>PostModelEvent</code></td><td>A model arrived and <code>viewer.model</code>/<code>viewer.data</code> are ready:
+reset anything that depends on the model. <code>extra_geoms</code> has just been emptied.</td></tr>
+<tr><td><code>UpdateEvent</code></td><td>Every frame: move the camera, fill <code>extra_geoms</code>, prepare data,
+upload textures.</td></tr>
+<tr><td><code>BuildGuiEvent</code></td><td>Every frame, right after: submit Dear ImGui widgets, nothing else.</td></tr>
+<tr><td><code>ExitEvent</code></td><td>Once, when the viewer closes. Release resources; never return <code>True</code>.</td></tr>
+</table>
+
+<p>A handler is any method decorated with <code>@messages.handler</code> whose second parameter is annotated with the
+event class: the annotation is how Studio knows what to call it for, so it is required. Handler names don't matter,
+but a subclass that overrides a handler must decorate its version again, or the override stops being a handler.</p>
+
+<h2>Getting data from the simulation thread</h2>
+
+<p>Our overlay needs things the viewer cannot compute: the controller's current waypoint, the battery estimate, the
+trail of recent positions (and next lesson an onboard-camera image). They are made on the simulation thread and read
+on the viewer thread, 60 times per second. Two rules keep that safe:</p>
+
+<ol>
+<li><strong>Hand over a complete, immutable snapshot</strong>, not a live object. The simulation builds a new
+<code>OverlayFrame</code> every frame with <em>copies</em> of every array. Slices of <code>MjData</code> such as
+<code>data.qpos[:3]</code> are views that the next <code>mj_step</code> overwrites (lesson
+<a href="01-03-views-vs-copies.html">1.3</a>); the docs warn about exactly this.</li>
+<li><strong>Protect the hand-over with a lock</strong>, and hold it only for the swap. The viewer then works on its own
+reference, without the lock, for as long as it likes.</li>
+</ol>
+
+<p>Anything that <em>is</em> in <code>mjData</code> (positions, velocities, sensor values) the viewer already has in
+<code>self.viewer.data</code>. You don't need to send it, although we do for the drone's position so that the
+markers and the text always come from the same moment.</p>
+
+<p>Here is the toolbox for the rest of the chapter. It has no window code, so its self-test runs anywhere:</p>
+
+<pre data-file="examples/ch17/studio_overlay.py"><code class="language-python">"""studio_overlay.py - overlay toolbox shared by lessons 17.6-17.9 (no window needed).
+
+  OverlayFrame   what the overlay shows that is NOT in mjData (made by the sim thread)
+  SharedSlot     lock-protected hand-over of the newest frame to the viewer thread
+  Trail          recent drone positions
+  marker_geoms   3D markers as a list of MjvGeom (waypoints, trail, line to the target)
+  copy_to_scene  put such a list into an MjvScene (the classic viewer's user_scn)
+  FollowCamera   smooth chase camera for any MjvCamera (camera_pose: did the user move it?)
+  status_rows    the text of the status panel
+"""
+import dataclasses
+import threading
+
+import mujoco
+import numpy as np
+
+GREY = np.array([0.75, 0.78, 0.82, 0.6], np.float32)
+MAGENTA = np.array([0.95, 0.15, 0.6, 1.0], np.float32)
+CYAN = np.array([0.1, 0.8, 0.95, 0.9], np.float32)
+
+
+@dataclasses.dataclass(frozen=True)
+class OverlayFrame:
+    t: float                    # simulation time [s]
+    pos: np.ndarray             # drone position [m]
+    yaw: float                  # heading [rad]
+    speed: float                # [m/s]
+    battery: float              # [%]
+    waypoints: np.ndarray       # (n, 3)
+    index: int                  # waypoint the drone is flying to
+    lap: int
+    trail: np.ndarray           # (k, 3), oldest first
+    image: np.ndarray | None = None   # onboard camera, (h, w, 3) uint8
+    image_id: int = 0                 # changes whenever `image` does
+
+
+def make_frame(mission, trail, image=None, image_id=0):
+    """Build an OverlayFrame from a studio_mission.Mission (copies everything)."""
+    s = mission.status()
+    return OverlayFrame(t=s["t"], pos=s["pos"].copy(), yaw=s["yaw"], speed=s["speed"],
+                        battery=s["battery"], waypoints=mission.waypoints.copy(), index=s["index"],
+                        lap=s["lap"], trail=trail.points(), image=image, image_id=image_id)
+
+
+class SharedSlot:
+    """The sim thread put()s a new frame, the viewer thread get()s the newest one."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._frame = None
+
+    def put(self, frame):
+        with self._lock:
+            self._frame = frame
+
+    def get(self):
+        with self._lock:
+            return self._frame
+
+
+class Trail:
+    """The last `max_points` positions, at least `spacing` metres apart."""
+
+    def __init__(self, max_points=150, spacing=0.1):
+        self.max_points, self.spacing, self._pts = max_points, spacing, []
+
+    def add(self, pos):
+        if not self._pts or np.linalg.norm(pos - self._pts[-1]) &gt;= self.spacing:
+            self._pts = (self._pts + [np.array(pos, float)])[-self.max_points:]
+
+    def points(self):
+        return np.array(self._pts).reshape(-1, 3)
+
+
+def sphere(pos, radius, rgba):
+    g = mujoco.MjvGeom()
+    mujoco.mjv_initGeom(g, int(mujoco.mjtGeom.mjGEOM_SPHERE), np.full(3, radius),
+                        np.asarray(pos, float), np.eye(3).ravel(), rgba)
+    return g
+
+
+def segment(a, b, width, rgba):
+    g = mujoco.MjvGeom()
+    mujoco.mjv_initGeom(g, int(mujoco.mjtGeom.mjGEOM_CAPSULE), np.zeros(3), np.zeros(3),
+                        np.eye(3).ravel(), rgba)
+    mujoco.mjv_connector(g, int(mujoco.mjtGeom.mjGEOM_CAPSULE), width,
+                         np.asarray(a, float), np.asarray(b, float))
+    return g
+
+
+def marker_geoms(frame):
+    """Waypoints (grey, the current one magenta), a line to it, and the trail (cyan)."""
+    geoms = [sphere(p, 0.12 if i == frame.index else 0.06, MAGENTA if i == frame.index else GREY)
+             for i, p in enumerate(frame.waypoints)]
+    geoms.append(segment(frame.pos, frame.waypoints[frame.index], 0.006, MAGENTA))
+    geoms += [segment(a, b, 0.012, CYAN) for a, b in zip(frame.trail[:-1], frame.trail[1:])]
+    return geoms
+
+
+def copy_to_scene(geoms, scn):
+    """Copy MjvGeoms into an MjvScene such as the classic viewer's user_scn."""
+    scn.ngeom = 0
+    for g in geoms[:scn.maxgeom]:
+        dst = scn.geoms[scn.ngeom]
+        mujoco.mjv_initGeom(dst, g.type, g.size, g.pos, g.mat.ravel(), g.rgba)
+        dst.size[:] = g.size      # initGeom reads a capsule size as (radius, half-length)
+        scn.ngeom += 1
+
+
+def camera_pose(cam):
+    """The numbers a user changes when moving an MjvCamera with the mouse."""
+    return (cam.azimuth, cam.elevation, cam.distance, *cam.lookat)
+
+
+class FollowCamera:
+    """Chase camera: looks at the drone from behind and above, smoothed over frames."""
+
+    def __init__(self, distance=4.0, elevation=-20.0, smooth=0.1, turn=0.04):
+        self.distance, self.elevation, self.smooth, self.turn = distance, elevation, smooth, turn
+        self._started = False
+
+    def update(self, cam, pos, yaw):
+        cam.type = int(mujoco.mjtCamera.mjCAMERA_FREE)
+        if not self._started:                           # first frame: jump straight there
+            cam.lookat[:], cam.azimuth, self._started = pos, np.degrees(yaw), True
+        cam.lookat[:] = (1 - self.smooth) * cam.lookat + self.smooth * np.asarray(pos)
+        turn = (np.degrees(yaw) - cam.azimuth + 180.0) % 360.0 - 180.0    # shortest way round
+        cam.azimuth += self.turn * turn
+        cam.distance, cam.elevation = self.distance, self.elevation
+
+
+def status_rows(frame):
+    """(label, value) pairs for a status panel."""
+    wp = frame.waypoints[frame.index]
+    return [("altitude", f"{frame.pos[2]:.2f} m"),
+            ("speed", f"{frame.speed:.2f} m/s"),
+            ("battery", f"{frame.battery:.0f} %"),
+            ("waypoint", f"{frame.index} -&gt; ({wp[0]:.0f}, {wp[1]:.0f}, {wp[2]:.1f})"),
+            ("lap", f"{frame.lap + 1}"),
+            ("sim time", f"{frame.t:.1f} s")]
+
+
+if __name__ == "__main__":                 # self-test: no window, just the data path
+    import studio_mission as sm
+
+    model, data = sm.load_quadrotor()
+    mission, trail, slot = sm.Mission(model, data), Trail(), SharedSlot()
+
+    def sim_thread():
+        for _ in range(300):                  # 5 s of flight in 1/60 s frames
+            mission.advance(1 / 60)
+            trail.add(data.qpos[:3])
+            slot.put(make_frame(mission, trail))
+
+    worker = threading.Thread(target=sim_thread)
+    worker.start()
+    worker.join()
+    frame = slot.get()
+    geoms = marker_geoms(frame)
+    print(f"frame at t = {frame.t:.2f} s, trail {len(frame.trail)} points, {len(geoms)} marker geoms")
+    scn = mujoco.MjvScene(model, maxgeom=500)
+    copy_to_scene(geoms, scn)
+    print("copied into an MjvScene:", scn.ngeom, "geoms")
+    cam, follow = mujoco.MjvCamera(), FollowCamera()
+    for _ in range(120):
+        follow.update(cam, frame.pos, frame.yaw)
+    print("camera looks at", cam.lookat.round(2), "drone at", frame.pos.round(2),
+          f"azimuth {cam.azimuth:.0f} deg, drone yaw {np.degrees(frame.yaw):.0f} deg")
+    for label, value in status_rows(frame):
+        print(f"  {label:9s} {value}")</code></pre>
+<pre class="output">frame at t = 5.00 s, trail 100 points, 105 marker geoms
+copied into an MjvScene: 105 geoms
+camera looks at [1.11 4.02 2.48] drone at [1.11 4.02 2.48] azimuth 174 deg, drone yaw 174 deg
+  altitude  2.48 m
+  speed     2.96 m/s
+  battery   94 %
+  waypoint  3 -&gt; (0, 4, 2.5)
+  lap       1
+  sim time  5.0 s</pre>
+
+<ul>
+<li><code>OverlayFrame</code> is a <em>frozen</em> dataclass: Python refuses to reassign its fields after creation.
+(The NumPy arrays inside could still be changed in place; by convention nobody does.) <code>make_frame</code> copies
+the arrays into it, so the next <code>mj_step</code> can't change a frame the viewer is drawing.</li>
+<li><code>SharedSlot</code> is the whole hand-over: a lock and one reference. (Swapping one reference happens to be
+atomic in CPython anyway; the lock makes the intent explicit and stays correct when you later store two related
+things.) The self-test fills it from a real second thread.</li>
+<li><code>marker_geoms</code> builds <code>MjvGeom</code>s with <code>mjv_initGeom</code> and, for line segments,
+<code>mjv_connector</code> (lesson <a href="04-09-vis-options-markers.html">4.9</a>). <code>copy_to_scene</code> is for
+the classic viewer in lesson 17.9. Note the size fix-up in it: <code>mjv_initGeom</code> reads a capsule's
+<code>size</code> as (radius, half-length), while a finished capsule <code>MjvGeom</code> stores
+(radius, radius, half-length). Without that line every trail segment came out as a short stub.</li>
+<li><code>FollowCamera</code> is a chase camera for a free <code>MjvCamera</code>: the look-at point moves 10 % of the
+way to the drone each frame, and the azimuth turns 4 % of the way to the drone's heading (the shortest way round), so
+the view stays smooth when the drone turns at a waypoint.</li>
+</ul>
+
+<h2>The minimal viewport</h2>
+
+<pre data-file="examples/ch17/studio_minimal_viewport.py"><code class="language-python"># check_site: skip   (opens a MuJoCo Studio window; run it with --seconds 10)
+"""Lesson 17.6: a minimal Studio viewport - no Studio UI, only our own ViewerPlugin.
+
+The drone flies its waypoint loop. A follow camera chases it; drag or scroll with
+the mouse to look around yourself (that switches the follow camera off); F switches
+it on and off. Waypoints and the drone's trail are drawn with extra_geoms.
+"""
+import argparse
+import time
+
+import mujoco
+from mujoco.studio import launch_native, messages, plugin, ux, viewer_protocol
+from mujoco.studio.app import inputs
+from mujoco.studio.dear_imgui import dear_imgui as imgui
+
+import studio_mission as sm
+import studio_overlay as so
+
+
+class DroneView(plugin.ViewerPlugin):
+    """Runs on the viewer thread: camera and 3D markers, from the newest frame in `slot`."""
+
+    def __init__(self, slot):
+        self.slot = slot
+        self.follow, self.pose_set = True, None
+        self.chase = so.FollowCamera()
+        self.perturb = mujoco.MjvPerturb()   # our own: the mouse can never push the drone
+        self.ux_state = ux.UxState()
+        self.frame_shown = None
+
+    @messages.handler
+    def on_update(self, _: messages.UpdateEvent) -&gt; None:
+        v, frame = self.viewer, self.slot.get()
+        if frame is None:
+            return
+        if not imgui.GetIO().WantCaptureKeyboard and imgui.IsKeyPressed(imgui.Key.F, False):
+            self.follow = not self.follow
+        inputs.handle_mouse_events(v.model, v.data, v.camera, v.vis_options, self.perturb,
+                                   self.ux_state, move_camera=v.client_camera is None)
+        if self.follow and self.pose_set is not None and so.camera_pose(v.camera) != self.pose_set:
+            self.follow = False                     # the user moved the view: hand it over
+        if self.follow:
+            self.chase.update(v.camera, frame.pos, frame.yaw)
+        self.pose_set = so.camera_pose(v.camera)
+        if frame is not self.frame_shown:          # rebuild markers only for a new frame
+            v.extra_geoms[:] = so.marker_geoms(frame)
+            self.frame_shown = frame
+
+def main(view_class=DroneView):
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--seconds", type=float, default=0, help="close after N seconds (0: never)")
+    args = ap.parse_args()
+    model, data = sm.load_quadrotor()
+    mission, trail, slot, pacer = sm.Mission(model, data), so.Trail(), so.SharedSlot(), sm.Pacer()
+    config = viewer_protocol.ViewerConfig(title="Minimal viewport", width=1280, height=720,
+                                          gfx="opengl_headless")   # see lesson 17.5
+    start = time.perf_counter()
+    with launch_native.launch(config, plugins=[view_class(slot)]) as handle:
+        while handle.is_running():
+            if args.seconds and time.perf_counter() - start &gt; args.seconds:
+                break
+            mission.advance(1 / 60)                   # physics + controller, one frame's worth
+            trail.add(data.qpos[:3])
+            slot.put(so.make_frame(mission, trail))   # hand the overlay data to the viewer
+            pacer.wait(data.time)                     # real time
+            model, data = handle.sync(model, data)    # send the state; always rebind
+    print(f"closed after {time.perf_counter() - start:.1f} s of wall time, "
+          f"{data.time:.1f} s simulated, {mission.lap} laps")
+
+
+if __name__ == "__main__":
+    main()</code></pre>
+<pre><code class="language-powershell">.venv\Scripts\python.exe examples\ch17\studio_minimal_viewport.py --seconds 10</code></pre>
+<pre class="output">closed after 10.1 s of wall time, 10.0 s simulated, 1 laps</pre>
+
+<figure><img src="../img/ch17/studio_minimal_viewport.jpg" alt="A clean 3D view: the drone with a cyan trail behind it, a magenta target sphere and grey waypoint spheres" width="1000">
+<figcaption>The minimal viewport: no menus, no panels. Cyan: the trail; magenta: the waypoint the drone is flying
+to; grey: the others. The thin black line under the drone is its rangefinder, drawn by MuJoCo itself.</figcaption></figure>
+
+<p>Walking through <code>on_update</code>:</p>
+<ul>
+<li><strong>Keys.</strong> <code>imgui.IsKeyPressed(imgui.Key.F, False)</code> is true in the one frame the key goes
+down; <code>False</code> switches off key repeat. We check <code>WantCaptureKeyboard</code> first, so typing into some
+text field never toggles the camera.</li>
+<li><strong>Mouse orbit without App.</strong> <code>mujoco.studio.app.inputs.handle_mouse_events(model, data, camera,
+vis_options, perturb, ux_state)</code> is the function <code>App</code> itself uses: left drag orbits, right drag pans,
+the wheel zooms, double-clicks pick. It needs a <code>ux.UxState()</code> for its bookkeeping (which camera mode is
+active, for example); a fresh one of our own is fine. <code>move_camera=v.client_camera is None</code> lets the browser
+move its own camera in lesson 17.8.</li>
+<li><strong>A private <code>MjvPerturb</code>.</strong> Whatever the mouse selects or drags is written into the
+<code>perturb</code> you pass. Give it <code>self.viewer.perturb</code> and a double-click would highlight the drone,
+<kbd>Ctrl</kbd>+drag would draw a pull spring, and as soon as <code>App</code> is added (its
+<code>apply_perturb</code> sends <code>viewer.perturb</code> to the simulation as a force) it would really push the
+drone. Our own <code>MjvPerturb()</code> is neither drawn nor applied: the mouse can only move the camera.</li>
+<li><strong>Who owns the camera.</strong> We remember the pose we set last frame. If the camera is somewhere else now,
+the user moved it, and the follow camera steps aside until <kbd>F</kbd>. The test happens <em>after</em> the mouse
+handling, so it catches a drag in the window, and in lesson 17.8 also one made in the browser.</li>
+<li><strong>Markers only when there is news.</strong> Building ~105 <code>MjvGeom</code>s takes about a millisecond
+in Python. The simulation publishes about once per displayed frame anyway, but checking
+<code>frame is not self.frame_shown</code> costs nothing and keeps a stalled simulation from costing the viewer
+anything. The list's contents are replaced in place (<code>v.extra_geoms[:] = ...</code>), like the
+<code>clear()</code> and <code>append()</code> of the docs' example; the viewer draws whatever is in it at render
+time.</li>
+</ul>
+
+<p>The simulation side is the loop from lesson 17.5 plus two lines: add the position to the trail, and
+<code>slot.put(...)</code> a fresh frame before <code>sync</code>.</p>
+
+<div class="callout tip"><div class="callout-title">Tip</div><p>Pictures of Studio windows for this chapter were made with
+<code>examples/ch17/studio_screenshot.py</code>. It runs a script and wraps <code>Window.Present()</code> (in
+<code>opengl_headless</code> mode every frame passes through it as a NumPy image) to save one frame. Nothing is read
+from the screen, so no other window can end up in the picture.</p></div>
+
+<h2>Keep the viewer thread light</h2>
+
+<p>Everything in <code>UpdateEvent</code> and <code>BuildGuiEvent</code> runs between two frames. The docs ask for
+60 Hz: about 16 ms per frame for <em>everything</em>, including Studio's own rendering. How much is left for you? This
+plugin burns a given number of milliseconds of pure-Python work per frame and counts frames:</p>
+
+<pre data-file="examples/ch17/studio_frame_budget.py"><code class="language-python"># check_site: skip   (opens a MuJoCo Studio window for a few seconds)
+"""Lesson 17.6: what slow viewer-thread code costs. Measures the viewer's frame rate.
+
+    .venv\\Scripts\\python.exe examples\\ch17\\studio_frame_budget.py --work-ms 0
+    .venv\\Scripts\\python.exe examples\\ch17\\studio_frame_budget.py --work-ms 40
+"""
+import argparse
+import time
+
+from mujoco.studio import launch_native, messages, plugin, viewer_protocol
+
+import studio_mission as sm
+
+
+class SlowPlugin(plugin.ViewerPlugin):
+    """Burns `work_ms` of pure-Python CPU time in every UpdateEvent, and counts frames."""
+
+    def __init__(self, work_ms):
+        self.work_s, self.frames = work_ms / 1000, 0
+
+    @messages.handler
+    def on_update(self, _: messages.UpdateEvent) -&gt; None:
+        self.frames += 1
+        end = time.perf_counter() + self.work_s
+        while time.perf_counter() &lt; end:      # stands for "heavy work": geometry, I/O, ...
+            pass
+
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--work-ms", type=float, default=0.0)
+ap.add_argument("--seconds", type=float, default=6.0)
+args = ap.parse_args()
+model, data = sm.load_quadrotor()
+mission, pacer, slow = sm.Mission(model, data), sm.Pacer(), SlowPlugin(args.work_ms)
+config = viewer_protocol.ViewerConfig(title="Frame budget", width=960, height=540, gfx="opengl_headless")
+with launch_native.launch(config, plugins=[slow]) as handle:
+    model, data = handle.sync(model, data)
+    time.sleep(1.0)                                  # let the window open before measuring
+    frames0, start, sim0 = slow.frames, time.perf_counter(), data.time
+    while handle.is_running() and time.perf_counter() - start &lt; args.seconds:
+        mission.advance(1 / 60)
+        pacer.wait(data.time)
+        model, data = handle.sync(model, data)
+    wall = time.perf_counter() - start
+print(f"{args.work_ms:.0f} ms of work per frame: viewer {(slow.frames - frames0) / wall:5.1f} frames/s, "
+      f"simulation {(data.time - sim0) / wall:.2f} x real time")</code></pre>
+<pre class="output">0 ms of work per frame: viewer  59.5 frames/s, simulation 1.00 x real time
+10 ms of work per frame: viewer  58.5 frames/s, simulation 1.00 x real time
+40 ms of work per frame: viewer  18.3 frames/s, simulation 0.91 x real time</pre>
+
+<p>(Three runs, <code>--work-ms 0</code>, <code>10</code> and <code>40</code>; your numbers will differ.) Ten
+milliseconds per frame still fit. Forty drop the window to 18 frames per second, and the <em>simulation</em> loses
+9 % of its speed too, although it runs on another thread. Both threads share Python's global interpreter lock (GIL),
+so busy Python code on one of them steals time from the other. In the browser it is worse: a stalled viewer thread also
+stalls the WebSocket heartbeats, and the page shows a "disconnected" banner.</p>
+
+<div class="callout best-practice"><div class="callout-title">Best practice</div><p>On the viewer thread, only read
+the newest snapshot and turn it into geoms, camera moves and widgets. Rendering camera images, reading files, network
+calls, planning: do them on the simulation thread (or a worker thread) and hand over the result. Cache what you
+build, and rebuild it only when the data changes.</p></div>
+
+<div class="callout note"><div class="callout-title">Note</div><p>Studio can reload plugin code while it runs
+(<code>--hot_reload=plugins</code>, or <code>ViewerConfig(hot_reload="plugins")</code>). The docs list what is fixed:
+the module you started (<code>__main__</code>) and the set of plugin objects. Put a plugin in its own file, next to a
+small start script, if you want to edit it live.</p></div>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div><p>The same plugin works for a recorded flight:
+replace <code>mission.advance(...)</code> by "load the next logged state into <code>data</code>" and the follow
+camera, trail and markers come for free. That's a quick way to look at logs from a real drone, once you have turned
+them into <code>qpos</code> values.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>A student's minimal viewport shows the drone, but the
+mouse does nothing at all. What is missing?</p>
+<details class="solution"><summary>Show Solution</summary><p>The call to
+<code>inputs.handle_mouse_events(...)</code> in an <code>UpdateEvent</code> handler. In a minimal viewport no plugin
+moves the camera unless you write one: that was <code>App</code>'s job.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>What is wrong with this way of handing the trail to the
+viewer?</p>
+<pre data-label="snippet"><code class="language-python">trail = []                        # shared with the plugin
+while handle.is_running():
+    mission.advance(1 / 60)
+    trail.append(data.qpos[:3])   # the plugin draws this list
+    model, data = handle.sync(model, data)</code></pre>
+<details class="solution"><summary>Show Solution</summary><p>Two things. <code>data.qpos[:3]</code> is a view into
+<code>MjData</code>, so every element of the list is the <em>same</em> three numbers: the current position. The trail
+collapses into a point. Use <code>data.qpos[:3].copy()</code>. And the viewer thread may iterate over the list while
+the simulation thread appends to it. Build a new immutable snapshot and hand it over through a lock-protected slot,
+as <code>SharedSlot</code> does.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>Why does the plugin use its own <code>MjvPerturb()</code>
+instead of <code>self.viewer.perturb</code>, although without <code>App</code> nothing applies perturbations
+anyway?</p>
+<details class="solution"><summary>Show Solution</summary><p><code>self.viewer.perturb</code> is what the renderer
+draws (selection highlight, pull spring) and what <code>App</code>'s <code>apply_perturb</code> sends to the
+simulation as a force. A private one keeps both from happening: no highlight now, and no surprise pushes if someone adds
+<code>App</code> later.</p></details></div>
+
+<div class="question"><p><strong>Question #4 (exercise)</strong></p><p>Add a yellow arrow from the drone to where it
+will be in 0.5 s at its current velocity. Take the velocity from <code>self.viewer.data</code> (the drone's free joint
+stores its world-frame linear velocity in <code>qvel[:3]</code>) and draw it with <code>mjGEOM_ARROW</code> and
+<code>mjv_connector</code>. Reuse <code>DroneView</code> by subclassing it.</p>
+<details class="solution"><summary>Show Solution</summary>
+<pre data-file="examples/ch17/studio_ex_velocity_arrow.py"><code class="language-python"># check_site: skip   (opens a MuJoCo Studio window; run it with --seconds 10)
+"""Lesson 17.6 exercise: DroneView plus an arrow from the drone to where it will be in 0.5 s.
+
+The velocity is in mjData, so the plugin reads the viewer's own copy
+(self.viewer.data) instead of asking the simulation thread for it.
+"""
+import mujoco
+import numpy as np
+from mujoco.studio import messages
+
+import studio_minimal_viewport as mv
+
+YELLOW = np.array([1.0, 0.85, 0.1, 1.0], np.float32)
+
+
+class DroneViewWithArrow(mv.DroneView):
+    arrow = None
+
+    @messages.handler
+    def on_update(self, event: messages.UpdateEvent) -&gt; None:
+        geoms = self.viewer.extra_geoms
+        if self.arrow in geoms:                  # markers are only rebuilt for a new frame,
+            geoms.remove(self.arrow)             # so remove last frame's arrow ourselves
+        super().on_update(event)                 # camera + markers of lesson 17.6
+        d = self.viewer.data
+        start, vel = d.qpos[:3].copy(), d.qvel[:3].copy()   # free joint: world-frame velocity
+        self.arrow = mujoco.MjvGeom()
+        mujoco.mjv_initGeom(self.arrow, int(mujoco.mjtGeom.mjGEOM_ARROW), np.zeros(3), np.zeros(3),
+                            np.eye(3).ravel(), YELLOW)
+        mujoco.mjv_connector(self.arrow, int(mujoco.mjtGeom.mjGEOM_ARROW), 0.02,
+                             start, start + 0.5 * vel)
+        geoms.append(self.arrow)
+
+
+if __name__ == "__main__":
+    mv.main(DroneViewWithArrow)</code></pre>
+<p>Run it with <code>--seconds 10</code>: a yellow arrow sticks out of the drone in its direction of travel and grows
+on the straight legs. The subtle part: <code>DroneView</code> only replaces <code>extra_geoms</code> when a new frame
+arrives, so without the <code>remove</code> the arrows of skipped frames would pile up. The override is decorated
+with <code>@messages.handler</code> again; leave that out and <code>super().on_update</code> is never called by
+Studio at all.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

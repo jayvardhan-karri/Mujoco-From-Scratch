@@ -1,0 +1,346 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="4.9">
+<article class="lesson">
+
+<p>Pictures of geoms only show the <em>outside</em> of a simulation. Much of what you need to debug is invisible: where
+contacts are and how hard they push, where each body's frame sits, which way a joint axis points, where a controller
+<em>wants</em> the robot to go. MuJoCo can draw many of these things for you, and lets you draw your own markers on top.
+This lesson shows both: the built-in visualization switches (<code>MjvOption</code>), the <code>&lt;visual&gt;</code>
+XML settings that control their size and colour, and custom markers such as a trajectory trace.</p>
+
+<h2>MjvOption: the visualization switches</h2>
+
+<p>In lesson <a href="04-01-interactive-viewer.html">4.1</a> you pressed <kbd>C</kbd> and <kbd>F</kbd> to show contact
+points and forces. Those keys flip entries in an <code>MjvOption</code> struct — the same struct you can create in
+Python. Its most useful fields:</p>
+
+<table>
+<tr><th>Field</th><th>What it controls</th></tr>
+<tr><td><code>opt.flags[mujoco.mjtVisFlag.X]</code></td><td>On/off switches: <code>mjVIS_CONTACTPOINT</code>,
+<code>mjVIS_CONTACTFORCE</code>, <code>mjVIS_JOINT</code>, <code>mjVIS_TRANSPARENT</code>, <code>mjVIS_COM</code> (centres
+of mass), <code>mjVIS_INERTIA</code>, <code>mjVIS_ACTUATOR</code>, <code>mjVIS_CAMERA</code>, <code>mjVIS_LIGHT</code>,
+<code>mjVIS_TENDON</code>, <code>mjVIS_CONVEXHULL</code>, <code>mjVIS_PERTFORCE</code> … (31 in total)</td></tr>
+<tr><td><code>opt.frame</code></td><td>Draw coordinate frames (red/green/blue = x/y/z) for one kind of object:
+<code>mjFRAME_BODY</code>, <code>mjFRAME_GEOM</code>, <code>mjFRAME_SITE</code>, <code>mjFRAME_CAMERA</code>,
+<code>mjFRAME_WORLD</code>…</td></tr>
+<tr><td><code>opt.label</code></td><td>Draw names: <code>mjLABEL_BODY</code>, <code>mjLABEL_GEOM</code>,
+<code>mjLABEL_SITE</code>, <code>mjLABEL_JOINT</code>…</td></tr>
+<tr><td><code>opt.geomgroup</code>, <code>sitegroup</code>, <code>jointgroup</code>, …</td><td>Six on/off values each: which
+groups (the <code>group</code> attribute in XML) are drawn. Default <code>[1 1 1 0 0 0]</code>: groups 0–2 visible, 3–5
+hidden.</td></tr>
+</table>
+
+<p>Here are four option sets applied to the moment the ball hits the red box:</p>
+
+<pre data-file="examples/ch04/vis_options.py"><code class="language-python">"""Turn on MuJoCo's built-in visualizations with an MjvOption (scene_option)."""
+from pathlib import Path
+
+import mujoco
+import numpy as np
+from PIL import Image, ImageDraw
+
+HERE = Path(__file__).parent
+OUT = HERE.parents[1] / "site" / "img" / "ch04" / "vis_options.png"
+
+model = mujoco.MjModel.from_xml_path(str(HERE / "demo_scene.xml"))
+data = mujoco.MjData(model)
+while data.time &lt; 1.52:            # the moment the ball hits the red box
+    mujoco.mj_step(model, data)
+print(f"t = {data.time:.2f} s, {data.ncon} active contacts")
+
+model.vis.map.force = 0.02         # longer force arrows (default 0.005)
+model.vis.scale.contactwidth = 0.2   # contact discs: radius, relative to mean body size
+model.vis.scale.contactheight = 0.05 # ... and thickness
+
+cam = mujoco.MjvCamera()
+cam.lookat[:] = [1.0, 0.0, 0.15]
+cam.distance, cam.azimuth, cam.elevation = 1.6, 55, -20
+
+panels = {}
+opt = mujoco.MjvOption()                                   # 1) defaults
+panels["default"] = mujoco.MjvOption()
+
+opt = mujoco.MjvOption()                                   # 2) contacts (see-through)
+opt.flags[mujoco.mjtVisFlag.mjVIS_CONTACTPOINT] = True
+opt.flags[mujoco.mjtVisFlag.mjVIS_CONTACTFORCE] = True
+opt.flags[mujoco.mjtVisFlag.mjVIS_TRANSPARENT] = True
+panels["contacts + forces (transparent)"] = opt
+
+opt = mujoco.MjvOption()                                   # 3) frames and labels
+opt.frame = mujoco.mjtFrame.mjFRAME_BODY
+opt.label = mujoco.mjtLabel.mjLABEL_BODY
+panels["body frames + body labels"] = opt
+
+opt = mujoco.MjvOption()                                   # 4) hide geom group 0, show COM
+opt.geomgroup[0] = False          # every geom in this scene is in group 0 ...
+opt.flags[mujoco.mjtVisFlag.mjVIS_COM] = True
+panels["geom group 0 hidden + COM"] = opt
+
+tiles = []
+with mujoco.Renderer(model, 240, 320) as renderer:
+    for title, option in panels.items():
+        renderer.update_scene(data, camera=cam, scene_option=option)
+        tile = Image.fromarray(renderer.render())
+        draw = ImageDraw.Draw(tile)
+        draw.rectangle((0, 0, 7 * len(title) + 8, 15), fill=(0, 0, 0))
+        draw.text((4, 2), title, fill=(255, 255, 255))
+        tiles.append(np.asarray(tile))
+Image.fromarray(np.vstack([np.hstack(tiles[:2]), np.hstack(tiles[2:])])).save(OUT)</code></pre>
+<pre class="output">t = 1.52 s, 8 active contacts</pre>
+
+<figure><img src="../img/ch04/vis_options.png" alt="Four views: default; transparent with contact discs and force arrows; body frames with name labels; only centre-of-mass spheres with geoms hidden" width="640">
+<figcaption>Top left: defaults. Top right: contact points (orange discs) and contact forces (cyan arrows), with
+transparency so you can see contacts hidden under the objects. Bottom left: body frames and body labels. Bottom right:
+geom group 0 hidden, centres of mass shown.</figcaption></figure>
+
+<p>How the code works:</p>
+<ul>
+<li><code>mujoco.MjvOption()</code> starts with the default settings — the same ones the viewer starts with.</li>
+<li><code>flags</code> is a NumPy array indexed by <code>mjtVisFlag</code> values; assign <code>True</code>/<code>False</code>
+(or 1/0).</li>
+<li>The option is passed to <code>renderer.update_scene(data, camera=cam, scene_option=opt)</code>. Without
+<code>scene_option</code>, the renderer uses its own default <code>MjvOption</code>.</li>
+<li>Our 8 active contacts include the objects resting on the floor: a box or capsule on a plane typically has two to
+four contact points, each drawn as a disc with its force arrow. The ball–box contact has the long arrow pointing
+horizontally.</li>
+</ul>
+
+<div class="callout tip"><div class="callout-title">Tip</div><p>Menagerie robots usually put their detailed visual
+meshes in group 2 and simplified collision geoms in group 3, which is hidden by default. To see what MuJoCo actually
+collides with, show group 3 and hide group 2: <code>opt.geomgroup[2] = 0; opt.geomgroup[3] = 1</code> (or press
+<kbd>2</kbd> and <kbd>3</kbd> in the viewer). Mismatches between the two explain a lot of "why is it floating?"
+questions — chapter 8 returns to this.</p></div>
+
+<h2>The same options in the passive viewer</h2>
+
+<p>The passive viewer's handle has its own <code>MjvOption</code> as <code>viewer.opt</code>. Set it under the lock, and the
+window (and its check boxes) update:</p>
+
+<pre data-label="snippet"><code class="language-python">with viewer.lock():
+    viewer.opt.flags[mujoco.mjtVisFlag.mjVIS_CONTACTPOINT] = True
+    viewer.opt.flags[mujoco.mjtVisFlag.mjVIS_CONTACTFORCE] = True
+    viewer.opt.frame = mujoco.mjtFrame.mjFRAME_SITE</code></pre>
+
+<p>This is great for scripts that always want, say, contact forces visible: nobody has to remember to press <kbd>C</kbd>
+and <kbd>F</kbd>.</p>
+
+<h2>Rendering effects live in the scene</h2>
+
+<p>Shadows, reflections, wireframe, skybox and fog are not in <code>MjvOption</code>; they're flags of the
+<em>scene</em> (<code>MjvScene</code>), indexed by <code>mjtRndFlag</code>. For the renderer:</p>
+
+<pre data-label="snippet"><code class="language-python">renderer.scene.flags[mujoco.mjtRndFlag.mjRND_SHADOW] = False      # stays off for later renders
+renderer.scene.flags[mujoco.mjtRndFlag.mjRND_WIREFRAME] = True</code></pre>
+
+<p>I checked that these persist: <code>update_scene</code> doesn't reset them, so set them once after creating the
+renderer. In the viewer, they're the check boxes under Rendering → OpenGL Effects (and the keys <kbd>S</kbd>,
+<kbd>W</kbd>, <kbd>R</kbd>…).</p>
+
+<h2>Sizes and colours: the &lt;visual&gt; element</h2>
+
+<p>How big a contact disc is, how long a force arrow is, which colour they have — these are model settings in the
+<code>&lt;visual&gt;</code> element, also reachable at run time as <code>model.vis</code>:</p>
+
+<pre data-label="snippet"><code class="language-xml">&lt;visual&gt;
+  &lt;scale contactwidth="0.2" contactheight="0.05" forcewidth="0.05"
+         framelength="0.6" framewidth="0.05"/&gt;
+  &lt;map force="0.02"/&gt;
+  &lt;rgba contactpoint="1 0.6 0 1" contactforce="0.2 0.9 0.9 1"/&gt;
+&lt;/visual&gt;</code></pre>
+
+<ul>
+<li><strong><code>&lt;scale&gt;</code></strong> sets the sizes of decorations. The values are <em>relative to the
+model's mean body size</em> (<code>model.stat.meansize</code>, 0.23&nbsp;m for our scene), so the same numbers look
+right in a tiny gripper model and a big arena. In Python: <code>model.vis.scale.contactwidth</code> etc.</li>
+<li><strong><code>&lt;map force&gt;</code></strong> scales the length of force arrows (default 0.005). If arrows are
+invisible, raise it; if they shoot out of the screen, lower it. <code>vis_options.py</code> sets 0.02 from Python with
+<code>model.vis.map.force = 0.02</code>.</li>
+<li><strong><code>&lt;rgba&gt;</code></strong> sets colours: <code>contactpoint</code> (default orange
+<code>0.9 0.6 0.2 1</code>), <code>contactforce</code> (default <code>0.7 0.9 0.9 1</code>), and many more.</li>
+</ul>
+
+<p>Changing <code>model.vis</code> from Python affects the next <code>update_scene</code>; nothing needs recompiling.</p>
+
+<h2>Drawing your own markers</h2>
+
+<p>Sometimes you need to show something that isn't part of the model: a target position, a planned path, the trail
+of a moving object, a velocity vector, a label. MuJoCo draws from a list of <em>visual geoms</em> in an
+<code>MjvScene</code>. <code>update_scene</code> fills that list from the model; you can append extra entries before
+rendering. They are purely visual: no mass, no collisions, no effect on physics.</p>
+
+<p>Two functions do the work:</p>
+<ul>
+<li><code>mujoco.mjv_initGeom(geom, type, size, pos, mat, rgba)</code> fills one visual geom: its shape
+(<code>mjGEOM_SPHERE</code>, <code>BOX</code>, <code>CAPSULE</code>, <code>ARROW</code>, <code>LINE</code>…), size, position,
+3×3 rotation matrix flattened to 9 numbers, and colour (float32).</li>
+<li><code>mujoco.mjv_connector(geom, type, width, from_, to)</code> turns an initialised geom into a line, capsule,
+cylinder or arrow between two points. For <code>mjGEOM_LINE</code>, <code>width</code> is in pixels.</li>
+</ul>
+
+<p>Here we record the ball's position every 0.05&nbsp;s and draw the path as small yellow spheres joined by lines, plus a
+translucent marker with a text label above the ball:</p>
+
+<pre data-file="examples/ch04/renderer_trajectory.py"><code class="language-python">"""Draw the ball's trajectory as custom markers on top of a rendered image."""
+from pathlib import Path
+
+import mediapy
+import mujoco
+import numpy as np
+
+HERE = Path(__file__).parent
+OUT = HERE.parents[1] / "site" / "img" / "ch04" / "trajectory_trace.png"
+
+model = mujoco.MjModel.from_xml_path(str(HERE / "demo_scene.xml"))
+data = mujoco.MjData(model)
+
+
+def add_marker(scene, geom_type, size, pos, rgba, label=""):
+    """Append one visual-only geom to an MjvScene and return it."""
+    if scene.ngeom &gt;= scene.maxgeom:
+        raise RuntimeError("scene is full: create it with a larger max_geom")
+    geom = scene.geoms[scene.ngeom]
+    mujoco.mjv_initGeom(geom, geom_type, np.asarray(size, float), np.asarray(pos, float),
+                        np.eye(3).flatten(), np.asarray(rgba, np.float32))
+    geom.label = label
+    scene.ngeom += 1
+    return geom
+
+
+# Simulate 2.5 s and remember where the ball was every 0.05 s.
+trail = []
+while data.time &lt; 2.5:
+    mujoco.mj_step(model, data)
+    if len(trail) &lt; data.time / 0.05:
+        trail.append(data.body("ball").xpos.copy())
+print(f"recorded {len(trail)} trail points")
+
+with mujoco.Renderer(model, 360, 480) as renderer:
+    renderer.update_scene(data, camera="side")        # 1) the normal scene...
+    scene = renderer.scene
+    for i, p in enumerate(trail):                      # 2) ...plus our markers
+        add_marker(scene, mujoco.mjtGeom.mjGEOM_SPHERE, [0.015, 0, 0], p, [1, 1, 0, 1])
+        if i &gt; 0:                                      # a line between neighbours
+            line = add_marker(scene, mujoco.mjtGeom.mjGEOM_LINE, [0, 0, 0], [0, 0, 0], [1, 1, 0, 1])
+            mujoco.mjv_connector(line, mujoco.mjtGeom.mjGEOM_LINE, 3, trail[i - 1], p)
+    top = data.body("ball").xpos + [0, 0, 0.25]
+    add_marker(scene, mujoco.mjtGeom.mjGEOM_SPHERE, [0.03, 0, 0], top, [1, 0, 0, 0.5],
+               label=f"t = {data.time:.1f} s")
+    print(f"scene now holds {scene.ngeom} geoms (max {scene.maxgeom})")
+    image = renderer.render()                          # 3) render everything
+
+mediapy.write_image(OUT, image)</code></pre>
+<pre class="output">recorded 51 trail points
+scene now holds 114 geoms (max 10000)</pre>
+
+<figure><img src="../img/ch04/trajectory_trace.png" alt="Side view of the scene with a yellow dotted line tracing the ball's path down the ramp, along the floor and back after hitting the red box, and a label t = 2.5 s above the ball" width="480">
+<figcaption>The ball's path over 2.5&nbsp;s, drawn with 51 spheres and 50 line segments, and a labelled marker.</figcaption></figure>
+
+<p>The pattern is: <code>update_scene</code> (fills <code>scene.geoms[0 : scene.ngeom]</code>), then for each marker
+take the next free slot <code>scene.geoms[scene.ngeom]</code>, initialise it, and increase <code>scene.ngeom</code> by one;
+finally <code>render</code>. Some details:</p>
+<ul>
+<li>Order matters: <code>update_scene</code> resets the list, so add markers <em>after</em> it, every frame.</li>
+<li>The scene has a fixed capacity, <code>scene.maxgeom</code> (the renderer's <code>max_geom</code> argument, default
+10000). The helper checks it: writing past the end raises an error instead of silently dropping markers.</li>
+<li><code>geom.label</code> is a string drawn next to the geom. Labels use the renderer's font (set with
+<code>font_scale</code>).</li>
+<li>Markers cast shadows like normal geoms (see the dots on the ramp). Use transparent colours (alpha &lt; 1) for
+"ghost" markers such as targets.</li>
+</ul>
+
+<div class="callout warning"><div class="callout-title">Warning</div><p><code>mjv_initGeom</code> wants
+<code>size</code> and <code>pos</code> with exactly 3 numbers, <code>mat</code> with exactly <strong>9</strong> numbers
+(a flattened 3×3 matrix) and <code>rgba</code> with 4 (lists or arrays both work). Passing the rotation as a 3×3 array,
+e.g. <code>np.eye(3)</code> instead of <code>np.eye(3).flatten()</code>, or a size with only 1 or 2 numbers, raises
+<code>TypeError: mjv_initGeom(): incompatible function arguments</code>. For a sphere only <code>size[0]</code> (the
+radius) matters, but you still pass three numbers.</p></div>
+
+<h3>Markers in the passive viewer: user_scn</h3>
+
+<p>The passive viewer gives you a separate scene for your own geoms, <code>viewer.user_scn</code>, whose geoms are added to
+every frame the viewer draws. Unlike the renderer's scene, it is <em>not</em> reset by the viewer: whatever you add stays until
+you remove it. That makes a growing trail easy:</p>
+
+<pre data-file="examples/ch04/viewer_trajectory.py"><code class="language-python">"""Draw a live trajectory trace in the passive viewer with viewer.user_scn."""
+import time
+from pathlib import Path
+
+import mujoco
+import mujoco.viewer
+import numpy as np
+
+XML_PATH = Path(__file__).parent / "demo_scene.xml"
+model = mujoco.MjModel.from_xml_path(str(XML_PATH))
+data = mujoco.MjData(model)
+
+TRAIL_EVERY = 25   # add a trail point every 25 steps (0.05 s)
+IDENTITY = np.eye(3).flatten()
+
+with mujoco.viewer.launch_passive(model, data) as viewer:
+    with viewer.lock():
+        viewer.opt.flags[mujoco.mjtVisFlag.mjVIS_CONTACTPOINT] = True   # options work here too
+    step = 0
+    while viewer.is_running() and data.time &lt; 10.0:
+        mujoco.mj_step(model, data)
+        step += 1
+        scn = viewer.user_scn
+        if step % TRAIL_EVERY == 0 and scn.ngeom &lt; scn.maxgeom:
+            mujoco.mjv_initGeom(scn.geoms[scn.ngeom], mujoco.mjtGeom.mjGEOM_SPHERE,
+                                np.array([0.015, 0, 0]), data.body("ball").xpos.copy(),
+                                IDENTITY, np.array([1, 1, 0, 1], np.float32))
+            scn.ngeom += 1
+        viewer.sync()          # user_scn geoms appear after the next sync
+        time.sleep(model.opt.timestep)
+    print(f"drew {viewer.user_scn.ngeom} trail markers")</code></pre>
+
+<p>When you run it, yellow dots appear behind the ball as it rolls, contact points are shown from the start (set via
+<code>viewer.opt</code>), and at the end the script prints how many markers it drew. New <code>user_scn</code> geoms
+appear after the next <code>sync()</code>. To draw something that <em>moves</em> (a target marker that follows a
+setpoint, say), reset the list every frame with <code>viewer.user_scn.ngeom = 0</code> and add the current markers
+again.</p>
+
+<div class="callout note"><div class="callout-title">Note</div><p>The viewer's <code>user_scn</code> can hold up to
+100,000 geoms. Even so, a trail that adds a marker every step will eventually fill it; the script checks
+<code>scn.ngeom &lt; scn.maxgeom</code>. For long runs, keep a fixed-length trail (a ring buffer of recent
+positions) and redraw it each frame.</p></div>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div><p>When you build waypoint navigation in
+chapter 11, draw the waypoints as translucent spheres, the planned path with <code>mjv_connector</code> lines, the drone's
+actual trail as dots, and its velocity as an <code>mjGEOM_ARROW</code> from the drone's position to position + velocity.
+Seeing "where it wants to go" next to "where it went" turns tuning a position controller from guesswork into a quick
+visual check.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>You render with
+<code>renderer.update_scene(data, camera="side")</code> after setting
+<code>opt.flags[mujoco.mjtVisFlag.mjVIS_CONTACTPOINT] = True</code>, but no contact points appear. Why?</p>
+<details class="solution"><summary>Show Solution</summary><p>The option was never passed to the renderer. Use
+<code>renderer.update_scene(data, camera="side", scene_option=opt)</code>. (Also check that there are contacts at that
+moment: <code>data.ncon &gt; 0</code>.)</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>Your markers vanish: you add them right after creating the
+renderer, then in the loop call <code>update_scene</code> and <code>render</code>. What's wrong?</p>
+<details class="solution"><summary>Show Solution</summary><p><code>update_scene</code> rebuilds the scene's geom list
+from scratch, discarding your markers. Add markers after every <code>update_scene</code> call, just before
+<code>render</code>.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>Force arrows are so long they leave the picture. Which
+setting do you change, and in which direction?</p>
+<details class="solution"><summary>Show Solution</summary><p>Lower <code>&lt;visual&gt;&lt;map force="..."/&gt;</code>
+(or <code>model.vis.map.force</code>), which scales force arrow length. The arrow <em>thickness</em> is
+<code>&lt;scale forcewidth&gt;</code>.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

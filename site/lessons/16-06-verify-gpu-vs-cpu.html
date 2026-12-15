@@ -1,0 +1,607 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="16.6">
+<article class="lesson">
+
+<p>You moved your simulation to the GPU and it runs 10 times faster. Is it still the <em>same</em> simulation? If you
+run the same start and the same controls on CPU MuJoCo and on MuJoCo Warp, the numbers will not be identical — and
+for some systems they will, after a second or two, be completely different. That is normal, and this lesson shows
+why. It also shows how to tell "normal" differences from real bugs, with acceptance tests that a GPU pipeline should
+pass before you trust it for training or for evaluating a controller.</p>
+
+<h2>Why GPU and CPU results differ</h2>
+
+<p>Four separate effects, in order of how often they matter:</p>
+<ol>
+<li><strong>Precision.</strong> CPU MuJoCo computes in 64-bit floats (about 16 significant digits); MuJoCo Warp and, by
+default, MJX in 32-bit floats (about 7 digits). Lesson <a href="16-01-how-gpu-sim-works.html">16.1</a> showed what that
+means for one number. Every step adds a rounding error of roughly one part in 10<sup>7</sup>.</li>
+<li><strong>Order of operations.</strong> Floating-point addition is not associative: (a + b) + c can differ from
+a + (b + c) in the last bit. A GPU sums contact forces, inertias and dot products in parallel, in a different order
+from the CPU's loops — and with <em>atomic</em> additions (many threads adding into the same number) the order can even
+change from one run to the next. Contacts may be found in a different order too, which changes the order of the
+constraint rows the solver iterates over.</li>
+<li><strong>Different algorithms.</strong> MJX and MuJoCo Warp are re-implementations. Some collision pairs use
+different contact-generation code (lesson <a href="16-03-feature-support.html">16.3</a>), the solver may stop at a
+slightly different point, a feature may be approximated. These differences are not rounding-sized.</li>
+<li><strong>Chaos.</strong> Many systems amplify small differences. A ball balanced on a peak, a box that lands on its
+edge, a robot whose foot touches down one step earlier: a difference of 10<sup>−7</sup> becomes a difference of
+centimetres. Contacts, which switch on and off abruptly, are the usual amplifier.</li>
+</ol>
+
+<p>The first two are unavoidable and harmless; the third you should know about; the fourth means that for contact-rich
+systems, comparing trajectories one by one is the wrong test.</p>
+
+<h2>The experiment</h2>
+
+<p><code>compare_backends.py</code> runs four systems with 128 worlds each, all with identical random initial states and
+controls on every simulator:</p>
+<ul>
+<li><strong>pendulum</strong>: a single swinging pendulum, 5 s (smooth, no contacts);</li>
+<li><strong>quadrotor</strong>: the GPU quadrotor high in the air with four unequal constant thrusts, so it slowly
+tumbles and accelerates, 2 s (smooth, no contacts);</li>
+<li><strong>boxes</strong>: four boxes released at heights up to 1 m with random orientations, thrown at about
+1.5 m/s and spinning at about 8 rad/s, landing on the floor and on each other, 3 s (contacts);</li>
+<li><strong>go2</strong>: Menagerie's Go2 (<code>scene_mjx.xml</code>) dropped from 0.4 m above its standing height,
+tilted by up to 57° with random leg angles, servos pulling towards <code>home</code>, 3 s (many contacts).</li>
+</ul>
+
+<p>Each system runs on CPU MuJoCo (the float64 reference), on MuJoCo Warp twice (same inputs both times), on Warp with
+deterministic mode on (twice), and on MJX (JAX on the CPU here, float32). One more run is the key to reading the
+results: <strong>CPU MuJoCo with the initial state nudged by about 10<sup>−7</sup></strong> — a random change as big as
+float32 rounding. Whatever that nudge does to the trajectory is what the system does to <em>any</em> tiny difference, so it
+tells you how much divergence to expect from rounding alone.</p>
+
+<pre data-file="examples/ch16/compare_backends.py"><code class="language-python"># check_site: skip   (runs four systems on CPU, MuJoCo Warp and MJX; a few minutes with compilation)
+"""Lesson 16.6: run the SAME initial states and controls on CPU MuJoCo, MuJoCo Warp and MJX.
+
+    .venv\\Scripts\\python.exe tools\\run_heavy.py examples\\ch16\\compare_backends.py [system ...]
+
+systems: pendulum, quadrotor (smooth, no contacts), boxes, go2 (contact-rich);
+optional: go2_converged (the Go2 with 50 solver iterations instead of scene_mjx.xml's 1).
+For every system it saves runs/compare_&lt;system&gt;.npz with the recorded positions of
+  cpu        - MuJoCo, float64 (the reference)
+  cpu_nudged - MuJoCo, float64, initial state changed by ~1e-7 (as much as float32 rounding)
+  warp, warp2- MuJoCo Warp, float32, run twice with identical inputs
+  warp_det(2)- MuJoCo Warp with m.opt.deterministic = ALL, also run twice
+  mjx        - MJX (JAX), float32, on the CPU
+plot_divergence.py turns these files into the lesson's figures, acceptance_test.py into a verdict.
+"""
+import sys
+import time
+from pathlib import Path
+
+import jax
+import jax.numpy as jnp
+import mujoco
+import numpy as np
+from mujoco import mjx
+
+import gpu_utils as gu
+mjw = gu.mjw
+
+NWORLD, RECORD_EVERY = 128, 10
+OUT = Path(__file__).resolve().parent / "runs"
+
+PENDULUM = """&lt;mujoco&gt;&lt;option timestep="0.002"/&gt;
+  &lt;worldbody&gt;&lt;body&gt;&lt;joint name="hinge" type="hinge" axis="0 1 0" damping="0.01"/&gt;
+    &lt;geom type="capsule" fromto="0 0 0 0 0 -0.5" size="0.02" mass="1"/&gt;&lt;/body&gt;&lt;/worldbody&gt;&lt;/mujoco&gt;"""
+
+BOXES = """&lt;mujoco&gt;&lt;option timestep="0.002"/&gt;
+  &lt;worldbody&gt;&lt;geom type="plane" size="0 0 0.05"/&gt;
+    """ + "\n    ".join(f'&lt;body pos="{0.15 * i} 0 {0.3 + 0.25 * i}"&gt;&lt;freejoint/&gt;'
+                       f'&lt;geom type="box" size="0.05 0.04 0.03" mass="0.2"/&gt;&lt;/body&gt;' for i in range(4)) + """
+  &lt;/worldbody&gt;&lt;/mujoco&gt;"""
+
+
+def random_quat(rng, n, max_angle):
+    axis = rng.normal(size=(n, 3))
+    axis /= np.linalg.norm(axis, axis=1, keepdims=True)
+    angle = rng.uniform(0, max_angle, (n, 1))
+    return np.hstack([np.cos(angle / 2), axis * np.sin(angle / 2)])
+
+
+def setup(system, rng):
+    """Model, initial qpos/qvel (NWORLD rows), ctrl (NWORLD, nu), steps, and which qpos to compare."""
+    if system == "pendulum":
+        mjm = mujoco.MjModel.from_xml_string(PENDULUM)
+        qpos = rng.uniform(-2.5, 2.5, (NWORLD, 1))
+        return mjm, qpos, rng.uniform(-1, 1, (NWORLD, 1)), np.zeros((NWORLD, 0)), 2500, [0]
+    if system == "quadrotor":
+        mjm = mujoco.MjModel.from_xml_path(str(gu.QUAD_XML))
+        qpos = np.tile(mjm.key_qpos[0], (NWORLD, 1))
+        qpos[:, 2] = 20.0                                         # high above the floor: no contacts
+        qpos[:, 3:7] = random_quat(rng, NWORLD, 0.3)
+        ctrl = rng.uniform(2.15, 2.35, (NWORLD, 4))              # unequal motors: it tumbles slowly
+        return mjm, qpos, np.zeros((NWORLD, mjm.nv)), ctrl, 1000, [0, 1, 2]
+    if system == "boxes":
+        mjm = mujoco.MjModel.from_xml_string(BOXES)
+        qpos = np.tile(mjm.qpos0, (NWORLD, 1))
+        for b in range(4):
+            qpos[:, 7 * b + 3:7 * b + 7] = random_quat(rng, NWORLD, np.pi)
+        qvel = np.zeros((NWORLD, mjm.nv))
+        for b in range(4):                                        # thrown hard: 1.5 m/s, 8 rad/s
+            qvel[:, 6 * b:6 * b + 3] = rng.normal(0, 1.5, (NWORLD, 3))
+            qvel[:, 6 * b + 3:6 * b + 6] = rng.normal(0, 8.0, (NWORLD, 3))
+        return mjm, qpos, qvel, np.zeros((NWORLD, 0)), 1500, [7 * b + k for b in range(4) for k in range(3)]
+    if system in ("go2", "go2_converged"):
+        mjm = mujoco.MjModel.from_xml_path(str(gu.MENAGERIE / "unitree_go2" / "scene_mjx.xml"))
+        if system == "go2_converged":                             # let the solver converge
+            mjm.opt.iterations, mjm.opt.ls_iterations = 50, 20
+        qpos = np.tile(mjm.key_qpos[0], (NWORLD, 1))
+        qpos[:, 2] = 0.65                                         # dropped from 0.4 m higher,
+        qpos[:, 3:7] = random_quat(rng, NWORLD, 1.0)              # tilted up to 57 degrees
+        qpos[:, 7:] += rng.uniform(-0.5, 0.5, (NWORLD, 12))       # random leg pose
+        ctrl = np.tile(mjm.key_ctrl[0], (NWORLD, 1))               # servos pull towards 'home'
+        return mjm, qpos, np.zeros((NWORLD, mjm.nv)), ctrl, 1500, [0, 1, 2]
+    raise ValueError(system)
+
+
+def run_cpu(mjm, qpos, qvel, ctrl, nstep):
+    out = []
+    d = mujoco.MjData(mjm)
+    for w in range(NWORLD):
+        mujoco.mj_resetData(mjm, d)
+        d.qpos[:], d.qvel[:], d.ctrl[:] = qpos[w], qvel[w], ctrl[w]
+        if mjm.na:
+            d.act[:] = ctrl[w]                                    # motors already spun up
+        rec = []
+        for k in range(nstep):
+            mujoco.mj_step(mjm, d)
+            if (k + 1) % RECORD_EVERY == 0:
+                rec.append(d.qpos.copy())
+        out.append(rec)
+    return np.array(out)                                          # (NWORLD, nrec, nq)
+
+
+def run_warp(mjm, qpos, qvel, ctrl, nstep, deterministic=False):
+    m, d = gu.make_batch(mjm, NWORLD, nconmax=64, njmax=256)
+    solver_limits = int(mjw.OverflowType.ITERATIONS | mjw.OverflowType.LS_ITERATIONS)
+    m.opt.warn_overflow &amp;= ~solver_limits                         # GPU models use few iterations
+    if deterministic:
+        m.opt.deterministic = int(mjw.DeterminismType.ALL)
+    d.qpos.assign(qpos)
+    d.qvel.assign(qvel)
+    if mjm.nu:
+        d.ctrl.assign(ctrl)
+    if mjm.na:
+        d.act.assign(ctrl)
+    graph = gu.capture(m, d, nsub=RECORD_EVERY)
+    rec = []
+    for _ in range(nstep // RECORD_EVERY):
+        gu.wp.capture_launch(graph)                               # RECORD_EVERY steps
+        rec.append(d.qpos.numpy())
+    overflow = d.overflow.numpy()
+    if (overflow &amp; ~solver_limits).any():                         # a buffer overflowed: results invalid
+        print("  WARNING: Warp overflow flags", np.unique(overflow))
+    return np.stack(rec, axis=1)
+
+
+def run_warp_det(*args):
+    return run_warp(*args, deterministic=True)
+
+
+def run_mjx(mjm, qpos, qvel, ctrl, nstep):
+    model = mjx.put_model(mjm)
+    data0 = mjx.make_data(model)
+
+    def rollout(q, v, u):
+        d = data0.replace(qpos=q, qvel=v, ctrl=u, act=u if mjm.na else data0.act)
+
+        def chunk(d, _):
+            d = jax.lax.fori_loop(0, RECORD_EVERY, lambda i, d: mjx.step(model, d), d)
+            return d, d.qpos
+        return jax.lax.scan(chunk, d, None, length=nstep // RECORD_EVERY)[1]
+
+    f = jax.jit(jax.vmap(rollout))
+    return np.asarray(f(jnp.asarray(qpos, jnp.float32), jnp.asarray(qvel, jnp.float32),
+                        jnp.asarray(ctrl, jnp.float32)))
+
+
+def main(systems):
+    OUT.mkdir(exist_ok=True)
+    for system in systems:
+        rng = np.random.default_rng(16)
+        mjm, qpos, qvel, ctrl, nstep, cols = setup(system, rng)
+        nudge = qpos + rng.normal(0, 1e-7, qpos.shape)
+        print(f"{system}: nq={mjm.nq}, {NWORLD} worlds x {nstep} steps of {mjm.opt.timestep} s")
+        res = {}
+        for name, fn, args in [("cpu", run_cpu, (qpos,)), ("cpu_nudged", run_cpu, (nudge,)),
+                               ("warp", run_warp, (qpos,)), ("warp2", run_warp, (qpos,)),
+                               ("warp_det", run_warp_det, (qpos,)), ("warp_det2", run_warp_det, (qpos,)),
+                               ("mjx", run_mjx, (qpos,))]:
+            t0 = time.perf_counter()
+            res[name] = fn(mjm, *args, qvel, ctrl, nstep)[:, :, cols]
+            print(f"  {name:10s} done in {time.perf_counter() - t0:6.1f} s")
+        t = np.arange(1, nstep // RECORD_EVERY + 1) * RECORD_EVERY * mjm.opt.timestep
+        np.savez(OUT / f"compare_{system}.npz", t=t, **res)
+        for name in ("cpu_nudged", "warp", "mjx"):
+            err = np.abs(res[name] - res["cpu"]).max(axis=2)          # (NWORLD, nrec)
+            print(f"  {name:10s} vs cpu: median error at end {np.median(err[:, -1]):.1e}, "
+                  f"worst world {err[:, -1].max():.1e}")
+        print(f"  warp vs warp2 (same inputs!): {np.abs(res['warp'] - res['warp2']).max():.1e}, "
+              f"deterministic: {np.abs(res['warp_det'] - res['warp_det2']).max():.1e}")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:] or ["pendulum", "quadrotor", "boxes", "go2"])</code></pre>
+<pre class="output">pendulum: nq=1, 128 worlds x 2500 steps of 0.002 s
+  cpu        done in    0.8 s
+  cpu_nudged done in    0.9 s
+  warp       done in    1.2 s
+  warp2      done in    0.6 s
+  warp_det   done in    1.2 s
+  warp_det2  done in    1.1 s
+  mjx        done in    1.8 s
+  cpu_nudged vs cpu: median error at end 1.0e-07, worst world 1.3e-06
+  warp       vs cpu: median error at end 1.2e-06, worst world 2.9e-05
+  mjx        vs cpu: median error at end 1.3e-06, worst world 2.8e-05
+  warp vs warp2 (same inputs!): 0.0e+00, deterministic: 0.0e+00
+quadrotor: nq=7, 128 worlds x 1000 steps of 0.002 s
+  cpu        done in    0.7 s
+  cpu_nudged done in    0.7 s
+  warp       done in    0.9 s
+  warp2      done in    0.4 s
+  warp_det   done in    2.1 s
+  warp_det2  done in    1.8 s
+  mjx        done in    6.3 s
+  cpu_nudged vs cpu: median error at end 2.4e-06, worst world 9.4e-06
+  warp       vs cpu: median error at end 2.7e-05, worst world 1.2e-04
+  mjx        vs cpu: median error at end 2.2e-03, worst world 5.9e-03
+  warp vs warp2 (same inputs!): 0.0e+00, deterministic: 0.0e+00
+boxes: nq=28, 128 worlds x 1500 steps of 0.002 s
+  cpu        done in    2.1 s
+  cpu_nudged done in    2.2 s
+  warp       done in    1.3 s
+  warp2      done in    0.9 s
+  warp_det   done in    3.1 s
+  warp_det2  done in    3.1 s
+  mjx        done in  157.6 s
+  cpu_nudged vs cpu: median error at end 4.2e-07, worst world 8.1e-02
+  warp       vs cpu: median error at end 8.7e-06, worst world 2.9e-01
+  mjx        vs cpu: median error at end 1.6e-01, worst world 8.9e-01
+  warp vs warp2 (same inputs!): 9.2e-04, deterministic: 0.0e+00
+go2: nq=19, 128 worlds x 1500 steps of 0.002 s
+  cpu        done in    2.9 s
+  cpu_nudged done in    2.8 s
+  warp       done in    1.2 s
+  warp2      done in    0.7 s
+  warp_det   done in    3.1 s
+  warp_det2  done in    3.0 s
+  mjx        done in   44.6 s
+  cpu_nudged vs cpu: median error at end 2.4e-07, worst world 4.8e-03
+  warp       vs cpu: median error at end 4.3e-03, worst world 5.6e-01
+  mjx        vs cpu: median error at end 4.4e-03, worst world 5.8e-01
+  warp vs warp2 (same inputs!): 2.9e-01, deterministic: 0.0e+00</pre>
+
+<p>A few implementation notes, since you will reuse this script for your own models (add a branch to
+<code>setup()</code>):</p>
+<ul>
+<li>The CPU reference loops over worlds with one <code>MjData</code>; with 128 worlds and a few thousand steps that is
+seconds. For hundreds of worlds use the multithreaded <code>mujoco.rollout</code> of lesson 13.5.</li>
+<li>All three simulators record <code>qpos</code> every 10 steps, and the comparison keeps only the columns that
+matter (<code>cols</code>): positions of free bodies, the pendulum angle. Comparing quaternions or joint angles works
+too, but mixing metres and radians in one number makes the result hard to read.</li>
+<li>Same model, same inputs: the Warp and MJX runs start from <code>float32</code> copies of the same NumPy arrays,
+and actuated models get <code>act</code> set like <code>ctrl</code> (spun-up motors) on all three.</li>
+</ul>
+
+<h2>Divergence over time</h2>
+
+<figure><img src="../img/ch16/divergence.png" alt="Four log-scale panels of error versus time. Pendulum: all curves stay between 1e-8 and 1e-5. Quadrotor: CPU-nudged and Warp grow slowly to about 1e-5, MJX grows to about 1e-3. Boxes: medians stay near 1e-6 but the 90 percent bands of Warp reach 1e-1; MJX jumps to centimetres right after the first impacts. Go2: all curves including CPU-nudged rise to centimetres after touchdown." width="760">
+<figcaption>Error against the CPU float64 reference (worst coordinate per world). Lines: median over 128 worlds; bands:
+10th–90th percentile. Dashed: Warp run 2 against Warp run 1, same inputs. Errors of exactly zero are drawn at
+10<sup>−9</sup>.</figcaption></figure>
+
+<h3>Pendulum: float32, nothing else</h3>
+<p>The nudged CPU stays where it was nudged (10<sup>−7</sup> rad): a pendulum doesn't amplify small differences.
+Warp and MJX drift slowly to about 10<sup>−6</sup> rad after 5 s (worst world 3·10<sup>−5</sup>), the signature of
+float32 rounding accumulating over 2500 steps. Two Warp runs are identical. This is what "the same simulation" looks
+like on a GPU.</p>
+
+<h3>Quadrotor: Warp fine, MJX different</h3>
+<p>Warp stays within 3·10<sup>−5</sup> m (median, worst 1.2·10<sup>−4</sup> m) of the CPU while the drones tumble and
+travel metres — float32 again. MJX ends about 100 times further away: 2 mm median, 6 mm worst. Rounding can't explain
+a factor of 100, so something is computed differently. A quick way to find out is to switch JAX to float64
+(<code>jax.config.update("jax_enable_x64", True)</code>): if the difference is rounding, it disappears.</p>
+
+<pre data-file="examples/ch16/mjx_integrator_check.py"><code class="language-python">"""Lesson 16.6: is MJX's quadrotor difference rounding, or a different algorithm? Switch float64 on and see.
+
+8 tumbling quadrotors (unequal constant thrusts), 2 s, CPU MuJoCo vs MJX, for three integrators,
+with JAX in float32 (default) and float64 (jax_enable_x64). Runs on the CPU, no GPU needed.
+Run:  .venv\\Scripts\\python.exe tools\\run_heavy.py examples\\ch16\\mjx_integrator_check.py
+"""
+import jax
+import jax.numpy as jnp
+import mujoco
+import numpy as np
+from mujoco import mjx
+
+import gpu_utils as gu
+
+N, NSTEP = 8, 1000
+INTEGRATORS = {"implicitfast": mujoco.mjtIntegrator.mjINT_IMPLICITFAST,
+               "Euler": mujoco.mjtIntegrator.mjINT_EULER, "RK4": mujoco.mjtIntegrator.mjINT_RK4}
+rng = np.random.default_rng(16)
+ctrl = rng.uniform(2.15, 2.35, (N, 4))
+
+for name, integrator in INTEGRATORS.items():
+    spec = mujoco.MjSpec.from_file(str(gu.QUAD_XML))
+    spec.option.integrator = integrator
+    mjm = spec.compile()
+    qpos = np.tile(mjm.key_qpos[0], (N, 1))
+    qpos[:, 2] = 20.0                                       # far above the floor
+    cpu = []
+    d = mujoco.MjData(mjm)
+    for w in range(N):                                      # CPU reference, float64
+        mujoco.mj_resetData(mjm, d)
+        d.qpos[:], d.ctrl[:], d.act[:] = qpos[w], ctrl[w], ctrl[w]
+        mujoco.mj_step(mjm, d, NSTEP)
+        cpu.append(d.qpos[:3].copy())
+    for x64 in (False, True):
+        jax.config.update("jax_enable_x64", x64)            # must be set before put_model
+        model = mjx.put_model(mjm)
+        data0 = mjx.make_data(model)
+
+        def fly(q, u):
+            d = data0.replace(qpos=q, ctrl=u, act=u)
+            return jax.lax.fori_loop(0, NSTEP, lambda i, d: mjx.step(model, d), d).qpos[:3]
+
+        dtype = jnp.float64 if x64 else jnp.float32
+        out = np.asarray(jax.jit(jax.vmap(fly))(jnp.asarray(qpos, dtype), jnp.asarray(ctrl, dtype)))
+        print(f"{name:12s} MJX {'float64' if x64 else 'float32'}: largest position difference "
+              f"from the CPU after 2 s = {np.abs(out - np.array(cpu)).max():.1e} m")</code></pre>
+<pre class="output">implicitfast MJX float32: largest position difference from the CPU after 2 s = 3.9e-03 m
+implicitfast MJX float64: largest position difference from the CPU after 2 s = 3.9e-03 m
+Euler        MJX float32: largest position difference from the CPU after 2 s = 4.7e-05 m
+Euler        MJX float64: largest position difference from the CPU after 2 s = 3.9e-14 m
+RK4          MJX float32: largest position difference from the CPU after 2 s = 4.8e-05 m
+RK4          MJX float64: largest position difference from the CPU after 2 s = 3.0e-14 m</pre>
+
+<p>With Euler or RK4, MJX in float64 matches CPU MuJoCo to 10<sup>−14</sup> m — the two are the same algorithm. With
+the quadrotor's <code>implicitfast</code> integrator, the 4 mm difference doesn't change at all in float64: MJX's
+<code>implicitfast</code> step is computed differently from the CPU's for this model. That is the
+"runs, but differently" case of lesson <a href="16-03-feature-support.html">16.3</a>, found by measurement. For RL it
+is probably harmless (a few millimetres in 2 s of tumbling flight), but you now know to compare MJX-trained drone
+policies on the CPU before trusting their numbers.</p>
+
+<h3>Boxes: rare chaos, and MJX's own contacts</h3>
+<p>Most thrown boxes land the same way on every simulator: the median Warp error is 10<sup>−5</sup> m. But a few
+worlds are on a knife edge — a box landing on its edge falls one way or the other — and in those the result flips:
+the worst Warp world ends 29 cm away, and even the nudged CPU flipped one world (8 cm). Two Warp runs with the same
+inputs differ by up to 0.9 mm, because the order of contacts on the GPU is not fixed. MJX is different from the first
+impact on (median 16 cm at the end): its box contacts behave differently from those of MuJoCo's C code (where the
+contacts are placed, how many there are), so the boxes bounce differently. That is not rounding, and the statistics test below catches it.</p>
+
+<h3>Go2: an unconverged solver, then chaos</h3>
+<p>Before touchdown (0.3 s) everything agrees. At touchdown, Warp and MJX jump to about 4 mm from the CPU — and agree
+with each other almost perfectly (their curves overlap). The nudged CPU, in contrast, stays at 10<sup>−7</sup>. A
+difference that appears at the first contact, is the same in both GPU implementations and is absent in the CPU's own
+control experiment, points at the constraint solver: <code>scene_mjx.xml</code> runs <em>one</em> solver iteration
+per step (lesson <a href="16-02-anatomy-of-mjx-models.html">16.2</a>), and an unconverged solution depends on the
+details of the implementation. To test that, <code>compare_backends.py</code> has an optional system with 50 solver
+iterations:</p>
+
+<pre data-label="run"><code class="language-powershell">.venv\Scripts\python.exe tools\run_heavy.py examples\ch16\compare_backends.py go2_converged</code></pre>
+<pre class="output">go2_converged: nq=19, 128 worlds x 1500 steps of 0.002 s
+...
+  cpu_nudged vs cpu: median error at end 1.5e-07, worst world 8.3e-04
+  warp       vs cpu: median error at end 2.7e-07, worst world 4.3e-04
+  mjx        vs cpu: median error at end 7.3e-06, worst world 5.1e-04
+  warp vs warp2 (same inputs!): 6.8e-05, deterministic: 0.0e+00</pre>
+
+<p>With a converged solver, Warp agrees with the CPU to 3·10<sup>−7</sup> m (median) — rounding level — instead of
+4·10<sup>−3</sup> m. Hypothesis confirmed: the GPU-friendly model's single solver iteration, not the GPU, made the
+difference. On top of that, some Go2 worlds are chaotic: a robot landing on a knee or rolling over ends up in a
+different place each time. The worst world is 56 cm away from the CPU, and two Warp runs with the same inputs differ
+by up to 29 cm in the 1-iteration model. Why did the nudged CPU (worst world 5 mm) not show this? A single nudge at
+the start is a gentle probe; float32 rounding and a changing contact order nudge the GPU at <em>every</em> step. Two
+runs of the GPU itself (the dashed curves) are the stronger chaos probe, and you get them for free.</p>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div><p>Always run control experiments:
+the CPU against a slightly nudged CPU, and the GPU against a second run of itself. If a simulator disagrees with
+<em>itself</em> by centimetres after rounding-sized changes, no other implementation can agree with it better, and
+trajectory-by-trajectory comparison is meaningless for that system. If both control experiments stay small but GPU and
+CPU differ — as for MJX's quadrotor, or the Go2 at touchdown — you have found a real difference worth
+investigating.</p></div>
+
+<h2>Deterministic mode</h2>
+
+<p>The dashed curves show that two Warp runs with identical inputs are not always identical: for the boxes and the Go2
+they differ by up to 0.9 mm and 29 cm. The cause is the order of parallel work — which thread adds its contact force
+first, in which order contacts land in the contact list — which changes with GPU timing. MuJoCo Warp has an option
+against it, <code>m.opt.deterministic</code>, with bit flags <code>mjw.DeterminismType.CONTACTS</code> (sort contacts into a
+stable order), <code>CONSTRAINT</code> (a canonical order of constraint rows), <code>ATOMICS</code> (sums whose result
+doesn't depend on thread timing) and <code>ALL</code>. With <code>ALL</code>, the two deterministic runs in
+<code>compare_backends.py</code> were identical to the last bit in every system. It does <em>not</em> make Warp agree
+with the CPU — it makes Warp agree with itself. What does it cost?</p>
+
+<pre data-file="examples/ch16/deterministic_speed.py"><code class="language-python">"""Lesson 16.6: what does m.opt.deterministic cost? Go2 (scene_mjx.xml) dropped, 2048 worlds.
+
+Runs the same 200 steps twice per setting and checks whether the two runs are bit-identical.
+Note: one graph holds only 10 steps. In deterministic mode every launch keeps its own scratch
+memory inside a CUDA graph; a first version that captured 100 steps ran out of GPU memory.
+Run:  .venv\\Scripts\\python.exe tools\\run_heavy.py examples\\ch16\\deterministic_speed.py
+"""
+import mujoco
+import numpy as np
+import warp as wp
+
+import gpu_utils as gu
+mjw = gu.mjw
+
+NWORLD = 2048
+mjm = mujoco.MjModel.from_xml_path(str(gu.MENAGERIE / "unitree_go2" / "scene_mjx.xml"))
+qpos = np.tile(mjm.key_qpos[0], (NWORLD, 1))
+qpos[:, 7:] += np.random.default_rng(0).uniform(-0.3, 0.3, (NWORLD, 12))
+qpos[:, 2] += 0.1                                          # dropped: plenty of impacts
+
+for name in ("NONE", "ALL"):
+    finals = []
+    for run in range(2):
+        before = wp.get_mempool_used_mem_current("cuda:0")
+        m, d = gu.make_batch(mjm, NWORLD, nconmax=32, njmax=192, keyframe=0)
+        m.opt.warn_overflow = 0
+        m.opt.deterministic = int(getattr(mjw.DeterminismType, name))
+        d.qpos.assign(qpos)
+        graph = gu.capture(m, d, nsub=10)
+        sec = gu.timed(lambda: wp.capture_launch(graph), repeat=20)    # 20 x 10 steps
+        finals.append(d.qpos.numpy())
+        mb = (wp.get_mempool_used_mem_current("cuda:0") - before) / 2**20
+        del m, d, graph
+    diff = np.abs(finals[0] - finals[1]).max()
+    print(f"deterministic={name:4s}: {NWORLD * 10 / sec / 1e6:.2f} M steps/s, {mb:.0f} MB with the graph, "
+          f"largest difference between two identical runs: {diff:.1e}")</code></pre>
+<pre class="output">deterministic=NONE: 1.33 M steps/s, 110 MB with the graph, largest difference between two identical runs: 3.7e-03
+deterministic=ALL : 0.21 M steps/s, 1283 MB with the graph, largest difference between two identical runs: 0.0e+00</pre>
+
+<p>For 2048 Go2 worlds, deterministic mode was about 6 times slower and its CUDA graph held 1.3 GB of GPU memory
+instead of 110 MB: every deterministic launch keeps its own sorting workspace, and a graph keeps all of them alive. The
+first version of this script recorded 100 steps in one graph and ran out of the laptop's 4 GB. So use it when you need
+reproducibility — hunting a rare failure, regression tests, comparing two controllers on exactly the same worlds —
+not for training throughput. Like other options, it must be set before the first step and before capturing graphs,
+because kernels are compiled for it (lesson 16.7).</p>
+
+<h2>Acceptance tests that make sense</h2>
+
+<p>So what <em>should</em> you check before trusting a GPU pipeline? Two kinds of test, chosen per system:</p>
+<ul>
+<li><strong>Trajectory test</strong> for smooth systems (free flight, a pendulum, an arm moving in free space): every
+world stays within a tolerance of its CPU twin for the whole run. The tolerance must be loose enough for float32
+(10<sup>−3</sup> m or rad over a few seconds here) and tight enough to catch a wrong mass, gain or timestep, which
+produce errors of centimetres within a second.</li>
+<li><strong>Distribution test</strong> for chaotic, contact-rich systems: compare the <em>distributions</em> of
+outcomes over many worlds — final positions, distances walked, success rates — not individual worlds. Here: the 10 %,
+50 % and 90 % quantiles (percentiles) of every final position. How big a gap is acceptable? As big as you would get by
+simply simulating a different random set of 128 worlds. The <strong>bootstrap</strong> estimates that without running
+anything: draw 128 of the reference worlds at random <em>with replacement</em> (some twice, some not at all),
+compute the quantiles, repeat 300 times, and take the standard deviation of the results — the quantile's standard
+error (SE). A gap of more than 3 SE is more than sampling noise.</li>
+</ul>
+
+<pre data-file="examples/ch16/acceptance_test.py"><code class="language-python">"""Lesson 16.6: practical acceptance tests for a GPU simulation, judged against the CPU.
+
+Smooth systems  -&gt; trajectory test: every world stays close to its CPU twin.
+Chaotic systems -&gt; statistics test: single worlds may end up anywhere, but the DISTRIBUTION of
+                   outcomes over many worlds must match the CPU's - as closely as a second, different
+                   set of worlds would (estimated with the bootstrap).
+Reads runs/compare_&lt;system&gt;.npz from compare_backends.py. No GPU needed.
+"""
+from pathlib import Path
+
+import numpy as np
+
+RUNS = Path(__file__).resolve().parent / "runs"
+QUANTILES = (10, 50, 90)
+
+
+def trajectory_test(ref, test, tol):
+    """Pass if the worst error over all worlds and all times is below tol."""
+    worst = np.abs(test - ref).max()
+    return worst &lt; tol, f"worst error {worst:.1e} (tolerance {tol:.0e})"
+
+
+def distribution_test(ref, test, nboot=300, k=3.0, floor=0.001):
+    """Final outcomes (worlds x quantities): compare the 10/50/90 % quantiles of every quantity.
+
+    How much can a quantile change just because a different set of worlds was simulated? The
+    bootstrap answers it: resample the reference worlds with replacement many times and look at the
+    spread (standard error, SE) of the quantile. A gap larger than k SE (and than `floor` metres)
+    is more than sampling noise.
+    """
+    rng = np.random.default_rng(0)
+    q_ref = np.percentile(ref, QUANTILES, axis=0)
+    boot = [np.percentile(ref[rng.integers(0, len(ref), len(ref))], QUANTILES, axis=0)
+            for _ in range(nboot)]                         # quantiles of resampled world sets
+    se = np.maximum(np.std(boot, axis=0), floor / k)
+    gap = np.abs(np.percentile(test, QUANTILES, axis=0) - q_ref)
+    worst = np.unravel_index(np.argmax(gap / se), gap.shape)
+    ok = (gap &lt; k * se).all()
+    return ok, (f"largest gap {(gap / se).max():4.1f} SE "
+                f"({gap[worst] * 1000:.1f} mm, allowed {k * se[worst] * 1000:.1f} mm)")
+
+
+TESTS = {"pendulum": "trajectory", "quadrotor": "trajectory", "boxes": "distribution", "go2": "distribution"}
+
+for system, kind in TESTS.items():
+    r = np.load(RUNS / f"compare_{system}.npz")
+    for backend in ("warp", "mjx"):
+        assert np.isfinite(r[backend]).all(), f"{system}/{backend}: NaN or Inf!"
+        if kind == "trajectory":
+            ok, why = trajectory_test(r["cpu"], r[backend], tol=1e-3)
+        else:
+            ok, why = distribution_test(r["cpu"][:, -1], r[backend][:, -1])   # final positions
+        print(f"{system:9s} {backend:4s} {kind:12s} {'PASS' if ok else 'FAIL'}  {why}")
+    if kind == "distribution":                    # what would a trajectory test have said?
+        ok, why = trajectory_test(r["cpu"], r["warp"], 1e-3)
+        print(f"{system:9s} warp trajectory    {'PASS' if ok else 'FAIL'}  {why}  &lt;- the wrong test here")</code></pre>
+<pre class="output">pendulum  warp trajectory   PASS  worst error 3.1e-05 (tolerance 1e-03)
+pendulum  mjx  trajectory   PASS  worst error 3.6e-05 (tolerance 1e-03)
+quadrotor warp trajectory   PASS  worst error 1.2e-04 (tolerance 1e-03)
+quadrotor mjx  trajectory   FAIL  worst error 5.9e-03 (tolerance 1e-03)
+boxes     warp distribution PASS  largest gap  1.0 SE (5.0 mm, allowed 14.4 mm)
+boxes     mjx  distribution FAIL  largest gap  8.7 SE (7.0 mm, allowed 2.4 mm)
+boxes     warp trajectory    FAIL  worst error 3.0e-01 (tolerance 1e-03)  &lt;- the wrong test here
+go2       warp distribution PASS  largest gap  0.5 SE (12.5 mm, allowed 77.3 mm)
+go2       mjx  distribution PASS  largest gap  0.5 SE (12.3 mm, allowed 77.3 mm)
+go2       warp trajectory    FAIL  worst error 5.6e-01 (tolerance 1e-03)  &lt;- the wrong test here</pre>
+
+<ul>
+<li><strong>Smooth systems</strong>: Warp passes the trajectory test with a large margin. MJX passes for the pendulum
+and fails for the quadrotor (6 mm against a 1 mm tolerance): the test caught the <code>implicitfast</code> difference.
+Whether 6 mm in 2 s of tumbling is acceptable is your decision; the job of the test is to make you look.</li>
+<li><strong>Contact-rich systems</strong>: the trajectory test fails for Warp (30 cm and 56 cm) although nothing is
+wrong — it is the wrong test there. The distribution test passes for Warp (gaps of at most 1 SE) and for MJX on the
+Go2, and fails for MJX on the boxes (8.7 SE): its different box contacts change where the boxes come to rest, a real
+difference in the physics.</li>
+<li>128 worlds only detect big differences; the SE shrinks with the square root of the number of worlds, so use
+thousands of worlds (cheap on a GPU) for a sensitive test. And choose outcomes that matter for your task: for a
+walking policy, distance travelled and falls; for a drone, landing position and touchdown speed.</li>
+</ul>
+
+<div class="callout best-practice"><div class="callout-title">Best practice</div><p>Keep a small verification script
+like this one next to every GPU project and run it whenever you change the model, the simulator version or the
+buffer sizes. Check four things: no NaN and no buffer-overflow flags (lesson 16.7); smooth parts of the motion agree
+with the CPU within a float32-sized tolerance; outcome statistics over many worlds match the CPU; and the nudged-CPU
+control experiment, so you know which of the first three applies.</p></div>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div><p>A drone in flight is the friendly
+case: smooth dynamics, no contacts, and a feedback controller that actively <em>removes</em> small differences instead
+of amplifying them. Trajectory tests work in flight. Take-off and landing are contact events, and a crash is chaos:
+judge those by statistics (landing success rate, touchdown speed distribution) as in lesson 16.8.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>Your GPU simulation of a robot dog walking on rough
+terrain ends 15 cm away from the CPU simulation after 5 s, for the same policy and start. Is MuJoCo Warp broken?
+How do you find out?</p>
+<details class="solution"><summary>Show Solution</summary><p>Not necessarily: walking is contact-rich and chaotic. Run
+the CPU twice with the start nudged by about 10<sup>−7</sup>. If the CPU disagrees with itself by a similar amount, the
+difference is chaos amplifying rounding. Then compare statistics over many worlds (distance walked, falls) with a
+distribution test; if those agree, the GPU simulation is fine.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>With <code>m.opt.deterministic = ALL</code>, will MuJoCo
+Warp give exactly the CPU's numbers?</p>
+<details class="solution"><summary>Show Solution</summary><p>No. Deterministic mode makes repeated Warp runs identical
+to each other (stable contact order, reproducible sums). Warp still computes in float32 with its own operation order,
+so it differs from CPU MuJoCo in exactly the same way as before.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>Why would a trajectory test with tolerance 10<sup>−9</sup>
+be useless for Warp, even for the pendulum?</p>
+<details class="solution"><summary>Show Solution</summary><p>float32 rounding alone introduces errors around
+10<sup>−7</sup> per step, and they accumulate: the pendulum's Warp error was around 10<sup>−6</sup> after 5 s. A test
+must accept the differences that float32 causes and reject the differences a bug causes (centimetres, wrong
+frequencies, energy drift).</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

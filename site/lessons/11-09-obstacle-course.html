@@ -1,0 +1,357 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="11.9">
+<article class="lesson">
+
+<p>Time for the chapter project. Your drone takes off from a pad, flies through four gates in order while avoiding a
+forest of pillars, and lands on a second pad, and a referee program decides whether the run counts: any contact with
+anything other than the floor at take-off and landing is a crash, and every gate must be passed through its opening, in
+order. Everything you need already exists: MjSpec for the arena (chapter <a href="07-05-procedural-worlds.html">7</a>),
+the <code>FlightController</code> (lesson <a href="11-05-position-waypoints.html">11.5</a>), smooth trajectories,
+contact inspection (lesson <a href="06-05-reading-contacts.html">6.5</a>) and video recording
+(lesson <a href="04-07-videos.html">4.7</a>).</p>
+
+<figure>
+<video controls muted loop playsinline poster="../img/ch11/obstacle_course_poster.png" width="640">
+<source src="../img/ch11/obstacle_course.mp4" type="video/mp4">
+Your browser cannot play this video.
+</video>
+<figcaption>The finished run: take-off, four gates, pillars, landing. Chase camera that turns with the drone.</figcaption></figure>
+
+<h2>The plan</h2>
+<ol>
+<li><strong>Build the course</strong> with MjSpec on top of <code>quadrotor.xml</code>: gates (two posts and a top bar,
+each gate a body so it can be placed and rotated as one), pillars, and a finish pad.</li>
+<li><strong>Plan a path</strong>: three points per gate (0.8 m before, centre, 0.8 m after, so the drone passes
+straight through), joined by a smooth spline, flown with a min-jerk speed profile.</li>
+<li><strong>Fly</strong> in three phases: take off straight up, follow the path, land and switch the motors off.</li>
+<li><strong>Referee</strong>: watch contacts and gate crossings every step; print the verdict, a video and a top-down
+plot.</li>
+</ol>
+
+<p>Here is the complete program; the sections below walk through it part by part.</p>
+
+<pre data-file="examples/ch11/obstacle_course.py"><code class="language-python">&quot;&quot;&quot;Project: take off, fly through four gates around pillars, land - without touching anything.
+
+Run:  .venv\\Scripts\\python.exe examples\\ch11\\obstacle_course.py
+Writes a chase-camera video and a top-down plot to site/img/ch11/.
+&quot;&quot;&quot;
+import matplotlib.pyplot as plt
+import mediapy
+import mujoco
+import numpy as np
+from scipy.interpolate import CubicSpline
+
+import plotstyle
+import quadlib as ql
+
+# ------------------------------------------------------------------ 1. the course
+GATES = [  # centre (x, y, z), heading of the gate&#x27;s normal in degrees
+    ((3.0, 0.0, 1.2), 0), ((7.0, 2.0, 1.6), 60), ((5.5, 5.5, 1.3), 180), ((1.5, 4.0, 1.0), 225)]
+PILLARS = [(5.2, -0.9), (4.5, 1.3), (6.5, 4.0), (3.6, 6.3), (3.0, 2.6)]   # (x, y)
+FINISH = np.array([0.0, 2.0])
+GATE_W, GATE_H, POST = 1.2, 1.0, 0.05      # opening width/height, post half-thickness
+
+
+def build_course():
+    spec = mujoco.MjSpec.from_file(str(ql.HERE / &quot;quadrotor.xml&quot;))
+    world = spec.worldbody
+    for i, (centre, heading) in enumerate(GATES):
+        gate = world.add_body(name=f&quot;gate{i}&quot;, pos=centre,
+                              quat=ql.quat_from_euler(0, 0, np.radians(heading)))
+        h = centre[2] + GATE_H / 2                       # posts reach from floor to top bar
+        for side in (-1, 1):
+            gate.add_geom(type=mujoco.mjtGeom.mjGEOM_BOX, size=[POST, POST, h / 2],
+                          pos=[0, side * (GATE_W / 2 + POST), h / 2 - centre[2]],
+                          rgba=[0.95, 0.45, 0.1, 1])
+        gate.add_geom(type=mujoco.mjtGeom.mjGEOM_BOX, size=[POST, GATE_W / 2 + 2 * POST, POST],
+                      pos=[0, 0, GATE_H / 2 + POST], rgba=[0.95, 0.45, 0.1, 1])
+    for x, y in PILLARS:
+        world.add_geom(type=mujoco.mjtGeom.mjGEOM_CYLINDER, pos=[x, y, 1.5], size=[0.25, 1.5, 0],
+                       rgba=[0.3, 0.35, 0.8, 1])
+    world.add_geom(type=mujoco.mjtGeom.mjGEOM_CYLINDER, pos=[*FINISH, 0.001], size=[0.3, 0.001, 0],
+                   rgba=[0.2, 0.8, 0.3, 1], contype=0, conaffinity=0)   # finish pad (visual only)
+    model = spec.compile()
+    return model, mujoco.MjData(model)       # default qpos: resting on the start pad
+
+
+# ------------------------------------------------------------------ 2. the path
+def plan_path(start, cruise_speed=2.5):
+    &quot;&quot;&quot;Smooth curve through an approach point, the centre and an exit point of each gate.&quot;&quot;&quot;
+    points = [start]
+    for centre, heading in GATES:
+        n = np.array([np.cos(np.radians(heading)), np.sin(np.radians(heading)), 0.0])
+        points += [np.array(centre) - 0.8 * n, np.array(centre), np.array(centre) + 0.8 * n]
+    points.append(np.array([*FINISH, 1.0]))
+    points = np.array(points)
+    s = np.concatenate([[0], np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1))])
+    curve = CubicSpline(s, points, bc_type=&quot;clamped&quot;)       # zero slope at both ends
+    duration = 1.875 * s[-1] / cruise_speed                 # min-jerk timing: peak = cruise
+    return curve, s[-1], duration, points
+
+
+def path_reference(curve, length, duration, t):
+    &quot;&quot;&quot;Move along the curve with a min-jerk speed profile: smooth start and stop.&quot;&quot;&quot;
+    s, ds, dds = ql.min_jerk([0.0], [length], duration, t)
+    pos = curve(s[0])
+    vel = curve(s[0], 1) * ds[0]
+    acc = curve(s[0], 2) * ds[0] ** 2 + curve(s[0], 1) * dds[0]
+    return pos, vel, acc
+
+
+# ------------------------------------------------------------------ 3. referee
+def gate_frame(i):
+    centre, heading = GATES[i]
+    c, s = np.cos(np.radians(heading)), np.sin(np.radians(heading))
+    R = np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]])        # gate frame -&gt; world
+    return np.array(centre), R
+
+
+def drone_contacts(model, data, quad_id):
+    &quot;&quot;&quot;Names of everything the drone is touching right now.&quot;&quot;&quot;
+    touching = []
+    for c in data.contact[:data.ncon]:
+        b1, b2 = model.geom_bodyid[c.geom[0]], model.geom_bodyid[c.geom[1]]
+        if quad_id in (b1, b2):
+            other = c.geom[1] if b1 == quad_id else c.geom[0]
+            touching.append(model.geom(other).name or f&quot;geom {other}&quot;)
+    return touching
+
+
+# ------------------------------------------------------------------ 4. fly!
+def fly(record=True):
+    model, data = build_course()
+    quad_id = model.body(&quot;quad&quot;).id
+    ctrl = ql.FlightController(model, dt=0.004)
+    takeoff_pos, cruise_start = np.array([0.0, 0.0, 0.075]), np.array([0.0, 0.0, 1.2])
+    curve, length, duration, points = plan_path(cruise_start)
+    T_TAKEOFF, T_LAND = 2.0, 3.0
+    t_end = T_TAKEOFF + duration + T_LAND
+
+    renderer = mujoco.Renderer(model, height=360, width=640) if record else None
+    cam = mujoco.MjvCamera()
+    cam.distance, cam.elevation = 2.2, -22
+    opt = mujoco.MjvOption()
+    opt.flags[mujoco.mjtVisFlag.mjVIS_RANGEFINDER] = False   # hide the yellow ray
+    frames, log, passed, failure, cam_yaw = [], [], [], None, 0.0
+    prev_side = [None] * len(GATES)
+    yaw_ref, disarmed = 0.0, False
+
+    while data.time &lt; t_end + 1.0:
+        t = data.time
+        s = ql.read_state(data)
+        if t &lt; T_TAKEOFF:                                   # phase 1: straight up
+            ref = ql.min_jerk(takeoff_pos, cruise_start, T_TAKEOFF, t)
+        elif t &lt; T_TAKEOFF + duration:                      # phase 2: the course
+            ref = path_reference(curve, length, duration, t - T_TAKEOFF)
+        else:                                               # phase 3: land on the pad
+            above = np.array([*FINISH, 1.0])
+            ref = ql.min_jerk(above, [*FINISH, 0.06], T_LAND, t - T_TAKEOFF - duration)
+        if np.linalg.norm(ref[1][:2]) &gt; 0.5:                # nose along the direction of travel
+            yaw_ref = np.arctan2(ref[1][1], ref[1][0])
+        landing = t &gt; T_TAKEOFF + duration
+        if landing and s[&quot;pos&quot;][2] &lt; 0.085:                 # touched down: motors off
+            disarmed = True
+        data.ctrl[:] = 0.0 if disarmed else ctrl.update(s, *ref, yaw_ref=yaw_ref)
+        mujoco.mj_step(model, data, 2)
+
+        # referee: the floor may only be touched at the very start and after the landing
+        touching = drone_contacts(model, data, quad_id)
+        allowed = {&quot;floor&quot;} if (t &lt; 0.3 or landing) else set()
+        if failure is None and any(name not in allowed for name in touching):
+            failure = (round(t, 2), touching)
+        for i in range(len(GATES)):                         # did we fly through gate i?
+            centre, R = gate_frame(i)
+            local = R.T @ (s[&quot;pos&quot;] - centre)
+            side = bool(local[0] &gt; 0)                       # in front of the gate?
+            if prev_side[i] is False and side and abs(local[1]) &lt; GATE_W / 2 \
+                    and abs(local[2]) &lt; GATE_H / 2 and i == len(passed):
+                passed.append((i, round(t, 2)))
+            prev_side[i] = side
+        log.append([t, *s[&quot;pos&quot;], *ref[0]])
+
+        if record and len(frames) &lt; t * 25:                 # 25 fps chase camera
+            cam_yaw += 0.08 * ((ql.yaw_from_quat(s[&quot;quat&quot;]) - cam_yaw + np.pi) % (2 * np.pi) - np.pi)
+            cam.lookat[:] = s[&quot;pos&quot;]
+            cam.azimuth = np.degrees(cam_yaw)
+            renderer.update_scene(data, camera=cam, scene_option=opt)
+            frames.append(renderer.render())
+    return np.array(log), passed, failure, frames, points, t_end
+
+
+if __name__ == &quot;__main__&quot;:
+    log, passed, failure, frames, points, t_end = fly()
+    for i, t in passed:
+        print(f&quot;gate {i + 1} passed at t = {t:5.2f} s&quot;)
+    landed = np.linalg.norm(log[-1, 1:3] - FINISH) &lt; 0.3 and log[-1, 3] &lt; 0.1
+    track_err = np.linalg.norm(log[:, 1:4] - log[:, 4:7], axis=1)
+    print(f&quot;max tracking error {track_err.max()*100:.1f} cm&quot;)
+    if failure is None and len(passed) == len(GATES) and landed:
+        print(f&quot;SUCCESS: course completed in {t_end:.2f} s, no collisions, landed on the pad&quot;)
+    else:
+        print(f&quot;FAILED: collision={failure}, gates passed={len(passed)}, landed={landed}&quot;)
+
+    mediapy.write_video(plotstyle.IMG / &quot;obstacle_course.mp4&quot;, frames, fps=25, crf=30)
+    mediapy.write_image(plotstyle.IMG / &quot;obstacle_course_poster.png&quot;, frames[len(frames) // 4])
+
+    plotstyle.use()
+    fig, ax = plt.subplots(figsize=(7, 6))
+    for x, y in PILLARS:
+        ax.add_patch(plt.Circle((x, y), 0.25, color=&quot;#4d59cc&quot;))
+    for i in range(len(GATES)):
+        centre, R = gate_frame(i)
+        ends = np.array([centre + R @ [0, side * GATE_W / 2, 0] for side in (-1, 1)])
+        ax.plot(ends[:, 0], ends[:, 1], color=&quot;#f2731a&quot;, lw=5, solid_capstyle=&quot;butt&quot;)
+        ax.annotate(f&quot;gate {i + 1}&quot;, centre[:2] + [0.25, 0.25])
+    ax.plot(log[:, 4], log[:, 5], &quot;--&quot;, color=plotstyle.REF, lw=1.2, label=&quot;planned path&quot;)
+    ax.plot(log[:, 1], log[:, 2], label=&quot;flown path&quot;)
+    ax.plot(*points[:, :2].T, &quot;.&quot;, color=&quot;k&quot;, ms=5, label=&quot;path points&quot;)
+    ax.add_patch(plt.Circle(FINISH, 0.3, color=&quot;#33cc4d&quot;, alpha=0.5))
+    ax.add_patch(plt.Circle((0, 0), 0.3, color=&quot;#d98c1a&quot;, alpha=0.5))
+    ax.set_aspect(&quot;equal&quot;)
+    ax.set_xlabel(&quot;x [m]&quot;)
+    ax.set_ylabel(&quot;y [m]&quot;)
+    ax.legend(loc=&quot;upper left&quot;)
+    fig.savefig(plotstyle.IMG / &quot;obstacle_course_top.png&quot;)</code></pre>
+
+<h2>Part 1: building the course</h2>
+
+<p>The course is described by two short lists at the top, <code>GATES</code> (centre and heading of each gate) and
+<code>PILLARS</code>, so you can redesign it without touching the code. <code>build_course()</code> loads
+<code>quadrotor.xml</code> as a spec and adds to its world body:</p>
+<ul>
+<li>One <em>body</em> per gate, positioned at the gate centre and rotated by its heading. Its three box geoms are
+placed in the gate's own frame: the posts at y = ±(width/2 + thickness), reaching down to the floor, and the bar on top.
+A body without joints is fixed to the world, so the gates can't move; building each gate as its own body is just a
+convenient way to rotate three geoms together.</li>
+<li>Pillars as cylinders (size = radius, half-height), and a non-colliding green finish pad.</li>
+</ul>
+<p>The drone itself is unchanged, and since we don't use the keyframe, <code>mujoco.MjData(model)</code> starts the
+drone resting on the start pad at its default position.</p>
+
+<h2>Part 2: a smooth path through the gates</h2>
+
+<p><code>plan_path()</code> collects the path points and measures the cumulative distance s along them. SciPy's
+<code>CubicSpline(s, points, bc_type="clamped")</code> then gives a smooth curve p(s) through all points, with zero slope
+at both ends. A spline is not minimum-snap, but it shares the important property: it flows <em>through</em> the
+waypoints instead of stopping at each one.</p>
+
+<p>A curve is not yet a trajectory: we still need to decide <em>when</em> to be where. <code>path_reference()</code>
+moves the "distance travelled" s(t) from 0 to the total length with the min-jerk profile from lesson 11.5, so the drone
+starts and ends at rest and cruises in between. The chain rule gives the feed-forward terms:</p>
+<pre data-label="time-scaling a path"><code class="language-python">pos = p(s(t))
+vel = p'(s) * s_dot                       # curve(s, 1) is dp/ds
+acc = p''(s) * s_dot**2 + p'(s) * s_ddot  # curve(s, 2) is d2p/ds2</code></pre>
+<p>The duration is chosen so that the peak speed is <code>cruise_speed</code> (the min-jerk peak is 1.875 × the
+average speed). The heading follows the direction of travel, as in lesson 11.5.</p>
+
+<h2>Part 3: the referee</h2>
+
+<p><code>drone_contacts()</code> loops over the active contacts (<code>data.contact[:data.ncon]</code>), and for every
+contact involving a geom of the drone's body (<code>model.geom_bodyid</code>) records the name of the <em>other</em> geom.
+Touching the floor is allowed only in the first 0.3 s (we start on it) and after landing has begun; anything else is a
+crash, and the first one is recorded with its time.</p>
+
+<p>Gate passing uses the gate frame: the drone's position relative to the gate centre, rotated into the gate's axes
+(<code>R.T @ (p − centre)</code>), has an x component that changes sign from negative to positive exactly when the drone
+crosses the gate plane in the right direction. At that moment the y and z components must be inside the opening, and
+the gate must be the next one in order. One detail is a classic Python pitfall: <code>local[0] &gt; 0</code> on a NumPy
+value is a <code>numpy.bool_</code>, and <code>numpy.False_ is False</code> is <em>false</em>. The first version of
+this program never counted a gate for exactly that reason; <code>bool(...)</code> fixes it, and comparing with
+<code>==</code> instead of <code>is</code> would too.</p>
+
+<h2>Part 4: flying in three phases</h2>
+<ul>
+<li><strong>Take-off</strong> (2 s): a min-jerk climb from the pad to 1.2 m.</li>
+<li><strong>Course</strong>: the time-scaled spline with feed-forward velocity and acceleration.</li>
+<li><strong>Landing</strong> (3 s): a min-jerk descent onto the finish pad. When the body is below 8.5 cm (legs on the
+ground), the motors are switched off ("disarmed") so the drone sits still instead of fighting the floor.</li>
+</ul>
+<p>Every 1/25 s the renderer records a frame from a free camera that follows the drone. Its azimuth is a smoothed copy
+of the drone's yaw (each frame moves 8 % of the way towards the current heading, with the difference wrapped into
+[−π, π)), which gives a cinematic chase view that doesn't jitter. The rangefinder ray is hidden with the scene option.</p>
+
+<h2>The result</h2>
+
+<pre class="output">gate 1 passed at t =  6.25 s
+gate 2 passed at t =  8.45 s
+gate 3 passed at t = 10.30 s
+gate 4 passed at t = 12.48 s
+max tracking error 14.5 cm
+SUCCESS: course completed in 19.45 s, no collisions, landed on the pad</pre>
+
+<figure><img src="../img/ch11/obstacle_course_top.png" alt="Top-down plot of the course: start pad at the origin, four orange gate segments, five blue pillar circles, green finish pad at (0, 2); the dashed planned path and the solid flown path loop counter-clockwise through all gates and nearly overlap." width="640">
+<figcaption>Top view of the run. The flown path (blue) stays within 15 cm of the plan (dashed) through all four gates.</figcaption></figure>
+
+<p>The drone completes the course in 19.45 s, passes all four gates in order, touches nothing and lands on the pad.
+The largest tracking error, 14.5 cm, happens at t = 10.6 s just after gate 3, where the path bends towards gate 4 and
+the spline's curvature (and so the required acceleration) is high. Each gate opening is 1.2 m wide and the drone's colliding parts (arms and motors) are about 30 cm across, so a
+centred drone has about 45 cm to spare on each side: 14.5 cm is a comfortable margin.</p>
+
+<div class="callout best-practice"><div class="callout-title">Best practice</div>
+<p>Make the referee strict and automatic. "It looked fine in the video" is how collisions with a gate post go
+unnoticed. Printing a single SUCCESS/FAILED line also lets you run the course hundreds of times with random wind or
+sensor noise and count the failures: a much better measure of a controller than one nice run.</p></div>
+
+<h2>Make it your own</h2>
+<p>Things to try, roughly from easy to hard:</p>
+<ul>
+<li>Raise <code>cruise_speed</code> in <code>plan_path()</code> until the drone crashes. Which gate fails first, and
+why? (Look at the tracking error and the tilt.)</li>
+<li>Add wind from lesson <a href="11-08-wind-drag.html">11.8</a> (load the course with density and viscosity set) and
+see whether the integral terms keep the drone inside the gates.</li>
+<li>Fly the course on estimated state from lesson <a href="11-07-drone-sensors.html">11.7</a>. Does it still pass?</li>
+<li>Randomise the gate positions with a seeded random generator and re-plan automatically.</li>
+<li>Replace the planned path by a reactive one: use the FPV depth image to steer around an unexpected pillar.</li>
+</ul>
+
+<div class="callout ros2"><div class="callout-title">Looking ahead to ROS 2</div>
+<p>In the ROS 2 drone world the usual simulation stack is <strong>PX4 SITL</strong> (the real PX4 firmware compiled for
+your PC) together with <strong>Gazebo</strong> as the physics and sensor simulator; your ROS 2 nodes talk to PX4 through
+the uXRCE-DDS bridge using <code>px4_msgs</code> topics (setpoints such as <code>TrajectorySetpoint</code> in, odometry
+and status out), or through MAVROS (e.g. <code>/mavros/setpoint_position/local</code> in,
+<code>/mavros/local_position/pose</code> out). See the
+<a href="https://docs.px4.io/main/en/ros2/user_guide.html">PX4 ROS 2 user guide</a>. MuJoCo is not a drop-in
+replacement for that stack; where it shines is the step before: fast controller design, thousands of randomised test
+runs like this one, and RL training (chapter <a href="13-01-rl-in-one-page.html">13</a>), with far less setup. The
+concepts map one to one: our <code>path_reference()</code> output is a <code>TrajectorySetpoint</code>, our
+<code>read_state()</code> is the odometry topic, and our <code>FlightController</code> is what PX4 runs inside. Chapter
+<a href="14-01-big-picture.html">14</a> builds a small MuJoCo ↔ ROS 2 bridge.</p></div>
+
+<div class="callout tip"><div class="callout-title">Going deeper</div>
+<p>Want the course in poor visibility? Lesson <a href="17-04-fog-haze-light.html">17.4</a> adds fog and haze; lesson <a href="17-09-dashboard-project.html">17.9</a> gives a drone flight like this one a live dashboard.</p>
+</div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>Why does the path use three points per gate instead of
+just the gate centre?</p>
+<details class="solution"><summary>Show Solution</summary><p>A spline through the centre alone can cross the gate
+plane at a steep angle, so the drone (about 30 cm wide at the motors) could clip a post even when its centre passes through the
+opening. The points 0.8 m before and after force the path to cross straight through, perpendicular to the gate.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>What would go wrong if the referee allowed floor contacts
+for the whole flight?</p>
+<details class="solution"><summary>Show Solution</summary><p>A drone that sagged and dragged its legs along the floor,
+or bounced off the floor after a bad manoeuvre, would still be counted as a success. Contacts with the floor are only
+legitimate on the pads at take-off and landing, so that is when they are allowed.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>The program uses <code>if prev_side[i] is False and side</code>.
+What does this check, and why must <code>side</code> be a Python <code>bool</code>?</p>
+<details class="solution"><summary>Show Solution</summary><p>It detects the moment the drone moves from behind the
+gate plane (x &lt; 0 in the gate frame) to in front of it. <code>prev_side[i]</code> starts as <code>None</code>, so
+<code>is False</code> also prevents a false detection on the very first step. Since <code>is</code> tests identity,
+a <code>numpy.bool_</code> would never be identical to Python's <code>False</code>, and no gate would ever be counted.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

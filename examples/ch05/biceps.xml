@@ -1,0 +1,45 @@
+<mujoco model="biceps">
+  <option timestep="0.002"/>
+  <visual><global offwidth="640" offheight="480"/></visual>
+  <asset>
+    <texture type="skybox" builtin="gradient" rgb1="0.95 0.95 0.97" rgb2="0.7 0.75 0.85" width="64" height="64"/>
+  </asset>
+  <worldbody>
+    <light pos="0.5 -1 2" dir="-0.3 0.6 -1"/>
+    <!-- upper arm: welded to the world (no joint), hanging from z = 1.0 to z = 0.7 -->
+    <body name="upper_arm" pos="0 0 1">
+      <geom type="capsule" fromto="0 0 0 0 0 -0.3" size="0.02" rgba="0.6 0.6 0.65 0.6"/>
+      <site name="origin" pos="0.025 0 -0.05" size="0.008"/>
+      <!-- a pulley at the elbow, fixed to the upper arm; the side site says "wrap in front" -->
+      <geom name="elbow_pulley" type="cylinder" fromto="0 -0.02 -0.3 0 0.02 -0.3" size="0.04"
+            rgba="0.3 0.3 0.3 0.35" contype="0" conaffinity="0"/>
+      <site name="elbow_front" pos="0.08 0 -0.3" size="0.005"/>
+      <site name="elbow_back" pos="-0.08 0 -0.3" size="0.005"/>
+      <site name="triceps_origin" pos="-0.025 0 -0.05" size="0.008"/>
+      <body name="forearm" pos="0 0 -0.3">
+        <!-- axis 0 -1 0: positive angle lifts the hand towards +x (forwards) -->
+        <joint name="elbow" type="hinge" axis="0 -1 0" range="0 140" damping="0.1"/>
+        <geom type="capsule" fromto="0 0 0 0 0 -0.28" size="0.022" mass="0.8" rgba="0.95 0.75 0.6 1"/>
+        <site name="insertion" pos="0.025 0 -0.08" size="0.008"/>
+        <site name="triceps_insertion" pos="-0.025 0 -0.04" size="0.008"/>
+      </body>
+    </body>
+  </worldbody>
+  <tendon>
+    <spatial name="biceps" width="0.006" rgba="0.85 0.2 0.2 1">
+      <site site="origin"/>
+      <geom geom="elbow_pulley" sidesite="elbow_front"/>
+      <site site="insertion"/>
+    </spatial>
+    <!-- a passive tendon behind the elbow: it wraps around the pulley as the elbow bends -->
+    <spatial name="triceps" width="0.006" rgba="0.2 0.4 0.85 1">
+      <site site="triceps_origin"/>
+      <geom geom="elbow_pulley" sidesite="elbow_back"/>
+      <site site="triceps_insertion"/>
+    </spatial>
+  </tendon>
+  <actuator>
+    <!-- a positive force would LENGTHEN the tendon; muscles only pull, so ctrl <= 0 -->
+    <motor name="biceps_motor" tendon="biceps" ctrlrange="-100 0"/>
+  </actuator>
+</mujoco>

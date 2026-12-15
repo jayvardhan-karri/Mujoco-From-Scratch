@@ -1,0 +1,17 @@
+<mujoco model="heightfield from a PNG">
+  <compiler assetdir="assets"/>
+
+  <asset>
+    <!-- size = x half-size, y half-size, max height, base depth (all metres) -->
+    <hfield name="terrain" file="terrain.png" size="5 5 1.0 0.2"/>
+    <texture name="grid" type="2d" builtin="checker" rgb1=".55 .6 .45" rgb2=".5 .55 .4"
+             width="256" height="256"/>
+    <material name="ground" texture="grid" texrepeat="20 20"/>
+    <texture type="skybox" builtin="gradient" rgb1=".6 .8 1" rgb2=".2 .3 .5" width="256" height="256"/>
+  </asset>
+
+  <worldbody>
+    <light pos="0 0 10" dir="0.3 0.3 -1" type="directional"/>
+    <geom name="ground" type="hfield" hfield="terrain" material="ground"/>
+  </worldbody>
+</mujoco>

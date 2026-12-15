@@ -1,0 +1,353 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="5.6">
+<article class="lesson">
+
+<p>Not every mechanism is "one motor per joint". A robotic hand often has a single cable that curls several finger
+joints at once. A human arm is moved by muscles that run over the elbow like ropes over a pulley. A crane hangs its
+load on a rope that can go slack. MuJoCo models all of these with <strong>tendons</strong>: objects that have a
+<em>length</em> computed from the model's configuration, can be limited, can act as springs, and — most importantly
+— can be pulled by actuators.</p>
+
+<p>There are two kinds. A <strong>fixed tendon</strong> is an abstract linear combination of joint values. A
+<strong>spatial tendon</strong> is a real path in 3D space through sites, optionally wrapping around geoms. Both are
+declared in a <code>&lt;tendon&gt;</code> section.</p>
+
+<h2>Fixed tendons: coupling joints</h2>
+
+<p>The length of a fixed tendon is</p>
+
+<p style="text-align:center"><strong>L = Σ coef<sub>i</sub> · q<sub>i</sub></strong></p>
+
+<p>for the joints you list. Nothing is drawn, and there is no geometry: it is pure bookkeeping. But when an actuator
+pulls on that tendon with force F, every listed joint receives torque coef<sub>i</sub>·F. Here is a three-segment
+finger whose joints all have springs (they straighten when released), with one "flexor" tendon and one motor:</p>
+
+<pre data-file="examples/ch05/finger.xml"><code class="language-xml">&lt;mujoco model="tendon_finger"&gt;
+  &lt;option timestep="0.002" gravity="0 0 0"/&gt;
+  &lt;default&gt;
+    &lt;joint type="hinge" axis="0 1 0" stiffness="0.2" damping="0.02" range="0 90"/&gt;
+    &lt;geom type="capsule" size="0.012" rgba="0.95 0.75 0.6 1"/&gt;
+  &lt;/default&gt;
+  &lt;asset&gt;
+    &lt;texture type="skybox" builtin="gradient" rgb1="0.95 0.95 0.97" rgb2="0.7 0.75 0.85" width="64" height="64"/&gt;
+  &lt;/asset&gt;
+  &lt;worldbody&gt;
+    &lt;light pos="0 -1 1.5" dir="0 1 -1"/&gt;
+    &lt;geom type="box" pos="-0.03 0 0" size="0.03 0.03 0.03" rgba="0.4 0.4 0.4 1"/&gt;
+    &lt;body name="proximal"&gt;
+      &lt;joint name="j1"/&gt;
+      &lt;geom fromto="0 0 0 0.06 0 0"/&gt;
+      &lt;body name="middle" pos="0.06 0 0"&gt;
+        &lt;joint name="j2"/&gt;
+        &lt;geom fromto="0 0 0 0.045 0 0"/&gt;
+        &lt;body name="distal" pos="0.045 0 0"&gt;
+          &lt;joint name="j3"/&gt;
+          &lt;geom fromto="0 0 0 0.03 0 0"/&gt;
+        &lt;/body&gt;
+      &lt;/body&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+  &lt;tendon&gt;
+    &lt;!-- length = 1*j1 + 1*j2 + 1*j3 : one "cable" that curls all three joints --&gt;
+    &lt;!-- solreflimit: a stiffer limit than the default, because the links are so light (lesson 6.4) --&gt;
+    &lt;fixed name="flexor" limited="true" range="0 2.5" solreflimit="0.004 1"&gt;
+      &lt;joint joint="j1" coef="1"/&gt;
+      &lt;joint joint="j2" coef="1"/&gt;
+      &lt;joint joint="j3" coef="1"/&gt;
+    &lt;/fixed&gt;
+  &lt;/tendon&gt;
+  &lt;actuator&gt;
+    &lt;motor name="pull" tendon="flexor" ctrlrange="0 1"/&gt;
+  &lt;/actuator&gt;
+&lt;/mujoco&gt;</code></pre>
+
+<pre data-file="examples/ch05/fixed_tendon.py"><code class="language-python">"""A fixed tendon: one actuator curls three finger joints."""
+from pathlib import Path
+
+import mujoco
+import numpy as np
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "finger.xml"))
+data = mujoco.MjData(model)
+
+for torque in [0.0, 0.1, 0.2, 0.3, 1.0]:
+    data.ctrl[0] = torque
+    for _ in range(2000):                          # 4 s: plenty of time to settle
+        mujoco.mj_step(model, data)
+    angles = np.degrees(data.qpos)
+    print(f"ctrl {torque:3.1f} -&gt; joints {np.round(angles, 1)} deg,"
+          f" tendon length {data.ten_length[0]:.3f}")</code></pre>
+<pre class="output">ctrl 0.0 -&gt; joints [0. 0. 0.] deg, tendon length 0.000
+ctrl 0.1 -&gt; joints [28.6 28.6 28.6] deg, tendon length 1.500
+ctrl 0.2 -&gt; joints [47.8 47.8 47.8] deg, tendon length 2.504
+ctrl 0.3 -&gt; joints [48.1 48.1 48.1] deg, tendon length 2.517
+ctrl 1.0 -&gt; joints [49.8 49.8 49.8] deg, tendon length 2.607</pre>
+
+<figure><img src="../img/ch05/tendon_finger.png" alt="A three-segment finger attached to a grey block, curled downward with each joint bent by the same angle." width="480">
+<figcaption>One actuator on a fixed tendon curls all three joints (ctrl = 0.15).</figcaption></figure>
+
+<p>With ctrl = 0.1 every joint receives 0.1 N·m, and each spring (stiffness 0.2 N·m/rad) balances it at
+0.1 / 0.2 = 0.5 rad = 28.6°. The tendon length is the sum, 1.5. From ctrl = 0.2 on, the tendon hits its
+<strong>limit</strong>: <code>limited="true" range="0 2.5"</code> stops the tendon length at 2.5 (about 48° per joint)
+no matter how hard you pull. Look closely and you'll see 2.504, 2.517, 2.607: limits in MuJoCo are <em>soft</em>
+constraints that give a little under load (and give more for very light bodies — that's why this model uses a stiffer
+<code>solreflimit</code>; lesson <a href="06-04-solref-solimp.html">6.4</a> explains these parameters).</p>
+
+<div class="callout tip"><div class="callout-title">Tip</div>
+<p>Fixed tendons are also handy without actuators: a tendon sensor (<code>tendonpos</code>) gives you a weighted sum
+of joint angles for free, a tendon limit can restrict a <em>combination</em> of joints (say, the total bend of a
+finger), and tendon <code>stiffness</code>/<code>damping</code> couple joints elastically.</p></div>
+
+<h2>Spatial tendons: cables, muscles and ropes</h2>
+
+<p>A spatial tendon is a path through two or more sites. Its length is the length of that path, recomputed every step
+from the sites' positions. Between two sites you can insert a sphere or cylinder geom to <strong>wrap</strong>
+around: if the straight line would pass through the geom, the tendon goes around its surface instead, like a cable
+over a pulley. An optional <code>sidesite</code> says which side to go around.</p>
+
+<p>The next model is an elbow: the upper arm is fixed, the forearm hinges, and a cylinder at the elbow acts as a
+pulley. A "biceps" tendon runs in front of the elbow and is pulled by a motor; a passive "triceps" tendon runs behind
+it:</p>
+
+<pre data-file="examples/ch05/biceps.xml"><code class="language-xml">&lt;mujoco model="biceps"&gt;
+  &lt;option timestep="0.002"/&gt;
+  &lt;visual&gt;&lt;global offwidth="640" offheight="480"/&gt;&lt;/visual&gt;
+  &lt;asset&gt;
+    &lt;texture type="skybox" builtin="gradient" rgb1="0.95 0.95 0.97" rgb2="0.7 0.75 0.85" width="64" height="64"/&gt;
+  &lt;/asset&gt;
+  &lt;worldbody&gt;
+    &lt;light pos="0.5 -1 2" dir="-0.3 0.6 -1"/&gt;
+    &lt;!-- upper arm: welded to the world (no joint), hanging from z = 1.0 to z = 0.7 --&gt;
+    &lt;body name="upper_arm" pos="0 0 1"&gt;
+      &lt;geom type="capsule" fromto="0 0 0 0 0 -0.3" size="0.02" rgba="0.6 0.6 0.65 0.6"/&gt;
+      &lt;site name="origin" pos="0.025 0 -0.05" size="0.008"/&gt;
+      &lt;!-- a pulley at the elbow, fixed to the upper arm; the side site says "wrap in front" --&gt;
+      &lt;geom name="elbow_pulley" type="cylinder" fromto="0 -0.02 -0.3 0 0.02 -0.3" size="0.04"
+            rgba="0.3 0.3 0.3 0.35" contype="0" conaffinity="0"/&gt;
+      &lt;site name="elbow_front" pos="0.08 0 -0.3" size="0.005"/&gt;
+      &lt;site name="elbow_back" pos="-0.08 0 -0.3" size="0.005"/&gt;
+      &lt;site name="triceps_origin" pos="-0.025 0 -0.05" size="0.008"/&gt;
+      &lt;body name="forearm" pos="0 0 -0.3"&gt;
+        &lt;!-- axis 0 -1 0: positive angle lifts the hand towards +x (forwards) --&gt;
+        &lt;joint name="elbow" type="hinge" axis="0 -1 0" range="0 140" damping="0.1"/&gt;
+        &lt;geom type="capsule" fromto="0 0 0 0 0 -0.28" size="0.022" mass="0.8" rgba="0.95 0.75 0.6 1"/&gt;
+        &lt;site name="insertion" pos="0.025 0 -0.08" size="0.008"/&gt;
+        &lt;site name="triceps_insertion" pos="-0.025 0 -0.04" size="0.008"/&gt;
+      &lt;/body&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+  &lt;tendon&gt;
+    &lt;spatial name="biceps" width="0.006" rgba="0.85 0.2 0.2 1"&gt;
+      &lt;site site="origin"/&gt;
+      &lt;geom geom="elbow_pulley" sidesite="elbow_front"/&gt;
+      &lt;site site="insertion"/&gt;
+    &lt;/spatial&gt;
+    &lt;!-- a passive tendon behind the elbow: it wraps around the pulley as the elbow bends --&gt;
+    &lt;spatial name="triceps" width="0.006" rgba="0.2 0.4 0.85 1"&gt;
+      &lt;site site="triceps_origin"/&gt;
+      &lt;geom geom="elbow_pulley" sidesite="elbow_back"/&gt;
+      &lt;site site="triceps_insertion"/&gt;
+    &lt;/spatial&gt;
+  &lt;/tendon&gt;
+  &lt;actuator&gt;
+    &lt;!-- a positive force would LENGTHEN the tendon; muscles only pull, so ctrl &lt;= 0 --&gt;
+    &lt;motor name="biceps_motor" tendon="biceps" ctrlrange="-100 0"/&gt;
+  &lt;/actuator&gt;
+&lt;/mujoco&gt;</code></pre>
+
+<figure><img src="../img/ch05/tendon_biceps.png" alt="Two views of the elbow model. Left, arm straight: the red biceps tendon wraps around the front of the translucent pulley. Right, elbow bent 70 degrees: the blue triceps tendon wraps around the back of the pulley while the red biceps runs straight." width="640">
+<figcaption>Left: elbow at 0°, both tendons touch the pulley. Right: at 70° the biceps (red) runs straight while the
+triceps (blue) wraps around the back of the pulley.</figcaption></figure>
+
+<pre data-file="examples/ch05/spatial_tendon.py"><code class="language-python">"""A spatial tendon routed through sites and around a pulley geom."""
+from pathlib import Path
+
+import mujoco
+import numpy as np
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "biceps.xml"))
+data = mujoco.MjData(model)
+
+
+
+def tendon_lengths(angle):
+    data.qpos[0] = angle
+    mujoco.mj_forward(model, data)               # recompute kinematics + tendon paths
+    return data.ten_length.copy()                # [biceps, triceps]
+
+
+print("elbow  biceps: length  moment arm  wrapped?   triceps: length  wrapped?")
+for deg in [0, 30, 60, 90, 120]:
+    q, h = np.radians(deg), 1e-6
+    moment_arm = -(tendon_lengths(q + h)[0] - tendon_lengths(q - h)[0]) / (2 * h)   # -dL/dq
+    biceps, triceps = tendon_lengths(q)
+    wrapped = data.ten_wrapnum &gt; 2               # path points: 2 sites, +2 tangent points if wrapped
+    print(f"{deg:3d}deg  {biceps:.4f} m   {moment_arm * 100:5.2f} cm  {str(wrapped[0]):5s}"
+          f"      {triceps:.4f} m   {wrapped[1]}")
+
+mujoco.mj_resetData(model, data)
+for pull in [-5.0, -10.0, -15.0]:
+    data.ctrl[0] = pull
+    for _ in range(2500):                        # 5 s to settle
+        mujoco.mj_step(model, data)
+    print(f"tendon force {pull:6.1f} N -&gt; elbow settles at {np.degrees(data.qpos[0]):5.1f} deg")</code></pre>
+<pre class="output">elbow  biceps: length  moment arm  wrapped?   triceps: length  wrapped?
+  0deg  0.3319 m    4.00 cm  True       0.2936 m   True
+ 30deg  0.3090 m    5.45 cm  False      0.3145 m   True
+ 60deg  0.2743 m    7.62 cm  False      0.3355 m   True
+ 90deg  0.2316 m    8.36 cm  False      0.3564 m   True
+120deg  0.1910 m    6.62 cm  False      0.3774 m   True
+tendon force   -5.0 N -&gt; elbow settles at  10.5 deg
+tendon force  -10.0 N -&gt; elbow settles at  29.4 deg
+tendon force  -15.0 N -&gt; elbow settles at 125.1 deg</pre>
+
+<p>The first table shows how a spatial tendon's geometry creates a <strong>moment arm</strong>: the torque a tendon
+force produces at a joint equals force × moment arm, and the moment arm is −dL/dq, the rate at which the tendon
+shortens as the joint turns. (We computed it with a finite difference: change the angle by a tiny amount, call
+<code>mj_forward</code>, see how the length changes.) At 0° the biceps wraps around the pulley, so its moment arm is
+exactly the pulley radius, 4 cm. As the elbow bends, the biceps lifts off the pulley and its moment arm grows to
+about 8 cm, then shrinks again — the same thing happens in your own arm. The triceps stays wrapped: its length grows by
+exactly 0.04 m per radian, the pulley radius, as for a rope on a drum.</p>
+
+<p>The second part pulls on the biceps. Two details matter. First, tendons can only pull, so the force is negative:
+a <em>positive</em> actuator force on a tendon would push to make it longer. That's why the motor has
+<code>ctrlrange="-100 0"</code>. Second, the equilibrium jumps from 29° to 125° between 10 N and 15 N: the growing
+moment arm means that once the arm starts to rise, the same force produces more and more torque, until the joint
+limit at 140° (and gravity's lever arm) stops it.</p>
+
+<div class="callout mj4"><div class="callout-title">MuJoCo 4 note</div>
+<p>MuJoCo 4.0 changed the <code>sidesite</code> rule: the tendon now goes around the geom the same way as the path from
+the first endpoint, which can change the routing of older models. MuJoCo 4.1 added more wrapping features:
+consecutive cylinder geoms with no sites between them form a <em>wrapping chain</em> (a cable running over several
+idlers), and a cylinder with the new <code>turns</code> attribute acts as a <em>spool</em> — a drum on a hinge that the
+tendon winds around. We won't need them in this course; see the
+<a href="https://mujoco.readthedocs.io/en/latest/changelog.html">changelog</a> and the
+<a href="https://mujoco.readthedocs.io/en/latest/XMLreference.html#tendon-spatial">spatial tendon reference</a>.</p>
+</div>
+
+<h2>Limited tendons as ropes, and pull-only springs</h2>
+
+<p>A spatial tendon with a length <code>range</code> behaves like a rope: it doesn't care how short it is, but it
+cannot get longer than the upper limit. And a tendon spring with a two-number <code>springlength</code> has a "dead
+band": no force between the two lengths. The next program hangs a ball from the ceiling both ways:</p>
+
+<pre data-file="examples/ch05/tendon_rope.py"><code class="language-python">"""A limited spatial tendon behaves like a rope; a pull-only spring like a bungee cord."""
+import mujoco
+import numpy as np
+
+XML = """
+&lt;mujoco&gt;
+  &lt;worldbody&gt;
+    &lt;site name="anchor" pos="0 0 2"/&gt;
+    &lt;body name="ball" pos="0.3 0 1.8"&gt;
+      &lt;freejoint/&gt;
+      &lt;geom type="sphere" size="0.05" mass="1"/&gt;
+      &lt;site name="hook"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+  &lt;tendon&gt;
+    &lt;spatial name="rope" limited="true" range="0 0.5"&gt;
+      &lt;site site="anchor"/&gt;
+      &lt;site site="hook"/&gt;
+    &lt;/spatial&gt;
+  &lt;/tendon&gt;
+&lt;/mujoco&gt;
+"""
+BUNGEE = '&lt;spatial name="rope" stiffness="200" damping="2" springlength="0 0.5"&gt;'
+
+
+def drop(xml, label):
+    model = mujoco.MjModel.from_xml_string(xml)
+    data = mujoco.MjData(model)
+    longest = 0.0
+    for step in range(2000):                     # 4 s
+        mujoco.mj_step(model, data)
+        longest = max(longest, data.ten_length[0])
+        if step % 500 == 499:
+            print(f"  {label} t={data.time:.1f} s: length {data.ten_length[0]:.3f} m")
+    print(f"  {label} longest length {longest:.3f} m")
+
+
+print("rope (limited tendon, range 0..0.5 m):")
+drop(XML, "rope  ")
+print("bungee (pull-only spring, springlength '0 0.5'):")
+drop(XML.replace('&lt;spatial name="rope" limited="true" range="0 0.5"&gt;', BUNGEE), "bungee")</code></pre>
+<pre class="output">rope (limited tendon, range 0..0.5 m):
+  rope   t=1.0 s: length 0.501 m
+  rope   t=2.0 s: length 0.502 m
+  rope   t=3.0 s: length 0.500 m
+  rope   t=4.0 s: length 0.501 m
+  rope   longest length 0.511 m
+bungee (pull-only spring, springlength '0 0.5'):
+  bungee t=1.0 s: length 0.477 m
+  bungee t=2.0 s: length 0.596 m
+  bungee t=3.0 s: length 0.572 m
+  bungee t=4.0 s: length 0.534 m
+  bungee longest length 0.663 m</pre>
+
+<p>The ball starts 0.36 m from the anchor, so the rope is slack and the ball falls freely until the rope becomes taut
+at 0.5 m. From then on it swings like a pendulum on a 0.5 m string, never longer than 0.511 m (soft limit again). The
+bungee version uses <code>stiffness="200" springlength="0 0.5"</code>: no force while the cord is shorter than 0.5 m,
+and a 200 N/m spring when it is longer. It bounces around its stretched equilibrium of about 0.5 + 9.81/200 ≈
+0.55 m.</p>
+
+<div class="callout mj4"><div class="callout-title">MuJoCo 4 note</div>
+<p>In MuJoCo 4.1, a spatial tendon with <code>springlength="0 L"</code> (with L &gt; 0) is a <em>cable</em>: its
+spring–damper is pull-only — it acts only while the cable is stretched beyond L. This was listed as a behaviour change
+in the 4.1 changelog, so a bungee-style tendon in a 3.x model may behave slightly differently in 4.1.</p></div>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>A spatial tendon with a length limit is the simplest model of a <strong>slung load</strong>: a package hanging
+under a drone on a rope. Put one site under the drone, one on the payload, limit the length, and you can study how a
+swinging load disturbs your attitude controller. For a rope that bends and collides along its length you would use a
+1D <code>flexcomp</code> instead (it replaced the old <code>composite</code> cable in MuJoCo 4.0).</p></div>
+
+<h2>Actuating tendons: summary</h2>
+
+<ul>
+<li>Any actuator can use <code>tendon="name"</code> instead of <code>joint="name"</code>. Its length and velocity are
+then the tendon's, so a <code>position</code> actuator on a tendon controls the tendon <em>length</em>.</li>
+<li>A force F on a tendon produces torque F · (moment arm) on every joint it spans — for fixed tendons the moment arm
+is just the coefficient.</li>
+<li>Muscles only pull: use negative forces (or the <code>muscle</code> actuator, which handles this itself).</li>
+<li>Read tendon state from <code>data.ten_length</code> and <code>data.ten_velocity</code>, or with
+<code>tendonpos</code>/<code>tendonvel</code> sensors.</li>
+</ul>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>A fixed tendon has <code>coef="1"</code> on joint A and
+<code>coef="-1"</code> on joint B, and a motor on it applies 2 N. What torques do A and B receive? What does a limit
+<code>range="-0.1 0.1"</code> on this tendon do?</p>
+<details class="solution"><summary>Show Solution</summary><p>A receives +2 N·m and B −2 N·m. The tendon length is
+q<sub>A</sub> − q<sub>B</sub>, so the limit keeps the two joint angles within 0.1 rad of each other — a soft "these two
+joints must stay nearly equal" constraint.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>You put a <code>&lt;motor tendon="biceps"
+ctrlrange="0 50"/&gt;</code> on the elbow model and set ctrl = 20. What happens, and why?</p>
+<details class="solution"><summary>Show Solution</summary><p>The arm does not lift; the motor pushes the forearm
+towards extension and holds it against the joint limit at 0° (we tried it: starting from 29°, the elbow ends at
+−0.05°, pressed slightly into the soft limit). A positive tendon force tries to lengthen the tendon, and the biceps
+gets longer when the elbow straightens. Use negative forces (<code>ctrlrange="-50 0"</code>) to pull.</p></details>
+</div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>Why does the rope's length occasionally exceed its limit
+(0.511 &gt; 0.5)?</p>
+<details class="solution"><summary>Show Solution</summary><p>MuJoCo enforces limits as soft constraints that allow a
+small violation, which shrinks quickly as the solver pushes back. The amount depends on the constraint's
+<code>solref</code>/<code>solimp</code> parameters (lesson 6.4) and on how violently the limit is hit — here, the ball
+falling into a taut rope.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

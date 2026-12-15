@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="6.5">
+<article class="lesson">
+
+<p>Sooner or later you need to know <em>what</em> is touching <em>what</em>, and how hard: is the gripper actually
+holding the object? Which foot is on the ground? How large was the impact when the drone landed? Did the robot's elbow
+hit the table? This lesson shows how to read the contact list, how to get each contact's force with
+<code>mj_contactForce</code>, how to convert it to the world frame, and how to add up the forces on a body.</p>
+
+<h2>The contact list, again</h2>
+
+<p>From <a href="06-01-contact-model.html">lesson 6.1</a>: after <code>mj_step</code> or <code>mj_forward</code>, the
+first <code>data.ncon</code> entries of <code>data.contact</code> are the active contacts. Each one tells you:</p>
+
+<table>
+<tr><th>Field</th><th>Meaning</th></tr>
+<tr><td><code>geom</code> (or <code>geom1</code>, <code>geom2</code>)</td><td>the ids of the two geoms; turn them into
+names with <code>mj_id2name</code>, or into bodies with <code>model.geom_bodyid</code></td></tr>
+<tr><td><code>pos</code></td><td>contact point (world frame), midway between the surfaces</td></tr>
+<tr><td><code>frame</code></td><td>9 numbers = a 3×3 matrix whose <strong>rows</strong> are the contact axes in world
+coordinates: row 0 is the normal (pointing from geom[0] to geom[1]), rows 1 and 2 are tangents</td></tr>
+<tr><td><code>dist</code></td><td>signed distance; negative = penetration</td></tr>
+<tr><td><code>dim</code>, <code>friction</code></td><td>condim and the five friction coefficients</td></tr>
+</table>
+
+<p>Notably absent: the force. MuJoCo computes contact forces inside the constraint solver, in its own internal format
+(which also depends on the cone type), and gives you one function to extract them.</p>
+
+<h2>mj_contactForce</h2>
+
+<p><code>mujoco.mj_contactForce(model, data, i, f6)</code> writes the force of contact <code>i</code> into a NumPy array
+of 6 numbers: three forces and three torques, <strong>in the contact frame</strong>. f6[0] is the normal force (always
+≥ 0: contacts only push), f6[1] and f6[2] are the friction forces along the two tangents, and f6[3:6] are torsional and
+rolling torques (zero unless condim is 4 or 6). To get the force in world coordinates, rotate it with the contact
+frame. Because the frame's rows are the axes, the conversion is a multiplication by the <em>transpose</em>:
+f<sub>world</sub> = frameᵀ · f<sub>contact</sub>.</p>
+
+<pre data-file="examples/ch06/read_contacts.py"><code class="language-python">"""List the active contacts, get each contact force, and add them up in the world frame."""
+import mujoco
+import numpy as np
+
+XML = """
+&lt;mujoco&gt;
+  &lt;worldbody&gt;
+    &lt;geom name="floor" type="plane" size="1 1 0.1"/&gt;
+    &lt;body name="box" pos="0 0 0.05" euler="0 0 30"&gt;
+      &lt;freejoint/&gt;
+      &lt;geom name="box" type="box" size="0.1 0.05 0.05" mass="2"/&gt;
+      &lt;site name="sole" pos="0 0 -0.05" type="box" size="0.11 0.06 0.01"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+  &lt;sensor&gt;
+    &lt;touch name="touch" site="sole"/&gt;
+  &lt;/sensor&gt;
+&lt;/mujoco&gt;
+"""
+model = mujoco.MjModel.from_xml_string(XML)
+data = mujoco.MjData(model)
+for _ in range(500):                                       # settle for 1 s
+    mujoco.mj_step(model, data)
+np.set_printoptions(precision=3, suppress=True)
+
+geom_name = lambda g: mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, g)
+total = np.zeros(3)
+print("ncon =", data.ncon)
+for i, contact in enumerate(data.contact[:data.ncon]):    # only the first ncon entries are valid
+    f6 = np.zeros(6)
+    mujoco.mj_contactForce(model, data, i, f6)            # [normal, tangent1, tangent2, torques...]
+    frame = contact.frame.reshape(3, 3)                    # rows: normal, tangent1, tangent2 (world)
+    f_world = frame.T @ f6[:3]                             # contact frame -&gt; world frame
+    # The force acts on geom[1] from geom[0] along the normal (which points from geom[0] to geom[1]).
+    total += f_world
+    print(f"#{i} {geom_name(contact.geom[0])}-&gt;{geom_name(contact.geom[1])}"
+          f"  pos {contact.pos}  dist {contact.dist * 1000:6.3f} mm"
+          f"  f_contact {f6[:3]}  f_world {f_world}")
+
+print("sum of contact forces (world):", total, "  m*g =", 2 * 9.81)
+print("touch sensor                 :", data.sensor("touch").data)</code></pre>
+<pre class="output">ncon = 4
+#0 floor-&gt;box  pos [-0.062 -0.093 -0.   ]  dist -0.108 mm  f_contact [ 4.905 -0.     0.   ]  f_world [-0.    -0.     4.905]
+#1 floor-&gt;box  pos [ 0.112  0.007 -0.   ]  dist -0.108 mm  f_contact [4.905 0.    0.   ]  f_world [0.    0.    4.905]
+#2 floor-&gt;box  pos [-0.112 -0.007 -0.   ]  dist -0.108 mm  f_contact [4.905 0.    0.   ]  f_world [0.    0.    4.905]
+#3 floor-&gt;box  pos [ 0.062  0.093 -0.   ]  dist -0.108 mm  f_contact [ 4.905  0.    -0.   ]  f_world [0.    0.    4.905]
+sum of contact forces (world): [ 0.   -0.   19.62]   m*g = 19.62
+touch sensor                 : [19.62]</pre>
+
+<p>A box rotated 30° about z rests on the floor and produces four contacts, one near each bottom corner (box–plane
+collisions generate one contact per penetrating corner). Each carries a quarter of the weight: 4.905 N along the normal
+and essentially no friction (nothing pushes sideways). Rotated into the world, each force is (0, 0, 4.905); the sum is
+exactly m·g = 19.62 N. The touch sensor, whose site volume covers the bottom face, reports the same total.</p>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div>
+<p>The force returned by <code>mj_contactForce</code> is the force that geom[0] exerts on geom[1], along the normal
+which points from geom[0] to geom[1]. To get the force on geom[0], negate it (Newton's third law). When you sum forces
+on <em>one body</em>, check for each contact whether your body owns geom[0] or geom[1], and flip the sign accordingly.
+</p></div>
+
+<p>That rule gives you a reusable recipe for the total contact force on a body:</p>
+
+<pre><code class="language-python">def contact_force_on_body(model, data, body_id):
+    """Total contact force (world frame) acting on body_id."""
+    total, f6 = np.zeros(3), np.zeros(6)
+    for i, c in enumerate(data.contact[:data.ncon]):
+        b1, b2 = model.geom_bodyid[c.geom[0]], model.geom_bodyid[c.geom[1]]
+        if body_id not in (b1, b2):
+            continue
+        mujoco.mj_contactForce(model, data, i, f6)
+        f_world = c.frame.reshape(3, 3).T @ f6[:3]     # force on geom[1]'s body
+        total += f_world if b2 == body_id else -f_world
+    return total</code></pre>
+
+<div class="callout tip"><div class="callout-title">Tip</div>
+<p>We tested this helper on the box above: it returns (0, 0, 19.62) for the box and (0, 0, −19.62) for the world
+body. MuJoCo also has a ready-made total, <code>data.cfrc_ext</code>: for every body, the 6D external force (torque
+first, then force) in a special "com-based" frame. Beware that it stays all zeros unless something requests it — call
+<code>mujoco.mj_rnePostConstraint(model, data)</code> after the step to fill it. The explicit loop is easier to
+understand and to filter (e.g. "only contacts with the floor").</p></div>
+
+<h2>Touch sensors vs contact forces</h2>
+
+<p>Both give you contact information; they answer different questions:</p>
+
+<table>
+<tr><th></th><th><code>touch</code> sensor (5.4)</th><th>contact list + <code>mj_contactForce</code></th></tr>
+<tr><td>Output</td><td>one number: sum of normal forces in the site volume</td><td>full 3D force, point, normal,
+geoms, for every contact</td></tr>
+<tr><td>Setup</td><td>a site + one line in <code>&lt;sensor&gt;</code></td><td>a loop in Python</td></tr>
+<tr><td>Where it lives</td><td><code>data.sensordata</code> (great for RL observations, logging)</td><td>your own
+arrays</td></tr>
+<tr><td>Typical use</td><td>foot contact switches, "is the gripper touching?"</td><td>force analysis, friction checks,
+debugging strange behaviour</td></tr>
+</table>
+
+<h2>Example: a drone landing</h2>
+
+<p>Here is a small quadrotor with four legs ending in spherical feet. The legs and rotor discs are visual only
+(<code>contype="0" conaffinity="0"</code>, <a href="06-02-collision-filtering.html">lesson 6.2</a>), so only the feet
+touch the ground. Each foot also has a touch sensor. A placeholder <code>{foot_solref}</code> in the XML lets the
+program try two different foot materials:</p>
+
+<pre data-file="examples/ch06/landing_drone.xml"><code class="language-xml">&lt;mujoco model="landing_drone"&gt;
+  &lt;option timestep="0.001"/&gt;
+  &lt;visual&gt;&lt;global offwidth="640" offheight="480"/&gt;&lt;/visual&gt;
+  &lt;asset&gt;
+    &lt;texture type="skybox" builtin="gradient" rgb1="0.95 0.95 0.97" rgb2="0.7 0.75 0.85" width="64" height="64"/&gt;
+    &lt;texture name="grid" type="2d" builtin="checker" rgb1="0.85 0.85 0.85" rgb2="0.75 0.75 0.75" width="256" height="256"/&gt;
+    &lt;material name="grid" texture="grid" texrepeat="8 8"/&gt;
+  &lt;/asset&gt;
+  &lt;default&gt;
+    &lt;default class="leg"&gt;
+      &lt;geom type="capsule" size="0.008" rgba="0.2 0.2 0.2 1" mass="0.02" contype="0" conaffinity="0"/&gt;
+    &lt;/default&gt;
+    &lt;default class="foot"&gt;
+      &lt;geom type="sphere" size="0.015" rgba="0.9 0.4 0.1 1" mass="0.01" solref="{foot_solref}"/&gt;
+      &lt;site type="sphere" size="0.02" rgba="0 0 0 0"/&gt;
+    &lt;/default&gt;
+    &lt;default class="rotor"&gt;
+      &lt;geom type="cylinder" size="0.07 0.004" rgba="0.6 0.6 0.6 0.6" mass="0.02" contype="0" conaffinity="0"/&gt;
+    &lt;/default&gt;
+  &lt;/default&gt;
+  &lt;worldbody&gt;
+    &lt;light pos="0 -1 2" dir="0 0.5 -1"/&gt;
+    &lt;geom name="floor" type="plane" size="2 2 0.1" material="grid"/&gt;
+    &lt;body name="drone" pos="0 0 0.4"&gt;
+      &lt;freejoint/&gt;
+      &lt;geom name="body" type="box" size="0.08 0.08 0.03" rgba="0.2 0.5 0.9 1" mass="1.0"/&gt;
+      &lt;geom class="rotor" pos=" 0.14  0.14 0.04"/&gt; &lt;geom class="rotor" pos="-0.14  0.14 0.04"/&gt;
+      &lt;geom class="rotor" pos="-0.14 -0.14 0.04"/&gt; &lt;geom class="rotor" pos=" 0.14 -0.14 0.04"/&gt;
+      &lt;geom class="leg" fromto=" 0.06  0.06 -0.03  0.09  0.09 -0.12"/&gt;
+      &lt;geom class="leg" fromto="-0.06  0.06 -0.03 -0.09  0.09 -0.12"/&gt;
+      &lt;geom class="leg" fromto="-0.06 -0.06 -0.03 -0.09 -0.09 -0.12"/&gt;
+      &lt;geom class="leg" fromto=" 0.06 -0.06 -0.03  0.09 -0.09 -0.12"/&gt;
+      &lt;geom name="foot1" class="foot" pos=" 0.09  0.09 -0.12"/&gt; &lt;site name="foot1" class="foot" pos=" 0.09  0.09 -0.12"/&gt;
+      &lt;geom name="foot2" class="foot" pos="-0.09  0.09 -0.12"/&gt; &lt;site name="foot2" class="foot" pos="-0.09  0.09 -0.12"/&gt;
+      &lt;geom name="foot3" class="foot" pos="-0.09 -0.09 -0.12"/&gt; &lt;site name="foot3" class="foot" pos="-0.09 -0.09 -0.12"/&gt;
+      &lt;geom name="foot4" class="foot" pos=" 0.09 -0.09 -0.12"/&gt; &lt;site name="foot4" class="foot" pos=" 0.09 -0.09 -0.12"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+  &lt;sensor&gt;
+    &lt;touch name="foot1" site="foot1"/&gt; &lt;touch name="foot2" site="foot2"/&gt;
+    &lt;touch name="foot3" site="foot3"/&gt; &lt;touch name="foot4" site="foot4"/&gt;
+  &lt;/sensor&gt;
+&lt;/mujoco&gt;</code></pre>
+
+<figure><img src="../img/ch06/landing_drone.png" alt="A blue box-shaped quadrotor body with translucent rotor discs, four black legs and orange spherical feet, standing on a checkered floor." width="480">
+<figcaption>The landing test drone (rendered by <code>examples/ch06/render_landing_drone.py</code>).</figcaption></figure>
+
+<p>The program drops it from 0.4 m, sums the normal forces of all contacts involving the floor at every step, and
+compares the peak with the drone's weight:</p>
+
+<pre data-file="examples/ch06/landing_impact.py"><code class="language-python">"""Drop a small drone on its landing gear and measure the impact force."""
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import mujoco
+import numpy as np
+
+HERE = Path(__file__).parent
+TEMPLATE = (HERE / "landing_drone.xml").read_text()
+
+
+def drop(foot_solref):
+    model = mujoco.MjModel.from_xml_string(TEMPLATE.replace("{foot_solref}", foot_solref))
+    data = mujoco.MjData(model)
+    floor = model.geom("floor").id
+    weight = model.body("drone").subtreemass[0] * 9.81
+    f6, log = np.zeros(6), []
+    while data.time &lt; 1.2:
+        mujoco.mj_step(model, data)
+        ground = 0.0                                         # total normal force from the floor
+        for i, c in enumerate(data.contact[:data.ncon]):
+            if floor in c.geom:
+                mujoco.mj_contactForce(model, data, i, f6)
+                ground += f6[0]                              # f6[0] = normal component
+        log.append((data.time, ground, data.sensordata.sum()))
+    return np.array(log), weight
+
+
+fig, ax = plt.subplots(figsize=(6.4, 3.6))
+for solref, label, color in [("0.02 1", "default feet", "#257de0"),
+                             ("0.2 1", "soft feet (solref 0.2 1)", "#f47230")]:
+    log, weight = drop(solref)
+    peak = log[:, 1].max()
+    print(f"{label:26s} peak {peak:6.1f} N = {peak / weight:4.1f} x weight;"
+          f" final {log[-1, 1]:.2f} N (weight {weight:.2f} N); touch sensors {log[-1, 2]:.2f} N")
+    ax.plot(log[:, 0], log[:, 1] / weight, color=color, lw=2, label=label)
+ax.set_xlim(0.2, 1.2)
+ax.set_xlabel("time [s]")
+ax.set_ylabel("ground force / weight")
+ax.grid(color="#e7e7e7")
+ax.legend()
+fig.tight_layout()
+fig.savefig(HERE.parents[1] / "site" / "img" / "ch06" / "landing_impact.png", dpi=110)</code></pre>
+<pre class="output">default feet               peak  291.8 N = 24.8 x weight; final 11.77 N (weight 11.77 N); touch sensors 11.77 N
+soft feet (solref 0.2 1)   peak   62.5 N =  5.3 x weight; final 11.75 N (weight 11.77 N); touch sensors 11.75 N</pre>
+
+<figure><img src="../img/ch06/landing_impact.png" alt="Ground force divided by weight vs time: default feet spike to 25 times the weight for about 20 milliseconds; soft feet peak at about 5 times the weight and decay over 0.2 seconds; both settle at 1." width="640">
+<figcaption>Ground reaction force during landing, in multiples of the drone's weight.</figcaption></figure>
+
+<p>With default contacts, the landing produces a sharp spike of almost 25 times the drone's weight for a few
+milliseconds. With soft feet (time constant 0.2 s on the feet, averaged with the floor's 0.02 s under the default
+<code>solmix</code>), the peak drops to about 5× and the impact is spread over a longer time. In both cases the force
+settles at exactly the weight, and the four touch sensors agree with the contact-force sum.</p>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>These numbers matter for real design questions: how strong must the landing gear be, will the IMU's accelerometer
+saturate on touchdown (the <code>cutoff</code> of <a href="05-04-sensors.html">lesson 5.4</a>), and when should a
+landing controller cut the motors? Per-foot touch sensors make a simple landing detector: "all four feet loaded" means
+landed. Remember that the impact peak depends strongly on contact softness (<a href="06-04-solref-solimp.html">lesson
+6.4</a>), so treat the absolute value with care unless you have tuned the contact against real measurements.</p></div>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p>Contact forces during impacts depend on the timestep and the contact parameters, and they can be very spiky. If you
+use them as observations for a controller or an RL policy, filter them (or use the touch sensor with a
+<code>cutoff</code>), just as you would filter a real force sensor.</p></div>
+
+<div class="callout ros2"><div class="callout-title">Looking ahead to ROS 2</div>
+<p>Contact information is typically published either as a per-foot boolean/force (e.g. a
+<code>std_msgs/Float64MultiArray</code> or <code>geometry_msgs/WrenchStamped</code> per foot) or as a list of
+contacts for visualization in RViz. The loop in this lesson is exactly what such a publisher runs each cycle.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>A contact has <code>frame</code> whose first row is
+(0, 0, −1), geom[0] is a box and geom[1] is the floor. <code>mj_contactForce</code> returns f6[0] = 10. What is the
+force on the box, in world coordinates?</p>
+<details class="solution"><summary>Show Solution</summary><p>The returned force acts on geom[1] (the floor) along the
+normal: 10 · (0, 0, −1) = (0, 0, −10). The box receives the opposite: (0, 0, +10) N, i.e. the floor pushes it up.</p>
+</details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>Why does a box resting flat on a plane usually produce
+four contacts, not one?</p>
+<details class="solution"><summary>Show Solution</summary><p>A single contact point can't support a face against
+tipping; the box–plane collider produces one contact per penetrating corner. The four forces together hold the box
+and resist torques.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>You add up <code>mj_contactForce(...)[0]</code> over all
+contacts in a scene with a robot standing on the floor and holding a box, and get much more than the robot's weight.
+Why?</p>
+<details class="solution"><summary>Show Solution</summary><p>You summed <em>all</em> contacts, including the
+gripper–box contacts and possibly self-contacts. Filter the contacts (e.g. only those involving the floor geom), as
+<code>landing_impact.py</code> does.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

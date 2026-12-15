@@ -1,0 +1,29 @@
+<mujoco model="panda arena (include route)">
+  <!-- Pull in the whole robot file: its assets, defaults, bodies, actuators and keyframe. -->
+  <include file="../../third_party/mujoco_menagerie/franka_emika_panda/panda.xml"/>
+  <!-- panda.xml says meshdir="assets", which would be resolved relative to THIS file.
+       A later <compiler> overrides it with the real location of the meshes. -->
+  <compiler meshdir="../../third_party/mujoco_menagerie/franka_emika_panda/assets"/>
+
+  <visual>
+    <global azimuth="150" elevation="-25"/>
+  </visual>
+
+  <asset>
+    <texture type="skybox" builtin="gradient" rgb1="0.3 0.5 0.7" rgb2="0 0 0" width="512" height="512"/>
+    <texture name="grid" type="2d" builtin="checker" rgb1="0.2 0.3 0.4" rgb2="0.1 0.2 0.3"
+      width="300" height="300"/>
+    <material name="grid" texture="grid" texrepeat="8 8"/>
+  </asset>
+
+  <worldbody>
+    <light pos="0 0 3" dir="0 0 -1" directional="true"/>
+    <!-- The robot's base is at the world origin, so the floor/table go around it. -->
+    <geom name="floor" type="plane" size="3 3 0.1" material="grid"/>
+    <geom name="table" type="box" pos="0.5 0 0.15" size="0.25 0.4 0.15" rgba="0.55 0.4 0.3 1"/>
+    <body name="red_cube" pos="0.5 0 0.32">
+      <freejoint name="red_cube_joint"/>
+      <geom type="box" size="0.02 0.02 0.02" rgba="0.9 0.2 0.2 1" mass="0.1"/>
+    </body>
+  </worldbody>
+</mujoco>

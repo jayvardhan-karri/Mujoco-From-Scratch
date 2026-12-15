@@ -1,0 +1,335 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="8.5">
+<article class="lesson">
+
+<p>Almost every robot in the ROS world is described in <strong>URDF</strong> (Unified Robot Description Format). Robot
+vendors publish URDFs, ROS tools such as RViz and MoveIt read them, and you'll write some yourself once you move to
+ROS 2. MuJoCo can load URDF files directly. This lesson shows how, what survives the trip and what doesn't, and the
+standard workflow: <strong>URDF in → MJCF out → add the missing parts</strong>.</p>
+
+<h2>URDF in two minutes</h2>
+
+<p>A URDF is XML too, but organised differently from MJCF. Instead of nesting bodies inside bodies, it lists
+<code>&lt;link&gt;</code> elements (rigid parts) and <code>&lt;joint&gt;</code> elements, each joint naming a parent link
+and a child link. Each link can have an <code>&lt;inertial&gt;</code>, any number of <code>&lt;visual&gt;</code> and
+<code>&lt;collision&gt;</code> shapes, and the joint's <code>&lt;origin&gt;</code> says where the child sits in the parent.
+Here is a small two-link arm, written by hand:</p>
+
+<pre data-file="examples/ch08/urdf/two_link.urdf"><code class="language-xml">&lt;?xml version="1.0"?&gt;
+&lt;!-- A tiny 2-link arm in URDF, the robot format used by ROS --&gt;
+&lt;robot name="two_link_arm"&gt;
+
+  &lt;material name="blue"&gt;&lt;color rgba="0.2 0.4 0.8 1"/&gt;&lt;/material&gt;
+  &lt;material name="orange"&gt;&lt;color rgba="0.9 0.5 0.1 1"/&gt;&lt;/material&gt;
+
+  &lt;link name="base_link"&gt;
+    &lt;inertial&gt;
+      &lt;mass value="2.0"/&gt;
+      &lt;inertia ixx="0.01" ixy="0" ixz="0" iyy="0.01" iyz="0" izz="0.01"/&gt;
+    &lt;/inertial&gt;
+    &lt;visual&gt;
+      &lt;geometry&gt;&lt;cylinder radius="0.08" length="0.1"/&gt;&lt;/geometry&gt;
+      &lt;material name="blue"/&gt;
+    &lt;/visual&gt;
+    &lt;collision&gt;
+      &lt;geometry&gt;&lt;cylinder radius="0.08" length="0.1"/&gt;&lt;/geometry&gt;
+    &lt;/collision&gt;
+  &lt;/link&gt;
+
+  &lt;link name="upper_arm"&gt;
+    &lt;inertial&gt;
+      &lt;origin xyz="0 0 0.2"/&gt;
+      &lt;mass value="1.0"/&gt;
+      &lt;inertia ixx="0.014" ixy="0" ixz="0" iyy="0.014" iyz="0" izz="0.001"/&gt;
+    &lt;/inertial&gt;
+    &lt;visual&gt;
+      &lt;origin xyz="0 0 0.2"/&gt;
+      &lt;geometry&gt;&lt;box size="0.05 0.05 0.4"/&gt;&lt;/geometry&gt;
+      &lt;material name="orange"/&gt;
+    &lt;/visual&gt;
+    &lt;collision&gt;
+      &lt;origin xyz="0 0 0.2"/&gt;
+      &lt;geometry&gt;&lt;box size="0.05 0.05 0.4"/&gt;&lt;/geometry&gt;
+    &lt;/collision&gt;
+  &lt;/link&gt;
+
+  &lt;link name="forearm"&gt;
+    &lt;inertial&gt;
+      &lt;origin xyz="0 0 0.15"/&gt;
+      &lt;mass value="0.5"/&gt;
+      &lt;inertia ixx="0.004" ixy="0" ixz="0" iyy="0.004" iyz="0" izz="0.0005"/&gt;
+    &lt;/inertial&gt;
+    &lt;visual&gt;
+      &lt;origin xyz="0 0 0.15"/&gt;
+      &lt;geometry&gt;&lt;cylinder radius="0.02" length="0.3"/&gt;&lt;/geometry&gt;
+      &lt;material name="blue"/&gt;
+    &lt;/visual&gt;
+    &lt;collision&gt;
+      &lt;origin xyz="0 0 0.15"/&gt;
+      &lt;geometry&gt;&lt;cylinder radius="0.02" length="0.3"/&gt;&lt;/geometry&gt;
+    &lt;/collision&gt;
+  &lt;/link&gt;
+
+  &lt;joint name="shoulder" type="revolute"&gt;
+    &lt;parent link="base_link"/&gt;
+    &lt;child link="upper_arm"/&gt;
+    &lt;origin xyz="0 0 0.05" rpy="0 0 0"/&gt;
+    &lt;axis xyz="0 1 0"/&gt;
+    &lt;limit lower="-1.57" upper="1.57" effort="20" velocity="3"/&gt;
+  &lt;/joint&gt;
+
+  &lt;joint name="elbow" type="revolute"&gt;
+    &lt;parent link="upper_arm"/&gt;
+    &lt;child link="forearm"/&gt;
+    &lt;origin xyz="0 0 0.4" rpy="0 0 0"/&gt;
+    &lt;axis xyz="0 1 0"/&gt;
+    &lt;limit lower="-2.5" upper="2.5" effort="10" velocity="3"/&gt;
+    &lt;dynamics damping="0.1"/&gt;
+  &lt;/joint&gt;
+
+  &lt;!-- ROS would add &lt;transmission&gt; and &lt;ros2_control&gt; tags here; MuJoCo ignores them --&gt;
+&lt;/robot&gt;</code></pre>
+
+<table>
+<tr><th>URDF</th><th>MJCF equivalent</th></tr>
+<tr><td><code>&lt;link&gt;</code></td><td><code>&lt;body&gt;</code></td></tr>
+<tr><td><code>&lt;joint type="revolute|continuous|prismatic|fixed|floating"&gt;</code></td><td><code>hinge</code> (limited / unlimited), <code>slide</code>, no joint (bodies welded), <code>free</code></td></tr>
+<tr><td>joint <code>&lt;origin xyz rpy&gt;</code></td><td>child body <code>pos</code> and orientation (URDF <code>rpy</code> = MJCF euler sequence "XYZ", in radians)</td></tr>
+<tr><td><code>&lt;collision&gt;</code> / <code>&lt;visual&gt;</code></td><td>colliding geom / visual-only geom (lesson 8.2)</td></tr>
+<tr><td><code>&lt;limit lower upper effort velocity&gt;</code></td><td>joint <code>range</code>, <code>actuatorfrcrange</code>; velocity limit has no equivalent</td></tr>
+<tr><td><code>&lt;dynamics damping friction&gt;</code></td><td>joint <code>damping</code>, <code>frictionloss</code></td></tr>
+<tr><td><code>&lt;transmission&gt;</code>, <code>&lt;ros2_control&gt;</code>, <code>&lt;gazebo&gt;</code></td><td>ignored</td></tr>
+</table>
+
+<p>URDF always uses metres, kilograms and <strong>radians</strong>; MuJoCo knows this and reads angles in a URDF as radians.</p>
+
+<h2>Loading a URDF</h2>
+
+<p>There is no special function: the same loaders you use for MJCF recognise URDF by its <code>&lt;robot&gt;</code> root
+element. <code>MjModel.from_xml_path("arm.urdf")</code> gives a model, <code>MjSpec.from_file("arm.urdf")</code> an
+editable spec.</p>
+
+<pre data-file="examples/ch08/load_urdf.py"><code class="language-python">"""Load a URDF directly, see what came across, and save it as MJCF."""
+from pathlib import Path
+
+import mujoco
+
+HERE = Path(__file__).parent
+
+
+def describe(label, model):
+    names = [model.body(i).name for i in range(model.nbody)]
+    print(f"{label}: bodies {names}, {model.ngeom} geoms, {model.njnt} joints, {model.nu} actuators")
+
+
+model = mujoco.MjModel.from_xml_path(str(HERE / "urdf" / "two_link.urdf"))
+describe("plain URDF     ", model)
+print("  joint ranges (rad):", model.jnt_range.tolist())
+print("  effort limits -&gt; actuatorfrcrange:", model.jnt_actfrcrange.tolist())
+print("  elbow damping:", model.joint("elbow").damping[0])
+
+model = mujoco.MjModel.from_xml_path(str(HERE / "urdf" / "two_link_keepvisual.urdf"))
+describe("with &lt;mujoco&gt; tag", model)
+print("  geom groups:", model.geom_group.tolist(), " contype:", model.geom_contype.tolist())
+
+out = HERE / "urdf" / "two_link_converted.xml"
+mujoco.mj_saveLastXML(str(out), model)       # the model that was loaded LAST, as MJCF
+print("saved", out.name, "-", len(out.read_text().splitlines()), "lines")</code></pre>
+<pre class="output">plain URDF     : bodies ['world', 'upper_arm', 'forearm'], 3 geoms, 2 joints, 0 actuators
+  joint ranges (rad): [[-1.57, 1.57], [-2.5, 2.5]]
+  effort limits -&gt; actuatorfrcrange: [[-20.0, 20.0], [-10.0, 10.0]]
+  elbow damping: 0.1
+with &lt;mujoco&gt; tag: bodies ['world', 'base_link', 'upper_arm', 'forearm'], 6 geoms, 2 joints, 0 actuators
+  geom groups: [1, 0, 1, 0, 1, 0]  contype: [0, 1, 0, 1, 0, 1]
+saved two_link_converted.xml - 23 lines</pre>
+
+<p>Look at what happened to the plain URDF:</p>
+<ul>
+<li><strong><code>base_link</code> disappeared.</strong> It has no joint to the world, so it can't move. MuJoCo's URDF
+import <em>fuses static bodies</em> into their parent by default (<code>fusestatic</code>), so its geom now belongs to the world
+body. URDFs often contain many such dummy links (sensor mounts, "base_footprint" frames), and fusing them keeps the model
+lean.</li>
+<li><strong>Only 3 geoms.</strong> The visual shapes were thrown away (<code>discardvisual</code> is on by default for URDF):
+only the three collision shapes remain. They are drawn in the URDF's material colours, which MuJoCo copies to the geoms.</li>
+<li>Joint ranges, damping and effort limits came across (effort became <code>actuatorfrcrange</code>, a limit on the total
+actuator force on that joint).</li>
+<li><strong>0 actuators.</strong> URDF has no actuators. The <code>&lt;transmission&gt;</code> and <code>&lt;ros2_control&gt;</code>
+tags used by ROS describe motors for ROS controllers, and MuJoCo ignores them. A freshly imported URDF robot is a limp
+puppet.</li>
+</ul>
+
+<h2>The <code>&lt;mujoco&gt;</code> extension tag</h2>
+
+<p>You can change the import settings from inside the URDF with a MuJoCo-specific element, which ROS tools ignore:</p>
+
+<pre data-label="snippet"><code class="language-xml">&lt;robot name="two_link_arm"&gt;
+
+  &lt;!-- MuJoCo-only extension: ROS tools ignore this tag, MuJoCo reads it --&gt;
+  &lt;mujoco&gt;
+    &lt;compiler discardvisual="false" fusestatic="false"/&gt;
+  &lt;/mujoco&gt;</code></pre>
+
+<p>With it, the second load above kept <code>base_link</code> and six geoms: each visual shape became a geom in
+<strong>group 1</strong> with <code>contype="0" conaffinity="0"</code> (and zero density), each collision shape a normal
+colliding geom in group 0. The useful compiler attributes in this tag are:</p>
+
+<table>
+<tr><th>Attribute</th><th>URDF default</th><th>What it does</th></tr>
+<tr><td><code>discardvisual</code></td><td>true</td><td>Drop <code>&lt;visual&gt;</code> shapes. Set false to keep the nice meshes.</td></tr>
+<tr><td><code>fusestatic</code></td><td>true</td><td>Merge bodies without joints into their parents. Set false to keep every link (e.g. to attach things to it by name).</td></tr>
+<tr><td><code>meshdir</code></td><td>—</td><td>Folder for mesh files.</td></tr>
+<tr><td><code>strippath</code></td><td>false (in our test)</td><td>Remove directory parts from mesh file names: the fix for <code>package://</code> paths, below.</td></tr>
+</table>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p>ROS URDFs refer to meshes as <code>package://my_robot/meshes/link1.stl</code>. MuJoCo doesn't know about ROS packages:
+loading fails with "Error opening file 'package:/my_robot/meshes/link1.stl'". The usual fix is to copy all meshes into one
+folder and add <code>&lt;mujoco&gt;&lt;compiler meshdir="that/folder" strippath="true"/&gt;&lt;/mujoco&gt;</code> to the
+URDF. With <code>strippath</code>, only <code>link1.stl</code> is kept from each path, and it's looked up in
+<code>meshdir</code> (we tested exactly this case). Also check for <code>.dae</code> (COLLADA) meshes: MuJoCo doesn't read
+them, so convert them to STL or OBJ first (Blender or trimesh can do it).</p></div>
+
+<div class="callout tip"><div class="callout-title">Tip</div>
+<p>Setting <code>spec.compiler.discardvisual = False</code> <em>after</em> loading a URDF into a spec does not bring the
+visual shapes back — the URDF parser already dropped them. Use the <code>&lt;mujoco&gt;</code> tag in the file.
+(<code>fusestatic</code>, on the other hand, is applied at compile time and can be switched off on the spec.)</p></div>
+
+<h2>From URDF to a working MJCF model</h2>
+
+<p>The practical workflow is a one-time conversion: load the URDF into a spec, add what URDF can't express, and save
+MJCF that you then maintain as the MuJoCo model of the robot. <code>mj_saveLastXML</code> (used above) saves the last
+loaded file as-is; <code>spec.to_xml()</code> saves your edited spec:</p>
+
+<pre data-file="examples/ch08/urdf_to_mjcf.py"><code class="language-python">"""URDF -&gt; MjSpec -&gt; add what URDF can't express (actuators, sensors, a scene) -&gt; MJCF file."""
+from pathlib import Path
+
+import mujoco
+import numpy as np
+from snapshot import snapshot, IMG_DIR
+
+HERE = Path(__file__).parent
+spec = mujoco.MjSpec.from_file(str(HERE / "urdf" / "two_link_keepvisual.urdf"))
+
+# 1. Actuators: one position servo per joint, force limits taken from the URDF effort limits
+for joint in spec.joints:
+    act = spec.add_actuator(name=f"{joint.name}_servo", target=joint.name,
+                            trntype=mujoco.mjtTrn.mjTRN_JOINT)
+    act.set_to_position(kp=50, dampratio=1)
+    act.forcerange = joint.actfrcrange
+    act.ctrlrange = joint.range
+
+# 2. A tool site and a sensor on it
+spec.body("forearm").add_site(name="tool", pos=[0, 0, 0.3], size=[0.02, 0, 0])
+spec.add_sensor(name="tool_pos", type=mujoco.mjtSensor.mjSENS_FRAMEPOS,
+                objtype=mujoco.mjtObj.mjOBJ_SITE, objname="tool")
+
+# 3. A floor and a light (a URDF describes a robot, never a world)
+spec.worldbody.add_geom(name="floor", type=mujoco.mjtGeom.mjGEOM_PLANE, size=[1, 1, 0.1],
+                        rgba=[0.8, 0.8, 0.8, 1])
+spec.worldbody.add_light(pos=[0, -1, 2], dir=[0, 0.5, -1])
+
+
+def try_reach(model, target=(0.6, 1.2)):
+    data = mujoco.MjData(model)
+    data.ctrl[:] = target                          # shoulder, elbow targets (rad)
+    while data.time &lt; 3.0:
+        mujoco.mj_step(model, data)
+    print(f"  joint angles {np.round(data.qpos, 3)}, servo forces {np.round(data.actuator_force, 1)},"
+          f" contacts {data.ncon}")
+    return data
+
+
+print("before the fix:")
+try_reach(spec.compile())
+
+# 4. The fix: the base cylinder and the upper-arm box overlap at the shoulder. Don't let them collide.
+spec.add_exclude(bodyname1="base_link", bodyname2="upper_arm")
+
+out = HERE / "urdf" / "two_link_robot.xml"
+out.write_text(spec.to_xml())
+print("after the fix (loaded from", out.name + "):")
+model = mujoco.MjModel.from_xml_path(str(out))
+data = try_reach(model)
+print("  tool at", np.round(data.sensor("tool_pos").data, 3))
+snapshot(model, data, IMG_DIR / "ch08" / "urdf_two_link.png", lookat=[0.2, 0, 0.35], distance=1.4,
+         azimuth=90, elevation=-10)</code></pre>
+<pre class="output">before the fix:
+  joint angles [0.06  1.214], servo forces [20.  -0.7], contacts 2
+after the fix (loaded from two_link_robot.xml):
+  joint angles [0.662 1.214], servo forces [-3.1 -0.7], contacts 0
+  tool at [0.532 0.    0.275]</pre>
+
+<figure><img src="../img/ch08/urdf_two_link.png" alt="An orange and blue two-link arm on a blue base, bent at the elbow, over a grey floor" width="640">
+<figcaption>The converted arm holding its target pose, drawn from the saved <code>two_link_robot.xml</code>.</figcaption></figure>
+
+<p>The program adds, step by step, everything a simulation needs that the URDF couldn't say: position servos whose force
+limits come from the URDF's <code>effort</code> values, a tool site with a sensor, and a floor and light. Then it hits the
+most common URDF import problem.</p>
+
+<h3>The common mistake: overlapping collision shapes</h3>
+
+<p>"Before the fix" the shoulder stays at 0.06 rad instead of 0.6, the shoulder servo is pushing with its full 20 N·m, and
+there are 2 contacts. The upper arm's box starts exactly at the top of the base cylinder, so as soon as it tilts, its
+corner digs into the base. In ROS nobody notices, because RViz doesn't simulate contacts and collision checking in
+planners often ignores adjacent links. MuJoCo excludes contacts between a body and its parent automatically — but
+<strong>not when the parent is the world</strong>, or a body welded to it, like our fixed base.</p>
+
+<p>The fix is one line, <code>spec.add_exclude(bodyname1="base_link", bodyname2="upper_arm")</code>, which becomes
+<code>&lt;contact&gt;&lt;exclude body1="base_link" body2="upper_arm"/&gt;&lt;/contact&gt;</code> in the saved file
+(<a href="06-02-collision-filtering.html">lesson 6.2</a>). Afterwards the arm reaches its targets (with the small
+gravity sag you know from lesson 5.3).</p>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div>
+<p>A URDF is a good <em>starting point</em> for a MuJoCo model, not a finished one. Expect to add actuators, sensors, a
+world, contact exclusions, and often to replace collision meshes with simpler shapes or tune armature and damping. Do
+it once, save the result as MJCF, and from then on edit the MJCF. That is also how many Menagerie models began. Read
+<code>universal_robots_ur5e/README.md</code>, section "URDF → MJCF derivation steps": convert the DAE meshes to OBJ with
+Blender, add <code>&lt;mujoco&gt;&lt;compiler discardvisual="false"/&gt;&lt;/mujoco&gt;</code> to the URDF, load it and
+save MJCF, then by hand add default classes, position actuators (torque limits from the manufacturer), a home keyframe,
+hand-designed collision geometry and a <code>scene.xml</code>. That's this lesson, done professionally.</p></div>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>Drone URDFs (for example from PX4 or Crazyflie ROS packages) bring a body, maybe four rotor links on
+<code>continuous</code> joints, and meshes. For MuJoCo you usually want the opposite: rotors as <em>sites</em> with thrust
+actuators (lesson 11.1), not spinning joints. Importing the URDF is still useful to get the mass, inertia and mesh
+positions right; then delete the rotor bodies in the spec and add sites and actuators in their place.</p></div>
+
+<div class="callout ros2"><div class="callout-title">Looking ahead to ROS 2</div>
+<p>In ROS 2 the URDF of a running robot is published on the <code>/robot_description</code> topic, and it's usually
+generated from <strong>xacro</strong> files (URDF with macros and parameters): <code>xacro my_robot.urdf.xacro &gt;
+my_robot.urdf</code> produces plain URDF that MuJoCo can load as shown here. The full pipeline — xacro → URDF → MJCF,
+keeping one source of truth, and the <code>mujoco_ros2_control</code> package that reads a MuJoCo scene alongside the URDF —
+is the subject of <a href="14-04-urdf-mjcf.html">lesson 14.4</a> and <a href="14-05-ros2-control.html">lesson 14.5</a>.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>You load a vendor's URDF into MuJoCo and set
+<code>data.ctrl[0] = 1.0</code>. You get <code>IndexError</code>. Why?</p>
+<details class="solution"><summary>Show Solution</summary><p>The model has no actuators (<code>model.nu == 0</code>), so
+<code>data.ctrl</code> is empty. URDF can't describe actuators; add them in the spec (or in the converted MJCF) yourself.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>A URDF loads fine but looks like a set of grey boxes and
+cylinders instead of the detailed robot from the vendor's pictures. What's going on, and how do you get the detail?</p>
+<details class="solution"><summary>Show Solution</summary><p>MuJoCo discards <code>&lt;visual&gt;</code> shapes from URDFs
+by default and shows only the collision shapes. Add <code>&lt;mujoco&gt;&lt;compiler discardvisual="false"/&gt;&lt;/mujoco&gt;</code>
+inside the <code>&lt;robot&gt;</code> element (plus <code>meshdir</code>/<code>strippath</code> if the visuals are meshes).</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>After conversion, a robot's first joint barely moves and its
+actuator force sits at the limit, although nothing seems to block it. What do you check first?</p>
+<details class="solution"><summary>Show Solution</summary><p>Contacts: print <code>data.ncon</code> and the bodies of each
+contact. Overlapping collision geometry between the fixed base and the first link is the classic cause; add an
+<code>exclude</code> for that pair.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

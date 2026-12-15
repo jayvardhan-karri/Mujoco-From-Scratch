@@ -1,0 +1,15 @@
+<mujoco model="pendulum">
+  <option timestep="0.002"/>
+  <worldbody>
+    <light pos="0 -1 2" dir="0 0.5 -1"/>
+    <body name="pole" pos="0 0 1">
+      <!-- q = 0 hangs straight down; positive q swings the bob towards -x (right-hand rule about +y) -->
+      <joint name="hinge" type="hinge" axis="0 1 0"/>
+      <geom type="capsule" fromto="0 0 0 0 0 -0.5" size="0.015" mass="0.1"/>
+      <geom name="bob" type="sphere" pos="0 0 -0.5" size="0.05" mass="1"/>
+    </body>
+  </worldbody>
+  <actuator>
+    <motor name="torque" joint="hinge" ctrlrange="-15 15"/>
+  </actuator>
+</mujoco>

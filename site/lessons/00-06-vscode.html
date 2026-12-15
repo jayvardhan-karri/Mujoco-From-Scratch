@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="0.6">
+<article class="lesson">
+
+<p>You can write MuJoCo programs in any text editor and run them from PowerShell. But an editor that knows Python —
+that completes <code>mujoco.</code> names as you type, underlines mistakes, and lets you pause a running simulation to
+look inside it — makes learning far faster. This course uses <strong>Visual Studio Code</strong> (VS Code), the free
+editor from Microsoft that runs on both Windows and Ubuntu. In this lesson you'll connect it to the
+<code>.venv</code> from <a href="00-05-venv-and-install.html">lesson 0.5</a>, run a script, and use the debugger to
+inspect <code>data.qpos</code> in the middle of a simulation.</p>
+
+<h2>Install VS Code and the Python extension</h2>
+
+<ol>
+<li>Install VS Code from <a href="https://code.visualstudio.com/">code.visualstudio.com</a> (or
+<code>winget install --id Microsoft.VisualStudioCode -e</code>).</li>
+<li>Open the <strong>Extensions</strong> view (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>X</kbd>), search for
+<strong>Python</strong>, and install the one published by <strong>Microsoft</strong> (id <code>ms-python.python</code>).
+It brings along <strong>Pylance</strong> (code completion and error checking) and the <strong>Python Debugger</strong>.</li>
+</ol>
+
+<h2>Open the project folder (not a single file)</h2>
+
+<p>Use <strong>File → Open Folder…</strong> and choose the project folder (for this course,
+<code>D:\Robotics\mujoco-from-scratch</code>). VS Code calls the open folder your <strong>workspace</strong>. Opening
+the folder, rather than double-clicking a single <code>.py</code> file, matters: VS Code looks for the
+<code>.venv</code> inside the workspace, and the integrated terminal starts in the workspace folder, so the course's
+commands (<code>.venv\Scripts\python.exe examples\ch00\...</code>) work as written. If VS Code asks whether you trust the
+authors of the files in this folder, answer yes — it's your own folder.</p>
+
+<h2>Select the interpreter</h2>
+
+<p>VS Code needs to know which Python to use for this workspace — exactly the "which Python?" question from
+<a href="00-04-python-312.html">lesson 0.4</a>. Tell it explicitly:</p>
+
+<ol>
+<li>Press <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>P</kbd> to open the <strong>Command Palette</strong>.</li>
+<li>Type <strong>Python: Select Interpreter</strong> and press <kbd>Enter</kbd>.</li>
+<li>Choose the entry pointing to <code>.venv\Scripts\python.exe</code> (it's usually marked
+<em>Recommended</em> and shows Python 3.12.13 ('.venv')). If it isn't listed, choose <em>Enter interpreter path…</em>
+and browse to <code>.venv\Scripts\python.exe</code>.</li>
+</ol>
+
+<p>The chosen interpreter appears in the bottom-right corner of the window (the status bar) when a Python file is open.
+Click it at any time to change it. Pylance now reads the packages installed in <code>.venv</code>: type
+<code>mujoco.mj_</code> in a file and you get a list of MuJoCo functions with their signatures.</p>
+
+<div class="callout tip"><div class="callout-title">Tip</div>
+<p>To make the choice explicit and shareable, you can put it in a workspace settings file,
+<code>.vscode\settings.json</code> (create the folder and file in the project root):</p>
+<pre data-label=".vscode/settings.json"><code>{
+  "python.defaultInterpreterPath": "${workspaceFolder}/.venv/Scripts/python.exe",
+  "python.terminal.activateEnvironment": true
+}</code></pre>
+<p>On Ubuntu the path would be <code>.venv/bin/python</code>.</p></div>
+
+<h2>Run a script</h2>
+
+<p>Open <code>examples\ch00\debug_me.py</code>. It drops a small ball onto a floor and prints its height every 100 steps
+(don't worry about the MuJoCo details yet; <a href="00-07-first-simulation.html">lesson 0.7</a> explains them):</p>
+
+<pre data-file="examples/ch00/debug_me.py"><code class="language-python"># A small script to practise debugging in VS Code: set a breakpoint on the marked line.
+import mujoco
+
+XML = """
+&lt;mujoco&gt;
+  &lt;worldbody&gt;
+    &lt;geom type="plane" size="1 1 0.1"/&gt;
+    &lt;body name="ball" pos="0 0 0.5"&gt;
+      &lt;freejoint/&gt;
+      &lt;geom type="sphere" size="0.05"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;
+"""
+
+model = mujoco.MjModel.from_xml_string(XML)
+data = mujoco.MjData(model)
+
+for step in range(500):
+    mujoco.mj_step(model, data)
+    if step % 100 == 0:
+        height = data.qpos[2]          # &lt;-- put a breakpoint on this line
+        print(f"step {step:3d}  t = {data.time:.3f} s  z = {height:.4f} m")</code></pre>
+
+<p>Click the <strong>▷ Run Python File</strong> button in the top-right corner of the editor. VS Code opens the
+<strong>integrated terminal</strong> at the bottom and runs the file with the selected interpreter. You'll see the full
+command it used (with the path to <code>.venv\Scripts\python.exe</code>) followed by the output:</p>
+
+<pre class="output">step   0  t = 0.002 s  z = 0.5000 m
+step 100  t = 0.202 s  z = 0.2979 m
+step 200  t = 0.402 s  z = 0.0482 m
+step 300  t = 0.602 s  z = 0.0496 m
+step 400  t = 0.802 s  z = 0.0496 m</pre>
+
+<p>The ball falls from 0.5 m and lands on the floor. Notice it settles at 0.0496 m, a hair below its 0.05 m radius —
+MuJoCo's contacts are slightly soft, as promised in <a href="00-02-what-is-a-simulator.html">lesson 0.2</a>.</p>
+
+<h3>The integrated terminal and the venv</h3>
+
+<p>Open a new terminal with <strong>Terminal → New Terminal</strong> (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>`</kbd>).
+With the interpreter selected, VS Code activates the venv in new terminals automatically, so the prompt starts with
+<code>(.venv)</code> and plain <code>python</code> means the venv. If activation fails with the "running scripts is
+disabled" error, apply the execution-policy fix from <a href="00-05-venv-and-install.html">lesson 0.5</a> and open a
+new terminal.</p>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p>How VS Code activates environments has changed between versions of the Python extension (newer versions may use a
+separate "Python Environments" extension and activate without changing the prompt). Don't trust the prompt alone: in a
+new terminal, run <code>Get-Command python</code> (or <code>python -c "import sys; print(sys.executable)"</code>) and
+check that it points into <code>.venv</code>. And remember that <code>.venv\Scripts\python.exe</code> always works.</p></div>
+
+<h2>Debug: pause the simulation and look inside</h2>
+
+<p>Printing values is fine, but the <strong>debugger</strong> lets you stop a running program at any line and inspect
+every variable — very useful when a simulation does something strange.</p>
+
+<ol>
+<li><strong>Set a breakpoint.</strong> In <code>debug_me.py</code>, click in the margin just left of the line number of
+<code>height = data.qpos[2]</code>. A red dot appears.</li>
+<li><strong>Start debugging.</strong> Press <kbd>F5</kbd>. If VS Code asks for a configuration, choose
+<strong>Python Debugger → Python File</strong> (debug the currently open file).</li>
+<li><strong>The program stops</strong> at the breakpoint, before running that line. The line is highlighted, and the
+<strong>Run and Debug</strong> panel on the left shows the <strong>Variables</strong> section.</li>
+</ol>
+
+<p>Under <em>Locals</em> you'll see <code>model</code>, <code>data</code>, <code>step</code> (0) and more. Expand
+<code>data</code> and scroll to <code>qpos</code> to see its seven numbers. Even handier is the <strong>Debug
+Console</strong> tab at the bottom: type any Python expression and press <kbd>Enter</kbd>. At the first stop:</p>
+
+<pre data-label="Debug Console"><code class="language-python">data.qpos</code></pre>
+<pre class="output">array([0.        , 0.        , 0.49996076, 1.        , 0.        ,
+       0.        , 0.        ])</pre>
+<pre data-label="Debug Console"><code class="language-python">data.qvel</code></pre>
+<pre class="output">array([ 0.     ,  0.     , -0.01962,  0.     ,  0.     ,  0.     ])</pre>
+
+<p>After one step of 2 ms, the ball has dropped 0.04 mm and is moving down at 0.01962 m/s (= 9.81 × 0.002). The seven
+numbers in <code>qpos</code> are the ball's position (x, y, z) and orientation (a quaternion, w, x, y, z); the six in
+<code>qvel</code> are its linear and angular velocity. <a href="03-03-generalized-coords.html">Lesson 3.3</a> explains
+this layout in detail.</p>
+
+<p>Now control the execution with the small toolbar at the top of the window:</p>
+
+<table>
+<tr><th>Key</th><th>Action</th></tr>
+<tr><td><kbd>F5</kbd></td><td>Continue — run until the next breakpoint (here: 100 steps later)</td></tr>
+<tr><td><kbd>F10</kbd></td><td>Step over — run the current line, stop at the next one</td></tr>
+<tr><td><kbd>F11</kbd></td><td>Step into — enter a function you wrote (MuJoCo's C functions can't be stepped into)</td></tr>
+<tr><td><kbd>Shift</kbd>+<kbd>F5</kbd></td><td>Stop debugging</td></tr>
+</table>
+
+<p>Press <kbd>F5</kbd> twice to reach <code>step == 200</code> and evaluate <code>data.qvel[2]</code> in the Debug
+Console: it's now <strong>positive</strong> (about 0.063 m/s) — the ball is in the middle of a small bounce. That's the
+kind of thing that's hard to notice in printed output and easy to see in the debugger.</p>
+
+<div class="callout tip"><div class="callout-title">Tip</div>
+<p>Right-click a breakpoint → <strong>Edit Breakpoint…</strong> to make it <em>conditional</em>, e.g.
+<code>data.qpos[2] &lt; 0.06</code>. The program then only stops when the ball is about to touch the floor — perfect for
+catching the one step where something goes wrong among thousands.</p></div>
+
+<div class="callout note"><div class="callout-title">Note</div>
+<p>Don't debug programs that open the interactive viewer with breakpoints inside the viewer loop at first — a paused
+program freezes the window, which can be confusing. Debug the simulation logic without the viewer, then add the
+viewer.</p></div>
+
+<h2>Optional: an XML extension for MJCF files</h2>
+
+<p>MuJoCo models are XML files (chapter 2). VS Code highlights XML out of the box. For more help, install
+<strong>XML</strong> by <strong>Red Hat</strong> (id <code>redhat.vscode-xml</code>): it flags broken XML (an unclosed
+tag, a missing quote) as you type, auto-closes tags and can format a file
+(<kbd>Shift</kbd>+<kbd>Alt</kbd>+<kbd>F</kbd>).</p>
+
+<p>Be aware of its limits: it checks that a file is <em>well-formed XML</em>, but it doesn't know MJCF. There is no
+official MJCF schema wired into the extension, so it won't warn you about a misspelled attribute like
+<code>szie="0.1"</code> or suggest valid element names. The real validator is MuJoCo's compiler: loading the model with
+<code>mujoco.MjModel.from_xml_path(...)</code> gives a precise error with a line number. You'll learn to read those in
+<a href="02-02-smallest-model.html">lesson 2.2</a>.</p>
+
+<div class="callout ros2"><div class="callout-title">Looking ahead to ROS 2</div>
+<p>VS Code works the same on Ubuntu. With WSL2 you can even run VS Code on Windows while the code runs in Ubuntu
+(the <strong>WSL</strong> extension). <a href="00-09-ubuntu-setup.html">Lesson 0.9</a> covers the Ubuntu side.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>Code completion for <code>mujoco.</code> shows nothing and
+VS Code underlines <code>import mujoco</code> with "Import could not be resolved". MuJoCo works fine from the terminal
+with <code>.venv\Scripts\python.exe</code>. What's wrong?</p>
+<details class="solution"><summary>Show Solution</summary><p>VS Code is using a different interpreter (one without
+MuJoCo). Run <strong>Python: Select Interpreter</strong> and pick <code>.venv\Scripts\python.exe</code>. Also check that
+you opened the project <em>folder</em>, not just a single file.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>You want the debugger to stop only when the simulated time
+passes 0.3 s inside a loop that runs 5000 times. How?</p>
+<details class="solution"><summary>Show Solution</summary><p>Set a breakpoint inside the loop, right-click it, choose
+<strong>Edit Breakpoint…</strong> and enter the condition <code>data.time &gt; 0.3</code>.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

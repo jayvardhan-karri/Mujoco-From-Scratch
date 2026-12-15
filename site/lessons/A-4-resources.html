@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="A.4">
+<article class="lesson">
+
+<p>Where to go next, grouped by the chapters of this course. Every link was checked on 8 December 2026. Official
+sources come first in each group; when two resources disagree, trust the official MuJoCo documentation for your
+installed version (and its <a href="https://mujoco.readthedocs.io/en/latest/changelog.html">changelog</a>).</p>
+
+<h2>The official MuJoCo documentation</h2>
+<table>
+<tr><th>Section</th><th>Use it for</th></tr>
+<tr><td><a href="https://mujoco.readthedocs.io/en/latest/overview.html">Overview</a></td><td>the big picture: model/data, the pipeline, terminology</td></tr>
+<tr><td><a href="https://mujoco.readthedocs.io/en/latest/modeling.html">Modeling</a></td><td>how to build good models: contacts, actuators, tuning, URDF extensions</td></tr>
+<tr><td><a href="https://mujoco.readthedocs.io/en/latest/XMLreference.html">XML Reference</a></td><td>every MJCF element and attribute with defaults (keep it open)</td></tr>
+<tr><td><a href="https://mujoco.readthedocs.io/en/latest/python.html">Python bindings</a></td><td>named access, viewer, renderer, MjSpec from Python, rollout</td></tr>
+<tr><td><a href="https://mujoco.readthedocs.io/en/latest/APIreference/index.html">API Reference</a></td><td>every <code>mj_</code>/<code>mju_</code> function and struct field</td></tr>
+<tr><td><a href="https://mujoco.readthedocs.io/en/latest/computation/index.html">Computation</a></td><td>the physics: dynamics, constraints, solvers, integrators; also <a href="https://mujoco.readthedocs.io/en/latest/computation/fluid.html">fluid forces</a> and <a href="https://mujoco.readthedocs.io/en/latest/computation/speculative.html">speculative contacts</a></td></tr>
+<tr><td><a href="https://mujoco.readthedocs.io/en/latest/programming/index.html">Programming</a></td><td>simulation loop, <a href="https://mujoco.readthedocs.io/en/latest/programming/modeledit.html">model editing (MjSpec)</a>, <a href="https://mujoco.readthedocs.io/en/latest/programming/samples.html">code samples</a></td></tr>
+<tr><td><a href="https://mujoco.readthedocs.io/en/latest/studio/index.html">MuJoCo Studio</a></td><td>the new viewer (native and web)</td></tr>
+<tr><td><a href="https://mujoco.readthedocs.io/en/latest/mjx.html">MJX</a> and <a href="https://mujoco.readthedocs.io/en/latest/mjwarp/index.html">MuJoCo Warp</a></td><td>GPU simulation</td></tr>
+<tr><td><a href="https://mujoco.readthedocs.io/en/latest/models.html">Models</a></td><td>the example models shipped with MuJoCo</td></tr>
+<tr><td><a href="https://mujoco.readthedocs.io/en/latest/changelog.html">Changelog</a></td><td>what changed in each version, with migration notes</td></tr>
+</table>
+
+<h2>Official tutorial notebooks (open in Colab, no install needed)</h2>
+<ul>
+<li><a href="https://colab.research.google.com/github/google-deepmind/mujoco/blob/main/python/tutorial.ipynb">python/tutorial.ipynb</a>
+— the introductory tutorial: basics, rendering, contacts, the simulation loop (complements chapters 2–6).</li>
+<li><a href="https://colab.research.google.com/github/google-deepmind/mujoco/blob/main/python/LQR.ipynb">python/LQR.ipynb</a>
+— balancing a humanoid on one leg with LQR (chapter 10's control theory in action).</li>
+<li><a href="https://colab.research.google.com/github/google-deepmind/mujoco/blob/main/python/mjspec.ipynb">python/mjspec.ipynb</a>
+— model editing with MjSpec, including procedural terrain (chapter 7).</li>
+<li><a href="https://colab.research.google.com/github/google-deepmind/mujoco/blob/main/python/rollout.ipynb">python/rollout.ipynb</a>
+— fast multi-threaded rollouts with <code>mujoco.rollout</code>.</li>
+<li><a href="https://colab.research.google.com/github/google-deepmind/mujoco/blob/main/python/least_squares.ipynb">python/least_squares.ipynb</a>
+— nonlinear least squares with <code>mujoco.minimize</code> (useful for IK and fitting).</li>
+<li><a href="https://colab.research.google.com/github/google-deepmind/mujoco/blob/main/mjx/tutorial.ipynb">mjx/tutorial.ipynb</a>
+— MJX on GPU, with RL training (chapter 13).</li>
+<li><a href="https://github.com/google-deepmind/mujoco/blob/main/python/mujoco/sysid/sysid.ipynb">python/mujoco/sysid/sysid.ipynb</a>
+— system identification (fitting model parameters to real data).</li>
+</ul>
+
+<h2>Code repositories</h2>
+<table>
+<tr><th>Repository</th><th>What it is</th></tr>
+<tr><td><a href="https://github.com/google-deepmind/mujoco">google-deepmind/mujoco</a></td><td>MuJoCo itself; <a href="https://github.com/google-deepmind/mujoco/tree/main/model">example models</a>; <a href="https://github.com/google-deepmind/mujoco/releases">releases</a></td></tr>
+<tr><td><a href="https://github.com/google-deepmind/mujoco_menagerie">mujoco_menagerie</a></td><td>curated real-robot models (chapter 9); also <a href="https://pypi.org/project/mujoco-menagerie/">pip install mujoco-menagerie</a></td></tr>
+<tr><td><a href="https://github.com/google-deepmind/mujoco_warp">mujoco_warp</a></td><td>GPU simulation with NVIDIA Warp</td></tr>
+<tr><td><a href="https://github.com/google-deepmind/mujoco_playground">mujoco_playground</a></td><td>GPU RL environments and training (<a href="https://reaf-sim.readthedocs.io/en/latest/playground/index.html">docs</a>)</td></tr>
+<tr><td><a href="https://github.com/google-deepmind/mujoco_mpc">mujoco_mpc</a></td><td>real-time model-predictive control (MJPC) with an interactive GUI</td></tr>
+<tr><td><a href="https://github.com/google-deepmind/dm_control">dm_control</a></td><td>DeepMind Control Suite, <code>mjcf</code>, composer (lesson 15.4)</td></tr>
+<tr><td><a href="https://github.com/kevinzakka/mink">mink</a></td><td>differential inverse kinematics for MuJoCo (chapter 10)</td></tr>
+<tr><td><a href="https://github.com/robot-descriptions/robot_descriptions.py">robot_descriptions.py</a></td><td>third-party loader for many URDF/MJCF robot descriptions</td></tr>
+</table>
+
+<h2>Community and help</h2>
+<ul>
+<li><a href="https://github.com/google-deepmind/mujoco/discussions">MuJoCo GitHub Discussions</a> — questions, answered by
+the developers and community. Search before asking.</li>
+<li><a href="https://github.com/google-deepmind/mujoco/issues">MuJoCo GitHub Issues</a> — bug reports (include a minimal
+XML).</li>
+</ul>
+
+<h2>By course chapter</h2>
+
+<h3>Chapters 0–1: Python, NumPy, plotting</h3>
+<ul>
+<li><a href="https://docs.python.org/3/tutorial/">The Python Tutorial</a> (official).</li>
+<li><a href="https://numpy.org/doc/stable/user/absolute_beginners.html">NumPy: the absolute basics for beginners</a>.</li>
+<li><a href="https://matplotlib.org/stable/users/getting_started/">Matplotlib: getting started</a>.</li>
+<li><a href="https://code.visualstudio.com/docs/python/environments">VS Code: Python environments</a>;
+<a href="https://docs.astral.sh/uv/">uv documentation</a>.</li>
+</ul>
+
+<h3>Chapters 2–8: MJCF, simulation, rendering, actuators, contacts, MjSpec, assets</h3>
+<ul>
+<li>The Modeling chapter and XML Reference above; the Computation chapter for contacts and solvers (chapter 6).</li>
+<li>Papers behind the engine: E. Todorov, T. Erez, Y. Tassa, <em>MuJoCo: A physics engine for model-based control</em>,
+IROS 2012 (<a href="https://doi.org/10.1109/IROS.2012.6386109">doi</a>); E. Todorov, <em>Convex and analytically-invertible
+dynamics with contacts and constraints: Theory and implementation in MuJoCo</em>, ICRA 2014
+(<a href="https://doi.org/10.1109/ICRA.2014.6907751">doi</a>).</li>
+<li>URDF: <a href="https://wiki.ros.org/urdf/XML">URDF XML specification</a>,
+<a href="https://docs.ros.org/en/jazzy/Tutorials/Intermediate/URDF/URDF-Main.html">ROS 2 URDF tutorials</a>,
+<a href="https://github.com/ros/xacro">xacro</a>.</li>
+</ul>
+
+<h3>Chapters 9–10: robots, manipulation, control</h3>
+<ul>
+<li><a href="http://hades.mech.northwestern.edu/index.php/Modern_Robotics">Modern Robotics</a> (Lynch &amp; Park) — free
+book and videos: frames, kinematics, Jacobians, dynamics, control.</li>
+<li><a href="https://manipulation.mit.edu/">Robotic Manipulation</a> (Tedrake, MIT) — free online textbook.</li>
+<li><a href="https://underactuated.mit.edu/">Underactuated Robotics</a> (Tedrake, MIT) — free; LQR, trajectory
+optimisation, walking, quadrotors.</li>
+<li><a href="https://fbswiki.org/">Feedback Systems</a> (Åström &amp; Murray) — free control-theory textbook.</li>
+<li><a href="http://lavalle.pl/planning/">Planning Algorithms</a> (LaValle) — free motion-planning book.</li>
+<li><a href="https://github.com/kevinzakka/mink">mink</a> and <a href="https://github.com/google-deepmind/mujoco_mpc">MJPC</a>
+for IK and MPC in MuJoCo.</li>
+</ul>
+
+<h3>Chapter 11: drones</h3>
+<ul>
+<li>Menagerie drones: <a href="https://github.com/google-deepmind/mujoco_menagerie/tree/main/skydio_x2">Skydio X2</a>,
+<a href="https://github.com/google-deepmind/mujoco_menagerie/tree/main/bitcraze_crazyflie_2">Crazyflie 2</a>.</li>
+<li><a href="https://docs.px4.io/main/en/">PX4 User Guide</a>, including
+<a href="https://docs.px4.io/main/en/sim_gazebo_gz/">Gazebo simulation</a> and the
+<a href="https://docs.px4.io/main/en/ros2/user_guide.html">ROS 2 user guide</a>.</li>
+<li><a href="https://www.bitcraze.io/documentation/start/">Bitcraze (Crazyflie) documentation</a>.</li>
+<li><a href="https://underactuated.mit.edu/">Underactuated Robotics</a> has a quadrotor chapter with LQR.</li>
+<li><a href="https://github.com/utiasDSL/gym-pybullet-drones">gym-pybullet-drones</a> — a well-known drone RL
+environment (PyBullet, not MuJoCo) whose controllers and task designs translate directly.</li>
+</ul>
+
+<h3>Chapters 12–13: legged robots, RL, GPU simulation</h3>
+<ul>
+<li><a href="http://incompleteideas.net/book/the-book-2nd.html">Reinforcement Learning: An Introduction</a> (Sutton &amp;
+Barto) — free book, the classic foundation.</li>
+<li><a href="https://spinningup.openai.com/en/latest/">Spinning Up in Deep RL</a> (OpenAI) — concise practical intro to
+policy-gradient methods such as PPO.</li>
+<li><a href="https://gymnasium.farama.org/">Gymnasium</a> and its
+<a href="https://gymnasium.farama.org/environments/mujoco/">MuJoCo environments</a>.</li>
+<li><a href="https://stable-baselines3.readthedocs.io/en/master/">Stable-Baselines3 documentation</a>.</li>
+<li>GPU: <a href="https://pypi.org/project/mujoco-mjx/">mujoco-mjx</a> (with <a href="https://docs.jax.dev/en/latest/">JAX</a>),
+<a href="https://pypi.org/project/mujoco-warp/">mujoco-warp</a>, <a href="https://pypi.org/project/playground/">playground</a>.
+Paper: <em>MuJoCo Playground</em> (<a href="https://arxiv.org/abs/2502.08844">arXiv:2502.08844</a>).</li>
+<li><em>dm_control: Software and Tasks for Continuous Control</em>
+(<a href="https://arxiv.org/abs/2006.12983">arXiv:2006.12983</a>).</li>
+</ul>
+
+<h3>Chapter 14: ROS 2 Jazzy</h3>
+<ul>
+<li><a href="https://docs.ros.org/en/jazzy/">ROS 2 Jazzy documentation</a>:
+<a href="https://docs.ros.org/en/jazzy/Installation/Ubuntu-Install-Debs.html">install on Ubuntu (deb)</a>,
+<a href="https://docs.ros.org/en/jazzy/Tutorials.html">tutorials</a>,
+<a href="https://docs.ros.org/en/jazzy/Concepts/Basic/About-Topics.html">topics</a>,
+<a href="https://docs.ros.org/en/jazzy/Concepts/Intermediate/About-Quality-of-Service-Settings.html">QoS</a>,
+<a href="https://docs.ros.org/en/jazzy/Tutorials/Intermediate/Tf2/Tf2-Main.html">tf2</a>,
+<a href="https://docs.ros.org/en/jazzy/How-To-Guides/Using-Python-Packages.html">using Python packages / venvs</a>,
+<a href="https://docs.ros.org/en/jazzy/Tutorials/Advanced/Simulators/Simulation-Main.html">simulators</a>.</li>
+<li>Conventions: <a href="https://www.ros.org/reps/rep-0103.html">REP 103</a> (units, frames),
+<a href="https://www.ros.org/reps/rep-0105.html">REP 105</a> (map/odom/base_link).</li>
+<li><a href="https://control.ros.org/jazzy/index.html">ros2_control documentation</a>,
+<a href="https://control.ros.org/jazzy/doc/getting_started/getting_started.html">getting started</a>,
+<a href="https://control.ros.org/jazzy/doc/ros2_controllers/joint_trajectory_controller/doc/userdoc.html">joint_trajectory_controller</a>,
+<a href="https://github.com/ros-controls/ros2_control_demos">ros2_control_demos</a>.</li>
+<li><a href="https://github.com/ros-controls/mujoco_ros2_control">mujoco_ros2_control</a>
+(<a href="https://control.ros.org/jazzy/doc/mujoco_ros2_control/doc/index.html">docs</a>,
+<a href="https://discourse.openrobotics.org/t/introducing-mujoco-ros2-control-high-fidelity-simulation-for-ros-2/52683">announcement</a>)
+and <a href="https://github.com/pal-robotics/mujoco_vendor">mujoco_vendor</a>.</li>
+<li>Community bridges: <a href="https://github.com/rxdu/mujoco_sim_ros2">rxdu/mujoco_sim_ros2</a>,
+<a href="https://github.com/peterdavidfagan/mujoco_ros">peterdavidfagan/mujoco_ros</a>.</li>
+<li><a href="https://moveit.picknik.ai/main/index.html">MoveIt 2 documentation</a> — motion planning on top of
+ros2_control.</li>
+</ul>
+
+<h3>Chapter 15: history and older material</h3>
+<ul>
+<li><a href="https://mujoco.readthedocs.io/en/latest/changelog.html">MuJoCo changelog</a> (2.1.0 onwards) and
+<a href="https://www.roboti.us/">roboti.us</a> (legacy releases up to 2.0).</li>
+<li><a href="https://deepmind.google/discover/blog/opening-up-a-physics-simulator-for-robotics/">DeepMind: Opening up a
+physics simulator for robotics</a> (October 2021).</li>
+<li><a href="https://github.com/openai/mujoco-py">openai/mujoco-py</a> (deprecated, for reading old code) and
+<a href="https://pypi.org/project/dm-control/">dm-control on PyPI</a>.</li>
+<li><a href="https://farama.org/">Farama Foundation</a> (Gymnasium's maintainers) and
+<a href="https://minari.farama.org/">Minari</a> (offline-RL datasets, the successor to D4RL).</li>
+</ul>
+
+</article>
+</body>
+</html>

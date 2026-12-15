@@ -1,0 +1,15 @@
+# MuJoCo From Scratch — extra packages for chapter 13 (RL bridge, GPU simulation).
+# Install after requirements.txt:
+#   uv pip install --python .venv\Scripts\python.exe -r requirements-rl.txt      (Windows)
+#   uv pip install --python .venv/bin/python -r requirements-rl.txt             (Ubuntu)
+#
+# torch: on Windows PyPI gives the CPU build (what the course was tested with); on Linux PyPI gives a CUDA build.
+# For a CUDA build on Windows use the index URL from https://pytorch.org/get-started/locally/
+# jax: CPU-only on Windows; on Ubuntu/WSL2 add the GPU plugin, e.g.  pip install "jax[cuda12]"
+
+-r requirements.txt
+gymnasium==1.4.0
+stable-baselines3==2.9.2
+torch==2.15.0
+mujoco-mjx==4.1.0      # pulls jax / jaxlib 0.12.1
+mujoco-warp==4.1.0     # pulls warp-lang (needs an NVIDIA GPU for speed)

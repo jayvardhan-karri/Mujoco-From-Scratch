@@ -1,0 +1,635 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="17.5">
+<article class="lesson">
+
+<p>In lessons <a href="00-08-first-viewer.html">0.8</a> and <a href="04-01-interactive-viewer.html">4.1</a> you met
+<strong>MuJoCo Studio</strong> as a tool: you typed <code>mujoco-studio model.xml</code> and looked at a model. This
+lesson opens Studio from your own Python script instead, in its two modes: <em>blocking</em>, where Studio runs the
+simulation loop and your code plugs into it, and <em>non-blocking</em>, where your own loop runs the simulation and
+Studio only shows it. Along the way you'll see how Studio is built (two threads, two copies of the data), which
+explains its one golden rule: always rebind <code>model, data = handle.sync(model, data)</code>.</p>
+
+<p>Everything in this lesson and the rest of the chapter was checked against the installed package
+(<code>.venv\Lib\site-packages\mujoco\studio\</code>, version 4.1.0) and its documentation in
+<code>.venv\Lib\site-packages\mujoco\doc\studio\</code>. The Studio Python API is new in MuJoCo 4 and still moving,
+so when something here disagrees with a tutorial online, check the version.</p>
+
+<h2>The command line, once more</h2>
+
+<p>The <code>mujoco-studio</code> command and <code>python -m mujoco.studio.viewer</code> are the same program
+(<code>mujoco/studio/viewer.py</code>). The options that matter most from Python's point of view:</p>
+
+<table>
+<tr><th>Option</th><th>What it does</th></tr>
+<tr><td><code>--gfx MODE</code></td><td>Graphics backend: <code>opengl</code>, <code>vulkan</code> (a direct window),
+<code>opengl_headless</code>, <code>opengl_software</code>, <code>vulkan_software</code> (render into memory),
+<code>web</code> (browser, lesson <a href="17-08-studio-web.html">17.8</a>). Empty = platform default.</td></tr>
+<tr><td><code>--hot_reload WHAT</code></td><td><code>model</code>: reload when you save the XML (or a mesh or
+<code>&lt;include&gt;</code> it uses); <code>plugins</code>: reload your plugin <code>.py</code> files; <code>all</code>: both;
+or a comma-separated list of plugin class names.</td></tr>
+<tr><td><code>--plugins a.py,b.py</code></td><td>Load every plugin class defined in these files (next lesson).</td></tr>
+</table>
+
+<pre><code class="language-powershell">.venv\Scripts\mujoco-studio.exe examples\ch11\quadrotor.xml --gfx=opengl_headless --hot_reload=model
+.venv\Scripts\python.exe -m mujoco.studio.viewer --model=examples\ch11\quadrotor.xml --gfx=opengl_headless</code></pre>
+
+<div class="callout mj4"><div class="callout-title">MuJoCo 4 note</div><p>With mujoco-studio <strong>4.1.0</strong>, the
+<em>Python</em> native viewer does not work with a direct window. Started with the default <code>--gfx</code>, or with
+<code>opengl</code> or <code>vulkan</code>, the window flashes and closes:</p>
+<pre class="output">Unhandled exception on the viewer thread; the viewer is closing.
+Traceback (most recent call last):
+  ...
+  File "...\mujoco\rendering\filament\renderer.py", line 200, in render
+    raise ValueError(f"Target not found: {view.target}")
+ValueError: Target not found: 
+...
+reason: Engine::shutdown() called from the wrong thread!</pre>
+<p>The reason is in the installed source: <code>NativeViewer.sync()</code> (in <code>native_viewer.py</code>) asks the
+Filament renderer to draw into a target called <code>''</code> (the window), but the renderer in
+<code>rendering/filament/renderer.py</code> only knows targets that were created for an image in memory. The memory
+modes work, and <code>opengl_headless</code> despite its name <em>does</em> open a normal window: Studio renders each
+frame into a NumPy image and copies it into the window. So on this setup add <code>--gfx=opengl_headless</code> to the
+commands of lessons 0.8 and 4.1, and use <code>gfx="opengl_headless"</code> in Python, as every script in this
+chapter does. The standalone C++ <code>mujoco_studio</code> app from the GitHub release and the browser mode are not
+affected. Check again after you upgrade: this is the kind of bug that gets fixed quickly.</p></div>
+
+<h2>Two threads, two copies</h2>
+
+<p>The classic passive viewer (<a href="04-02-passive-viewer.html">lesson 4.2</a>) shares <em>your</em>
+<code>MjData</code> with its render thread, which is why you needed <code>viewer.lock()</code>. Studio does it
+differently (<code>doc/studio/architecture.rst</code>):</p>
+
+<figure>
+<svg viewBox="0 0 660 230" width="660" role="img" aria-label="Simulation thread and viewer thread exchanging messages: state snapshots one way, events the other" style="max-width:100%;height:auto;font-family:inherit;color:var(--text)">
+<style>
+.s5b{fill:var(--bg-elev);stroke:var(--border);stroke-width:1.5}
+.s5c{fill:var(--accent-soft);stroke:var(--accent);stroke-width:1.5}
+.s5t{fill:currentColor;font-size:16px;font-weight:600}
+.s5x{fill:currentColor;font-size:13px}
+.s5s{fill:var(--text-soft);font-size:12px}
+.s5a{stroke:var(--text-soft);stroke-width:2;fill:none;marker-end:url(#s5arr)}
+</style>
+<defs><marker id="s5arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--text-soft)"/></marker></defs>
+<rect class="s5c" x="10" y="20" width="250" height="190" rx="10"/>
+<text class="s5t" x="135" y="48" text-anchor="middle">simulation thread</text>
+<text class="s5s" x="135" y="70" text-anchor="middle">(your script)</text>
+<text class="s5x" x="30" y="102">owns model, data</text>
+<text class="s5x" x="30" y="126">steps physics</text>
+<text class="s5x" x="30" y="150">SimPlugins run here</text>
+<text class="s5x" x="30" y="174">calls handle.sync()</text>
+<rect class="s5b" x="400" y="20" width="250" height="190" rx="10"/>
+<text class="s5t" x="525" y="48" text-anchor="middle">viewer thread</text>
+<text class="s5s" x="525" y="70" text-anchor="middle">(started by Studio)</text>
+<text class="s5x" x="420" y="102">its own copy of both</text>
+<text class="s5x" x="420" y="126">mj_forward, render</text>
+<text class="s5x" x="420" y="150">ViewerPlugins run here</text>
+<text class="s5x" x="420" y="174">about 60 frames/s</text>
+<line class="s5a" x1="265" y1="95" x2="394" y2="95"/>
+<text class="s5s" x="330" y="86" text-anchor="middle">state snapshot</text>
+<text class="s5s" x="330" y="114" text-anchor="middle">(latest wins)</text>
+<line class="s5a" x1="395" y1="160" x2="266" y2="160"/>
+<text class="s5s" x="330" y="151" text-anchor="middle">events, in order</text>
+<text class="s5s" x="330" y="179" text-anchor="middle">(reset, drop, ...)</text>
+</svg>
+<figcaption>Studio's two threads. They never touch each other's <code>MjData</code>; they exchange messages.</figcaption>
+</figure>
+
+<ul>
+<li>Your thread owns the real <code>model</code> and <code>data</code>. Every <code>handle.sync()</code> packs the
+integration state (<code>mj_getState</code>) into a <strong>snapshot</strong> and sends it. Snapshots are "latest
+wins": if the viewer is busy, older ones are simply replaced.</li>
+<li>The viewer thread keeps its <em>own copy</em> of the model and data, applies the newest snapshot, runs
+<code>mj_forward</code> and draws, at the screen's rate.</li>
+<li>The other direction carries <strong>events</strong> (a strict first-in-first-out queue): Reset pressed, a
+keyframe loaded, a file dropped on the window, a body perturbed with the mouse.</li>
+</ul>
+
+<p>So you never need a lock, and a slow viewer can't slow down your physics (it just shows fewer frames). Code that
+runs inside Studio comes as <strong>plugins</strong>: a <code>SimPlugin</code> runs on the simulation thread, a
+<code>ViewerPlugin</code> on the viewer thread. Studio's own interface is itself just a plugin,
+<code>studio_app.App()</code>, and its physics stepping is another, <code>StepControl()</code>.</p>
+
+<h2>The simulation side for this chapter</h2>
+
+<p>Every Studio example from here on flies the chapter-11 quadrotor around the waypoints of lesson
+<a href="11-05-position-waypoints.html">11.5</a>, forever, with the chapter-11 <code>FlightController</code>. That
+logic lives in one viewer-free module, so it runs anywhere:</p>
+
+<pre data-file="examples/ch17/studio_mission.py"><code class="language-python">"""studio_mission.py - the simulation side used by lessons 17.5-17.9.
+
+The chapter-11 quadrotor flies the waypoints of lesson 11.5 in a loop, with the
+chapter-11 FlightController, plus a (deliberately tiny) battery model and a
+real-time pacer. No viewer code in here, so it runs anywhere:
+    .venv\\Scripts\\python.exe examples\\ch17\\studio_mission.py
+"""
+import sys
+import time
+from pathlib import Path
+
+import mujoco
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ch11"))
+import quadlib as ql  # noqa: E402  (the chapter-11 drone toolbox)
+
+WAYPOINTS = np.array([[0, 0, 1.5], [4, 0, 1.5], [4, 4, 2.5], [0, 4, 2.5], [0, 0, 1.0]])
+RHO, DISC_AREA, MERIT = 1.225, np.pi * 0.1**2, 0.6   # air density, rotor disc area, figure of merit
+
+
+def load_quadrotor():
+    """quadrotor.xml from chapter 11, hovering at 1 m (keyframe "hover")."""
+    return ql.load_quadrotor()
+
+
+def rotor_power(thrust):
+    """Electrical power [W] per rotor from momentum theory: P = T^1.5 / sqrt(2 rho A) / FM."""
+    return np.clip(thrust, 0, None) ** 1.5 / np.sqrt(2 * RHO * DISC_AREA) / MERIT
+
+
+class Mission:
+    """Fly WAYPOINTS in a loop. control() sets data.ctrl; step() also advances physics."""
+
+    def __init__(self, model, data, waypoints=WAYPOINTS, radius=0.3, battery_wh=2.0, dt=0.004):
+        self.model, self.data, self.dt = model, data, dt
+        self.ctrl = ql.FlightController(model, dt=dt)
+        self.n_sub = round(dt / model.opt.timestep)       # physics steps per control step
+        self.waypoints, self.radius = np.asarray(waypoints, float), radius
+        self.index, self.lap, self.yaw_ref = 0, 0, 0.0
+        self.capacity, self.energy = battery_wh * 3600.0, 0.0   # [J]
+        self._goal = -1.0
+
+    @property
+    def target(self):
+        return self.waypoints[self.index]
+
+    @property
+    def battery(self):
+        """Remaining charge in percent."""
+        return max(0.0, 100.0 * (1.0 - self.energy / self.capacity))
+
+    def control(self):
+        """One control update (every dt). Returns a message when a waypoint is reached."""
+        s, event = ql.read_state(self.data), None
+        if np.linalg.norm(self.target - s["pos"]) &lt; self.radius:
+            event = f"t = {self.data.time:5.2f} s  reached waypoint {self.index} {self.target}"
+            self.index = (self.index + 1) % len(self.waypoints)
+            self.lap += self.index == 0
+            step = self.target - s["pos"]
+            if np.linalg.norm(step[:2]) &gt; 0.5:                  # face the direction of travel
+                self.yaw_ref = np.arctan2(step[1], step[0])
+        self.data.ctrl[:] = self.ctrl.update(s, self.target, yaw_ref=self.yaw_ref)
+        self.energy += rotor_power(self.data.actuator_force).sum() * self.dt
+        return event
+
+    def step(self):
+        """control() plus the physics steps of one control period."""
+        event = self.control()
+        mujoco.mj_step(self.model, self.data, self.n_sub)
+        return event
+
+    def advance(self, duration):
+        """Fly for `duration` seconds of simulated time; returns the waypoint messages."""
+        if abs(self._goal - self.data.time) &gt; 0.1:    # first call, or the state was reset
+            self._goal = self.data.time
+        self._goal += duration                         # a running goal: no drift from rounding
+        events = []
+        while self.data.time &lt; self._goal - 1e-9:
+            event = self.step()
+            if event:
+                events.append(event)
+        return events
+
+    def status(self):
+        s = ql.read_state(self.data)
+        return {"t": self.data.time, "pos": s["pos"], "speed": float(np.linalg.norm(s["vel"])),
+                "yaw": float(ql.yaw_from_quat(s["quat"])), "battery": self.battery,
+                "index": self.index, "lap": self.lap}
+
+
+class Pacer:
+    """Keeps simulated time in step with the wall clock (times `speed`)."""
+
+    def __init__(self, speed=1.0, max_lag=0.25):
+        self.speed, self.max_lag, self._start = speed, max_lag, None
+
+    def wait(self, sim_time):
+        now = time.perf_counter()
+        if self._start is None:
+            self._start = (now, sim_time)
+            return
+        ahead = (sim_time - self._start[1]) / self.speed - (now - self._start[0])
+        if ahead &gt; 0:
+            time.sleep(ahead)                  # simulation is ahead: wait for the clock
+        elif ahead &lt; -self.max_lag:
+            self._start = (now, sim_time)      # far behind (slow PC, breakpoint): don't race to catch up
+
+
+if __name__ == "__main__":
+    model, data = load_quadrotor()
+    mission = Mission(model, data)
+    for line in mission.advance(10.0):
+        print(line)
+    st = mission.status()
+    print(f"after {st['t']:.1f} s: altitude {st['pos'][2]:.2f} m, speed {st['speed']:.2f} m/s, "
+          f"battery {st['battery']:.1f} %, next waypoint {st['index']}, lap {st['lap']}")
+    pacer, t0 = Pacer(speed=2.0), time.perf_counter()
+    for _ in range(30):                        # 30 frames of 1/60 s at 2x real time
+        mission.advance(1 / 60)
+        pacer.wait(data.time)
+    print(f"paced 0.5 s of flight at 2x real time in {time.perf_counter() - t0:.2f} s of wall time")</code></pre>
+<pre class="output">t =  0.39 s  reached waypoint 0 [0.  0.  1.5]
+t =  2.06 s  reached waypoint 1 [4.  0.  1.5]
+t =  3.71 s  reached waypoint 2 [4.  4.  2.5]
+t =  5.37 s  reached waypoint 3 [0.  4.  2.5]
+t =  7.06 s  reached waypoint 4 [0. 0. 1.]
+t =  7.46 s  reached waypoint 0 [0.  0.  1.5]
+t =  9.10 s  reached waypoint 1 [4.  0.  1.5]
+after 10.0 s: altitude 2.37 m, speed 3.28 m/s, battery 86.8 %, next waypoint 2, lap 1
+paced 0.5 s of flight at 2x real time in 0.24 s of wall time</pre>
+
+<p>The waypoint times are exactly those of lesson 11.5: same model, same controller, same 4 ms control step. Three
+small additions:</p>
+<ul>
+<li><code>control()</code> only sets <code>data.ctrl</code>, while <code>step()</code> also advances the physics. Blocking
+mode needs the first, your own loop the second.</li>
+<li>A battery model from momentum theory: an ideal rotor needs power
+<i>P</i>&nbsp;=&nbsp;<i>T</i><sup>1.5</sup>/√(2ρ<i>A</i>), divided by a figure of merit of 0.6 for real-rotor losses.
+That is about 20 W per rotor in hover, so our 0.91 kg quad would drain a real 25 Wh pack in about 18 minutes. Our pack is
+deliberately tiny (2 Wh) so you see the number move.</li>
+<li><code>Pacer</code> keeps simulated time in step with the wall clock. It sleeps when the simulation is ahead, and
+gives up catching up after a long stall, so the drone doesn't race after a breakpoint. The last output line depends
+on your machine.</li>
+</ul>
+
+<h2>Blocking mode: <code>launch_native.run</code></h2>
+
+<p>In blocking mode Studio owns the loop. You hand it a model and a list of plugins, and the call returns only when
+the window closes:</p>
+
+<pre data-file="examples/ch17/studio_blocking.py"><code class="language-python"># check_site: skip   (opens a MuJoCo Studio window; run it with --seconds 10)
+"""Lesson 17.5: blocking mode. Studio's loop steps and paces the physics; our
+autopilot is a SimPlugin that sets the rotor thrusts before every step.
+
+Try it: double-click the drone, then Ctrl + right-drag to pull it away; the
+autopilot brings it back. Space pauses, Backspace resets (it takes off again).
+"""
+import argparse
+import time
+
+from mujoco.studio import app as studio_app
+from mujoco.studio import launch_native, messages, plugin, viewer_protocol
+
+import studio_mission as sm
+
+
+class Autopilot(plugin.SimPlugin):
+    """Runs on the simulation thread, inside Studio's own loop."""
+
+    def __init__(self, seconds=0.0):
+        self.seconds, self.start = seconds, time.perf_counter()
+        self.mission, self.next_control = None, 0.0
+
+    @messages.handler
+    def on_post_model(self, event: messages.PostModelEvent) -&gt; None:
+        self.mission, self.next_control = sm.Mission(event.model, event.data), 0.0
+
+    @messages.handler
+    def on_reset(self, event: messages.ResetEvent) -&gt; None:
+        self.on_post_model(messages.PostModelEvent(model=self.handle.model, data=self.handle.data))
+
+    @messages.handler
+    def on_pre_step(self, event: messages.PreStepEvent) -&gt; None:
+        if self.seconds and time.perf_counter() - self.start &gt; self.seconds:
+            self.handle.close()                        # ends launch_native.run()
+            return
+        if event.data.time &gt;= self.next_control:       # 250 Hz, however often Studio calls us
+            message = self.mission.control()
+            if message:
+                print(message)
+            self.next_control = event.data.time + self.mission.dt
+
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--seconds", type=float, default=0, help="close after N seconds (0: never)")
+args = ap.parse_args()
+model, data = sm.load_quadrotor()
+config = viewer_protocol.ViewerConfig(title="Studio: blocking mode", width=1280, height=800,
+                                      gfx="opengl_headless")
+launch_native.run(config, model=model, data=data,
+                  plugins=[studio_app.App(), *studio_app.SIM_PLUGINS, Autopilot(args.seconds)])
+print(f"Studio closed at t = {data.time:.2f} s")</code></pre>
+<pre><code class="language-powershell">.venv\Scripts\python.exe examples\ch17\studio_blocking.py --seconds 10</code></pre>
+<pre class="output">t =  0.39 s  reached waypoint 0 [0.  0.  1.5]
+t =  2.06 s  reached waypoint 1 [4.  0.  1.5]
+t =  3.74 s  reached waypoint 2 [4.  4.  2.5]
+t =  5.44 s  reached waypoint 3 [0.  4.  2.5]
+t =  7.13 s  reached waypoint 4 [0. 0. 1.]
+t =  7.53 s  reached waypoint 0 [0.  0.  1.5]
+t =  9.15 s  reached waypoint 1 [4.  0.  1.5]
+Studio closed at t = 9.80 s</pre>
+
+<p>(Filament adds a few lines of its own at start and exit, such as <code>FEngine resolved backend: OpenGL</code> and
+<code>Feature level: 3</code>. They are left out of the outputs in this chapter.)</p>
+
+<p>What happened:</p>
+<ul>
+<li><code>plugins=[studio_app.App(), *studio_app.SIM_PLUGINS, ...]</code> is the full Studio: <code>App()</code> is the
+whole interface (menus, Options panel, Inspector, timeline), and <code>SIM_PLUGINS</code> holds
+<code>StepControl()</code> (steps the physics in real time, obeys Pause and the Speed slider) and
+<code>SimHistory()</code> (records frames for the timeline). <code>launch_native.run</code> sorts each plugin onto the
+right thread by its base class.</li>
+<li>Our <code>Autopilot</code> is a <code>plugin.SimPlugin</code>. Methods marked <code>@messages.handler</code> are
+called for the message type in their annotation. <code>PostModelEvent</code> arrives once the model is installed (and
+again after a Reload), <code>ResetEvent</code> when you press Reset, and <code>PreStepEvent</code> on every turn of
+Studio's loop, just before <code>StepControl</code> steps. <code>self.handle</code> (the <code>ViewerHandle</code>)
+is filled in for you.</li>
+<li>Studio's loop turns about once per millisecond and steps as many 2 ms physics steps as the wall clock allows,
+so <code>PreStepEvent</code> does not come at a fixed simulated time. The autopilot runs its controller only when
+4 ms of simulated time have passed. That keeps the controller at 250 Hz, but the exact instants vary with your PC's
+timing: the waypoint times differ from the table above by a few hundredths of a second (3.74 s instead of 3.71 s),
+and from run to run.</li>
+<li><code>self.handle.close()</code> from a handler ends <code>run()</code>; that's how <code>--seconds</code>
+works.</li>
+</ul>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div><p>In blocking mode, <em>all</em> your code
+lives in plugins. There is no "after <code>mj_step</code>" line in your script to put anything on. This is the right
+mode for "open the model and add one tool to Studio", and for things you'd otherwise do with
+<code>mujoco.viewer.launch</code>.</p></div>
+
+<h2>Non-blocking mode: <code>launch_native.launch</code></h2>
+
+<p>When the simulation loop is already <em>yours</em> (a training loop, a log replay, a controller you are
+debugging), use <code>launch</code>. It starts the viewer thread and returns a <code>ViewerHandle</code> at once; it is
+also a context manager that closes the viewer at the end of the <code>with</code> block:</p>
+
+<pre data-file="examples/ch17/studio_own_loop.py"><code class="language-python"># check_site: skip   (opens a MuJoCo Studio window; run it with --seconds 10)
+"""Lesson 17.5: non-blocking mode. Our own loop steps and paces the simulation;
+Studio (full UI, but no StepControl) only shows it.
+"""
+import argparse
+import time
+
+from mujoco.studio import app as studio_app
+from mujoco.studio import launch_native, viewer_protocol
+
+import studio_mission as sm
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--seconds", type=float, default=0, help="close after N seconds (0: never)")
+args = ap.parse_args()
+
+model, data = sm.load_quadrotor()
+mission, pacer = sm.Mission(model, data), sm.Pacer(speed=1.0)
+config = viewer_protocol.ViewerConfig(title="Studio: my own loop", width=1280, height=800,
+                                      gfx="opengl_headless")
+start = time.perf_counter()
+with launch_native.launch(config, plugins=[studio_app.App()]) as handle:
+    while handle.is_running():
+        if args.seconds and time.perf_counter() - start &gt; args.seconds:
+            break
+        model, data = handle.sync(model, data)      # never steps, never sleeps; ALWAYS rebind
+        if data is not mission.data:                # the UI loaded another model
+            mission = sm.Mission(model, data)
+        for message in mission.advance(1 / 60):     # we step: one display frame of flight
+            print(message)
+        pacer.wait(data.time)                       # we pace: real time
+print(f"window closed after {time.perf_counter() - start:.1f} s, t = {data.time:.2f} s")</code></pre>
+<pre class="output">t =  0.39 s  reached waypoint 0 [0.  0.  1.5]
+t =  2.06 s  reached waypoint 1 [4.  0.  1.5]
+t =  3.71 s  reached waypoint 2 [4.  4.  2.5]
+t =  5.37 s  reached waypoint 3 [0.  4.  2.5]
+t =  7.06 s  reached waypoint 4 [0. 0. 1.]
+t =  7.46 s  reached waypoint 0 [0.  0.  1.5]
+t =  9.10 s  reached waypoint 1 [4.  0.  1.5]
+window closed after 10.1 s, t = 10.02 s</pre>
+
+<figure><img src="../img/ch17/studio_own_loop.jpg" alt="MuJoCo Studio with its Options and Inspector panels, showing the quadrotor in flight" width="1000">
+<figcaption>Full Studio UI on top of our own loop, here looking through the model's <code>chase</code> camera
+(<kbd>[</kbd> and <kbd>]</kbd> step through the model's cameras in Studio). The Speed field reads "100.0 % (-1.0 %)": without
+<code>StepControl</code> Studio has no speed to measure, and its Pause button does nothing.</figcaption></figure>
+
+<p>Three rules, all from <code>viewer_handle.py</code> and the native-viewers documentation:</p>
+<ol>
+<li><strong><code>sync()</code> never steps and never sleeps.</strong> We did not pass <code>SIM_PLUGINS</code>, so
+nobody else steps: we call <code>mission.advance(1/60)</code> (one display frame of flight, 4 or 5 control steps)
+and pace with <code>Pacer</code>. Forget the pacing and the drone finishes its laps as fast as your CPU can
+compute them.</li>
+<li><strong>Always rebind.</strong> <code>model, data = handle.sync(model, data)</code>. The returned objects are
+usually the ones you passed in, but not after the UI's Reload, a model file dropped onto the window, or a plugin
+calling <code>handle.set_model()</code>. The <code>if data is not mission.data</code> line rebuilds the autopilot
+when that happens. (Dropping a non-drone model would still crash it; good enough for a demo.)</li>
+<li><strong>Edit <code>model.opt</code> inside step handlers.</strong> <code>sync()</code> notices changes to
+<code>model.opt</code> (gravity, timestep, ...) only when they happen in a <code>PreStepEvent</code>,
+<code>StepEvent</code> or <code>PostStepEvent</code> handler, and only then sends them to the viewer.</li>
+</ol>
+
+<p>Unlike in blocking mode, the waypoint times are the same as in lesson 11.5. Our loop always steps a whole number
+of control periods, whatever the wall clock does; the clock only decides when we wait.</p>
+
+<h2>What "always rebind" protects you from</h2>
+
+<p>The following script needs no window: a web viewer that no browser connects to is enough to run a
+<code>ViewerHandle</code>. A tiny <code>SimPlugin</code> plays the role of the Reload button and publishes a new model
+(three balls) on the third <code>sync</code>:</p>
+
+<pre data-file="examples/ch17/studio_rebind_check.py"><code class="language-python">"""Lesson 17.5: what happens if you do not rebind  model, data = handle.sync(model, data).
+
+No window needed: a web viewer that nobody connects to is enough to run a
+ViewerHandle. SwapModel stands in for Studio's Reload button, a dropped file or
+a plugin calling handle.set_model(): on the third sync it publishes a new model.
+"""
+import mujoco
+from mujoco.studio import launch_web, messages, plugin, viewer_protocol
+
+import studio_mission as sm
+
+BALLS = """&lt;mujoco&gt;&lt;worldbody&gt;
+  &lt;body pos="0 0 1"&gt;&lt;freejoint/&gt;&lt;geom size="0.1"/&gt;&lt;/body&gt;
+  &lt;body pos="0 1 1"&gt;&lt;freejoint/&gt;&lt;geom size="0.1"/&gt;&lt;/body&gt;
+  &lt;body pos="1 0 1"&gt;&lt;freejoint/&gt;&lt;geom size="0.1"/&gt;&lt;/body&gt;
+&lt;/worldbody&gt;&lt;/mujoco&gt;"""
+
+
+class SwapModel(plugin.SimPlugin):
+    def __init__(self):
+        self.calls = 0
+
+    @messages.handler
+    def on_pre_step(self, event: messages.PreStepEvent) -&gt; None:
+        self.calls += 1
+        if self.calls == 3:
+            self.handle.set_model(mujoco.MjModel.from_xml_string(BALLS))
+
+
+def run(rebind):
+    model, data = sm.load_quadrotor()
+    config = viewer_protocol.ViewerConfig(gfx="web", private=True)
+    with launch_web.launch(config, plugins=[SwapModel()]) as handle:
+        for _ in range(6):
+            if rebind:
+                model, data = handle.sync(model, data)
+            else:
+                handle.sync(model, data)
+            mujoco.mj_step(model, data)
+        shown = handle.model
+    print(f"rebind={rebind}: we step a model with {model.nbody} bodies, "
+          f"the viewer shows one with {shown.nbody}, same object: {shown is model}")
+
+
+run(rebind=False)
+run(rebind=True)</code></pre>
+<pre class="output">+---------------------------------------------------------------------+
+| MuJoCo Web Viewer running at:                                       |
+|                                                                     |
+|   Local:  http://localhost:8081/                                    |
+|                                                                     |
+| Ctrl+C to quit                                                      |
+|                                                                     |
+| Warning: No authentication or encryption. Anyone who can reach this |
+|          port can connect and see your logs and file paths.         |
++---------------------------------------------------------------------+
+Model changed: the browser page reloads automatically.
+Model changed: the browser page reloads automatically.
+Model changed: the browser page reloads automatically.
+rebind=False: we step a model with 2 bodies, the viewer shows one with 2, same object: True
+...
+Model changed: the browser page reloads automatically.
+Model changed: the browser page reloads automatically.
+rebind=True: we step a model with 4 bodies, the viewer shows one with 4, same object: True</pre>
+
+<p>Without rebinding, the new model is published (the second "Model changed") and then immediately replaced again by
+our old one (the third): <code>sync(model, data)</code> treats a model object it has not seen as "the script made a
+new model, show it". The swap is silently undone, and the user wonders why Reload does nothing. With rebinding we
+receive the three-ball model and step <em>it</em> (4 bodies including the world). The port is 8081 because something
+else on my PC already uses 8080.</p>
+
+<div class="callout warning"><div class="callout-title">Warning</div><p>The opposite mistake is worse: keeping a
+reference such as <code>qpos = data.qpos</code> (or an object like our <code>Mission</code> that holds
+<code>data</code>) across a model swap. It keeps pointing at the <em>old</em> <code>MjData</code>. After every
+<code>sync</code>, check whether you got new objects and rebuild whatever holds the old ones.</p></div>
+
+<h2>ViewerConfig</h2>
+
+<p><code>viewer_protocol.ViewerConfig</code> is a small dataclass. These are all its fields in 4.1.0:</p>
+
+<table>
+<tr><th>Field</th><th>Default</th><th>Meaning</th></tr>
+<tr><td><code>title</code></td><td><code>''</code></td><td>Window title (native) or page title (web).</td></tr>
+<tr><td><code>width</code>, <code>height</code></td><td>1200, 800</td><td>Window size (native only; the browser
+decides in web mode).</td></tr>
+<tr><td><code>gfx</code></td><td><code>''</code></td><td>Backend, as <code>--gfx</code>. <code>"web"</code> or
+<code>"webgl"</code> makes <code>launch_passive.launch</code> pick the web viewer.</td></tr>
+<tr><td><code>http_port</code></td><td>0</td><td>Web only: 0 = first free port from 8080.</td></tr>
+<tr><td><code>private</code></td><td><code>False</code></td><td>Web only: listen on 127.0.0.1 only.</td></tr>
+<tr><td><code>open_browser</code></td><td><code>False</code></td><td>Web only: open a browser tab at start.</td></tr>
+<tr><td><code>hot_reload</code></td><td><code>''</code></td><td>As <code>--hot_reload</code>.</td></tr>
+</table>
+
+<p>There is no option for the camera, the theme or which panels to show: those belong to plugins, and the next two
+lessons write them. Besides <code>launch_native</code> and <code>launch_web</code> there is
+<code>launch_passive</code>, a thin wrapper that calls one or the other depending on <code>gfx</code>. That's what the
+<code>mujoco-studio</code> command uses.</p>
+
+<div class="callout note"><div class="callout-title">Note</div><p><strong>macOS:</strong> AppKit wants windows to live
+on the main thread. Blocking mode (<code>launch_native.run</code>, <code>mujoco-studio</code>) works with plain
+<code>python</code>; non-blocking <code>launch_native.launch</code> needs the script to be started with
+<code>mjpython</code>, exactly like the classic <code>launch_passive</code>. <code>launch_web</code> works with
+<code>python</code> everywhere. (From the Studio documentation; not tested on a Mac for this course.)</p></div>
+
+<div class="callout ros2"><div class="callout-title">Looking ahead to ROS 2</div><p>A ROS 2 node already has a loop:
+an executor that calls your timer callbacks. That is non-blocking mode: in the timer callback, step, then
+<code>model, data = handle.sync(model, data)</code>, and let the timer do the pacing. On a headless Ubuntu machine the
+same node can serve the viewer to a browser instead (lesson 17.8).</p></div>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div><p>Run the blocking example without
+<code>--seconds</code>, double-click the drone to select it, and <kbd>Ctrl</kbd>+right-drag to pull it sideways.
+Studio's App turns the drag into a perturbation force, as the classic viewer does (the code is in
+<code>app/inputs.py</code>; I could not script a mouse drag, so try it yourself). The autopilot should fight back
+and return to its path: a free disturbance test for any controller you write.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>You copied the documentation's loop but dropped
+<code>time.sleep(...)</code>, and you didn't include <code>SIM_PLUGINS</code>:</p>
+<pre data-label="snippet"><code class="language-python">with launch_native.launch(config, plugins=[studio_app.App()]) as handle:
+    while handle.is_running():
+        model, data = handle.sync(model, data)
+        mujoco.mj_step(model, data)</code></pre>
+<p>What do you see, and why?</p>
+<details class="solution"><summary>Show Solution</summary><p>The simulation runs as fast as the CPU can step it,
+many times faster than real time: <code>sync()</code> never sleeps and nothing else paces the loop. (It also keeps
+one CPU core at 100 % and competes with the viewer thread for Python's lock.) Pace it yourself, as
+<code>Pacer</code> does, or add <code>StepControl()</code> and let it step instead of calling
+<code>mj_step</code>.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>Which of the two modes would you use for (a) a PPO
+training loop you want to watch for a minute; (b) a script whose only job is to open a model with a custom "wind"
+slider; (c) a ROS 2 node?</p>
+<details class="solution"><summary>Show Solution</summary><p>(a) Non-blocking (<code>launch</code>): the training
+loop is yours, you call <code>sync</code> now and then (and need not pace at all if you only peek). (b) Blocking
+(<code>run</code>) with <code>App()</code>, <code>SIM_PLUGINS</code> and a pair of plugins for the slider (lesson
+17.6 shows plugins; the chapter summary has a wind exercise). (c) Non-blocking, synced from the node's timer
+callback.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>A student's non-blocking script writes
+<code>handle.sync(model, data)</code> without rebinding. Everything works until a colleague drops another XML file
+onto the window. What happens?</p>
+<details class="solution"><summary>Show Solution</summary><p>Studio loads the new model on the simulation thread
+and <code>sync</code> returns it, but the student throws the return value away. On the next call the old model is
+passed in again, and <code>sync</code> republishes it: the dropped model flashes and disappears.
+<code>studio_rebind_check.py</code> shows exactly this.</p></details></div>
+
+<div class="question"><p><strong>Question #4 (exercise)</strong></p><p>Give <code>studio_own_loop.py</code> a
+<code>--speed</code> option (0.5 = slow motion, 2 = twice as fast) and print the achieved speed when the window
+closes. Keep about 60 syncs per wall-clock second at any speed.</p>
+<details class="solution"><summary>Show Solution</summary>
+<pre data-file="examples/ch17/studio_ex_speed.py"><code class="language-python"># check_site: skip   (opens a MuJoCo Studio window; run it with --seconds 8)
+"""Lesson 17.5 exercise: studio_own_loop.py with a --speed option (0.5 = slow motion)."""
+import argparse
+import time
+
+from mujoco.studio import app as studio_app
+from mujoco.studio import launch_native, viewer_protocol
+
+import studio_mission as sm
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--seconds", type=float, default=0, help="close after N seconds (0: never)")
+ap.add_argument("--speed", type=float, default=1.0, help="simulated seconds per wall second")
+args = ap.parse_args()
+
+model, data = sm.load_quadrotor()
+mission, pacer = sm.Mission(model, data), sm.Pacer(speed=args.speed)
+config = viewer_protocol.ViewerConfig(title=f"Studio at {args.speed:g}x", gfx="opengl_headless")
+start = time.perf_counter()
+with launch_native.launch(config, plugins=[studio_app.App()]) as handle:
+    while handle.is_running() and not (args.seconds and time.perf_counter() - start &gt; args.seconds):
+        model, data = handle.sync(model, data)
+        if data is not mission.data:
+            mission = sm.Mission(model, data)
+        mission.advance(args.speed / 60)       # keep ~60 syncs per wall second at any speed
+        pacer.wait(data.time)
+wall = time.perf_counter() - start
+print(f"simulated {data.time:.1f} s in {wall:.1f} s of wall time: {data.time / wall:.2f} x real time")</code></pre>
+<pre class="output">&gt; python studio_ex_speed.py --speed 0.5 --seconds 8
+simulated 4.0 s in 8.1 s of wall time: 0.50 x real time
+&gt; python studio_ex_speed.py --speed 2 --seconds 8
+simulated 16.0 s in 8.1 s of wall time: 1.98 x real time</pre>
+<p><code>Pacer(speed=...)</code> already supports it; the one change in the loop is
+<code>mission.advance(args.speed / 60)</code>. At 2× real time each frame needs twice as much simulated time, or
+the loop would sync 120 times per second and spend its time drawing.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

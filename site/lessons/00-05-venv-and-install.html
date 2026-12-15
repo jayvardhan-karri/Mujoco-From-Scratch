@@ -1,0 +1,299 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="0.5">
+<article class="lesson">
+
+<p>You now know how to pick Python 3.12 on purpose. In this lesson you'll create the <strong>project environment</strong>
+that every program in this course runs in, install MuJoCo and the other packages into it, and check that everything
+works. At the end you'll have a folder layout that will carry you through all fifteen chapters.</p>
+
+<h2>What is a virtual environment, and why bother?</h2>
+
+<p>When you <code>pip install</code> a package into a Python installation, it goes into that installation's
+<code>site-packages</code> folder and is shared by every program that uses that Python. That causes problems quickly:</p>
+<ul>
+<li>Project A needs NumPy 1.x, project B needs NumPy 2.x — they can't both be installed in one place.</li>
+<li>You upgrade a package for one project and silently break another.</li>
+<li>Months later you can't remember which packages (and versions) a project actually needs.</li>
+</ul>
+
+<p>A <strong>virtual environment</strong> (venv) is a folder containing its own <code>python.exe</code> and its own
+empty <code>site-packages</code>. It borrows the standard library from the "base" Python it was created from, but packages
+you install go only into the venv. One project, one venv: they can't interfere with each other, and if a venv gets
+messed up you simply delete the folder and recreate it.</p>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div>
+<p>A venv is "just a folder". Running <code>.venv\Scripts\python.exe</code> <em>is</em> using the venv — no magic
+required. "Activating" a venv (below) only changes your terminal so that the short word <code>python</code> points at
+that file.</p></div>
+
+<h2>Step 1: create the project folder and the venv</h2>
+
+<p>Pick a folder for the course. This course uses <code>D:\Robotics\mujoco-from-scratch</code>; use whatever you
+like, but avoid folders synced by OneDrive (sync tools and thousands of small venv files don't mix). Open PowerShell
+there and create a venv named <code>.venv</code> with Python 3.12:</p>
+
+<pre><code class="language-powershell">cd "D:\Robotics\mujoco-from-scratch"
+uv venv --python 3.12 .venv</code></pre>
+<pre class="output">Using CPython 3.12.13
+Creating virtual environment at: .venv
+Activate with: .venv\Scripts\activate</pre>
+
+<p>uv picked the best 3.12 it could find (its own 3.12.13) and created the <code>.venv</code> folder. If you ran
+<code>uv python pin 3.12</code> in the previous lesson, plain <code>uv venv</code> does the same thing. Without uv, the
+equivalent is <code>py -3.12 -m venv .venv</code>.</p>
+
+<p>Inside <code>.venv</code> you'll find <code>Scripts\python.exe</code> (the venv's interpreter), <code>Lib\site-packages\</code>
+(where packages go) and <code>pyvenv.cfg</code> (a small text file recording which base Python was used).</p>
+
+<div class="callout tip"><div class="callout-title">Tip</div>
+<p>The name <code>.venv</code> is a convention that VS Code (next lesson), uv and many other tools look for
+automatically. Stick to it.</p></div>
+
+<h2>Step 2: activate it (or don't)</h2>
+
+<p>You have two equally good ways to use the venv.</p>
+
+<h3>Option A: call the venv's Python directly</h3>
+
+<pre><code class="language-powershell">.venv\Scripts\python.exe examples\ch00\hello_mujoco.py</code></pre>
+
+<p>Always works, needs no setup, and is impossible to get wrong. This course shows commands this way.</p>
+
+<h3>Option B: activate the venv in your terminal</h3>
+
+<pre><code class="language-powershell">.venv\Scripts\Activate.ps1</code></pre>
+
+<p>After activation your prompt starts with <code>(.venv)</code>, and for the rest of that terminal session
+<code>python</code> and <code>pip</code> mean the venv's versions. Type <code>deactivate</code> to undo it. Activation
+only affects the terminal window you ran it in.</p>
+
+<p>On many Windows PCs, activation fails the first time with a red error like this:</p>
+
+<pre class="output">.venv\Scripts\Activate.ps1 : File D:\...\.venv\Scripts\activate.ps1 cannot be loaded because running scripts is
+disabled on this system. For more information, see about_Execution_Policies at
+https:/go.microsoft.com/fwlink/?LinkID=135170.
+    + CategoryInfo          : SecurityError: (:) [], PSSecurityException
+    + FullyQualifiedErrorId : UnauthorizedAccess</pre>
+
+<p><code>Activate.ps1</code> is a PowerShell script, and Windows' default <em>execution policy</em> forbids running
+scripts. The standard fix — allowed for your own user account, no administrator needed — is:</p>
+
+<pre><code class="language-powershell">Set-ExecutionPolicy -Scope CurrentUser RemoteSigned</code></pre>
+
+<p><code>RemoteSigned</code> lets scripts you create locally run, while scripts downloaded from the internet must be
+signed by a trusted publisher. It's the policy most Python developers on Windows use. If you'd rather not change it, use
+Option A — it needs no scripts at all.</p>
+
+<h2>Step 3: install MuJoCo</h2>
+
+<p>With uv, from the project folder (uv automatically installs into the <code>.venv</code> it finds there — no
+activation needed):</p>
+
+<pre><code class="language-powershell">uv pip install mujoco</code></pre>
+
+<p>With plain pip, use the venv's Python so pip installs into the right place:</p>
+
+<pre><code class="language-powershell">.venv\Scripts\python.exe -m pip install mujoco</code></pre>
+
+<p>Both do the same job; uv is much faster and gives clearer error messages. The end of uv's output lists what it
+installed:</p>
+
+<pre class="output"> + glfw==2.11.0
+ + mujoco==4.1.0
+ + mujoco-core==4.1.0
+ + mujoco-studio==4.1.0
+ + mujoco-studio-wasm==4.1.0
+ + numpy==2.5.5
+ + pyopengl==3.1.10
+ + websockets==17.4</pre>
+
+<h3>What MuJoCo 4 installs</h3>
+
+<div class="callout mj4"><div class="callout-title">MuJoCo 4 note</div>
+<p>In MuJoCo 3.x, <code>pip install mujoco</code> installed one package. Since 4.0, <code>mujoco</code> is a
+<strong>metapackage</strong> — a package with no code of its own that pulls in others:</p>
+<ul>
+<li><code>mujoco-core</code> — the C library and the Python bindings. Depends only on NumPy. This is what
+<code>import mujoco</code> actually loads.</li>
+<li><code>mujoco-studio</code> — MuJoCo Studio, the new viewer, with its renderer (and, via
+<code>mujoco-studio-wasm</code> and <code>websockets</code>, its in-browser mode).</li>
+<li><code>glfw</code> and <code>pyopengl</code> — windowing and OpenGL, used by the classic
+<code>mujoco.viewer</code> and by <code>mujoco.Renderer</code>.</li>
+</ul>
+<p>Your code doesn't change: it's still <code>import mujoco</code>.</p></div>
+
+<p>For servers, Docker images or RL machines where you never open a window, there is a lean option:</p>
+
+<pre><code class="language-powershell">uv pip install "mujoco-core[rendering]"</code></pre>
+
+<p>That installs the core plus GLFW/PyOpenGL — enough for <code>mujoco.viewer</code> and off-screen
+<code>mujoco.Renderer</code> — but not Studio. For this course, install the full <code>mujoco</code>.</p>
+
+<div class="callout warning"><div class="callout-title">Warning: upgrading an old environment from MuJoCo 3.x</div>
+<p>If you upgrade an <em>existing</em> environment that has MuJoCo 3.x, uninstall it first:</p>
+<pre><code class="language-powershell">uv pip uninstall mujoco
+uv pip install mujoco</code></pre>
+<p>(with pip: <code>python -m pip uninstall -y mujoco</code>, then <code>python -m pip install mujoco</code>). Upgrading
+in place can leave a broken <code>import mujoco</code>, because files moved from the old <code>mujoco</code> package into
+<code>mujoco-core</code>. A fresh venv, like the one you just made, has no such problem.</p></div>
+
+<h2>Step 4: verify</h2>
+
+<p>The quickest check is a one-liner:</p>
+
+<pre><code class="language-powershell">.venv\Scripts\python.exe -c "import mujoco; print(mujoco.__version__)"</code></pre>
+<pre class="output">4.1.0</pre>
+
+<h2>Step 5: install the rest of the course's packages</h2>
+
+<p>These are the other packages the course uses. You don't need to know them yet — each is introduced when it's first
+needed:</p>
+
+<table>
+<tr><th>Package</th><th>What for</th><th>First used</th></tr>
+<tr><td><code>numpy</code></td><td>Arrays — all MuJoCo data is NumPy arrays</td><td><a href="01-02-numpy-arrays.html">1.2</a></td></tr>
+<tr><td><code>scipy</code></td><td>Rotations, optimisation, signal tools</td><td><a href="01-06-rotations.html">1.6</a></td></tr>
+<tr><td><code>matplotlib</code></td><td>Plots</td><td><a href="01-07-plotting.html">1.7</a></td></tr>
+<tr><td><code>mediapy</code>, <code>imageio[ffmpeg]</code></td><td>Showing and saving images and videos</td><td><a href="04-07-videos.html">4.7</a></td></tr>
+<tr><td><code>gymnasium[mujoco]</code></td><td>Reinforcement-learning environments</td><td><a href="13-02-gymnasium-envs.html">13.2</a></td></tr>
+<tr><td><code>stable-baselines3</code></td><td>RL algorithms (installs PyTorch, a large download)</td><td><a href="13-04-sb3-ppo.html">13.4</a></td></tr>
+</table>
+
+<p>Install them all with one line:</p>
+
+<pre><code class="language-powershell">uv pip install mujoco numpy scipy matplotlib mediapy "imageio[ffmpeg]" "gymnasium[mujoco]" stable-baselines3</code></pre>
+
+<p>The quotes around <code>imageio[ffmpeg]</code> and <code>gymnasium[mujoco]</code> stop PowerShell from treating the
+square brackets specially. The part in brackets is an <strong>extra</strong>: an optional group of dependencies (here,
+the ffmpeg video encoder, and Gymnasium's MuJoCo environment requirements). The GPU packages for
+<a href="13-05-gpu-sim.html">lesson 13.5</a> are installed there, not now.</p>
+
+<p>Now run the course's installation check:</p>
+
+<pre data-file="examples/ch00/check_install.py"><code class="language-python"># Check that the course environment is complete: Python version, packages, and a tiny simulation.
+import sys
+from importlib.metadata import PackageNotFoundError, version
+
+import mujoco
+
+print(f"Python {sys.version.split()[0]} at {sys.executable}")
+print(f"MuJoCo {mujoco.__version__} (C library reports {mujoco.mj_versionString()})")
+
+PACKAGES = ["mujoco", "mujoco-core", "mujoco-studio", "numpy", "scipy", "matplotlib",
+            "mediapy", "imageio", "imageio-ffmpeg", "gymnasium", "stable-baselines3"]
+for name in PACKAGES:
+    try:
+        print(f"  {name:&lt;18} {version(name)}")
+    except PackageNotFoundError:
+        print(f"  {name:&lt;18} NOT INSTALLED")
+
+# A one-sphere world, stepped for one simulated second.
+model = mujoco.MjModel.from_xml_string(
+    '&lt;mujoco&gt;&lt;worldbody&gt;&lt;body pos="0 0 1"&gt;&lt;freejoint/&gt;&lt;geom size="0.1"/&gt;&lt;/body&gt;&lt;/worldbody&gt;&lt;/mujoco&gt;')
+data = mujoco.MjData(model)
+while data.time &lt; 1.0:
+    mujoco.mj_step(model, data)
+print(f"Smoke test: after {data.time:.3f} s the sphere is at z = {data.qpos[2]:.3f} m. All good!")</code></pre>
+
+<pre><code class="language-powershell">.venv\Scripts\python.exe examples\ch00\check_install.py</code></pre>
+
+<pre class="output">Python 3.12.13 at D:\Robotics\mujoco-from-scratch\.venv\Scripts\python.exe
+MuJoCo 4.1.0 (C library reports 4.1.0)
+  mujoco             4.1.0
+  mujoco-core        4.1.0
+  mujoco-studio      4.1.0
+  numpy              2.5.5
+  scipy              1.18.1
+  matplotlib         3.11.2
+  mediapy            1.2.7
+  imageio            2.38.2
+  imageio-ffmpeg     0.8.2
+  gymnasium          1.4.0
+  stable-baselines3  2.9.2
+Smoke test: after 1.000 s the sphere is at z = -3.915 m. All good!</pre>
+
+<p>Your version numbers may be newer — that's fine as long as MuJoCo is 4.1 or later and Python is 3.12. The last line
+proves the whole chain works: Python found MuJoCo, compiled a model and simulated one second (the sphere fell freely,
+since there's no floor — the formula ½·g·t² gives 4.905 m of fall, ending near −3.9 m). The program uses
+<code>importlib.metadata.version</code>, which reads the installed version of any package by its pip name.</p>
+
+<h2>Step 6: record what you installed</h2>
+
+<p>To be able to recreate the environment later (on a new PC, or on Ubuntu), save the exact versions:</p>
+
+<pre><code class="language-powershell">uv pip freeze &gt; requirements.txt</code></pre>
+
+<p>The file has one <code>name==version</code> line per package (<code>mujoco==4.1.0</code>, <code>numpy==2.5.5</code>,
+…). To rebuild an identical environment: create a fresh venv, then <code>uv pip install -r requirements.txt</code>.</p>
+
+<div class="callout tip"><div class="callout-title">Tip</div>
+<p>In the older <em>Windows PowerShell 5.1</em> (the default PowerShell on Windows 11), <code>&gt;</code> writes the
+file as UTF-16, which some tools dislike. If that bites you, write it as UTF-8 instead:
+<code>uv pip freeze | Out-File -Encoding utf8 requirements.txt</code>. PowerShell 7 writes UTF-8 by default.</p></div>
+
+<h2>A project layout that scales</h2>
+
+<p>Here is the layout this course uses. Create the folders as you need them:</p>
+
+<pre><code class="language-text">From Scratch\
+├── .venv\                     the virtual environment (never edit by hand; delete + recreate if broken)
+├── .python-version            optional, written by "uv python pin 3.12"
+├── requirements.txt           exact package versions (uv pip freeze)
+├── examples\
+│   ├── ch00\                  one folder per chapter: scripts + their .xml models
+│   ├── ch01\
+│   └── ...
+├── models\                    your own reusable MJCF models (arenas, your drone...)
+└── third_party\
+    └── mujoco_menagerie\      DeepMind's robot models (git clone, see below)</code></pre>
+
+<p>Chapter 9 uses <a href="https://github.com/google-deepmind/mujoco_menagerie">MuJoCo Menagerie</a>, a collection of
+real robot models. Get it now with <a href="https://git-scm.com/">git</a> (install with
+<code>winget install --id Git.Git -e</code> if you don't have it):</p>
+
+<pre><code class="language-powershell">git clone --depth 1 https://github.com/google-deepmind/mujoco_menagerie.git third_party\mujoco_menagerie</code></pre>
+
+<p><code>--depth 1</code> downloads only the latest version, not the whole history, which saves a lot of space. Later you
+can update it with <code>git -C third_party\mujoco_menagerie pull</code>. (There is also an official pip package,
+<code>pip install mujoco-menagerie</code>; chapter 9 shows both.)</p>
+
+<div class="callout best-practice"><div class="callout-title">Best practice</div>
+<p>If you use git for your own project, add <code>.venv/</code> to <code>.gitignore</code> and commit
+<code>requirements.txt</code> instead. A venv is machine-specific and huge; the requirements file is tiny and
+portable.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>You open a <em>new</em> PowerShell window, type
+<code>python examples\ch00\check_install.py</code> and get <code>ModuleNotFoundError: No module named 'mujoco'</code>.
+It worked yesterday. What's the most likely reason, and two ways to fix it?</p>
+<details class="solution"><summary>Show Solution</summary><p>Activation only lasts for one terminal session, so in the
+new window <code>python</code> is some system Python without MuJoCo. Fix: run
+<code>.venv\Scripts\Activate.ps1</code> first, or call <code>.venv\Scripts\python.exe</code> directly.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>What is the difference between <code>pip install
+mujoco</code> and <code>pip install "mujoco-core[rendering]"</code> in MuJoCo 4?</p>
+<details class="solution"><summary>Show Solution</summary><p><code>mujoco</code> is the full metapackage: core library
+and bindings, MuJoCo Studio, GLFW and PyOpenGL. <code>mujoco-core[rendering]</code> is the lean option: core plus
+GLFW/PyOpenGL, enough for <code>mujoco.viewer</code> and <code>mujoco.Renderer</code>, but without Studio. Both are
+imported as <code>import mujoco</code>.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>Your venv is broken after an experiment. What's the
+simplest recovery?</p>
+<details class="solution"><summary>Show Solution</summary><p>Delete the <code>.venv</code> folder, recreate it with
+<code>uv venv --python 3.12 .venv</code>, and reinstall with <code>uv pip install -r requirements.txt</code>. That's
+exactly why you keep a requirements file.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

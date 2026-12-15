@@ -1,0 +1,215 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="6.x">
+<article class="lesson">
+
+<p>This chapter opened the hood on the part of MuJoCo that makes or breaks most simulations: contact, friction and
+numerical integration. You now know why objects overlap a little, why boxes creep on slopes, how to read every contact
+force, and what to do when the console says the simulation is unstable.</p>
+
+<h2>Chapter review</h2>
+
+<ul>
+<li><a href="06-01-contact-model.html">6.1 Contact model</a>: collision detection (broad, mid, narrow phase) produces
+<code>data.contact[:data.ncon]</code>; an optimizer (Newton by default, also CG and PGS) computes constraint forces
+inside pyramidal or elliptic friction cones. Contacts are soft: a small penetration (<code>dist</code> &lt; 0) is
+normal. MuJoCo 4's <code>speculative</code> flag prevents tunnelling of fast convex objects.</li>
+<li><a href="06-02-collision-filtering.html">6.2 Collision filtering</a>: same-body geoms never collide; parent–child
+pairs are filtered (<code>filterparent</code>); two geoms collide if (contype₁ &amp; conaffinity₂) or
+(contype₂ &amp; conaffinity₁) is non-zero; <code>&lt;exclude&gt;</code> removes body pairs; <code>&lt;pair&gt;</code>
+adds explicit pairs with their own parameters. Visual geoms get <code>contype="0" conaffinity="0"</code>.</li>
+<li><a href="06-03-friction.html">6.3 Friction</a>: sliding, torsional and rolling coefficients; condim 1/3/4/6 decides
+which are active. Two geoms' coefficients combine by max (default), or by the MuJoCo 4.1 option
+<code>fricmix</code> (geometric, min); <code>priority</code> and <code>&lt;pair&gt;</code> override. Elliptic cones
+reproduce the tan θ = μ threshold; pyramidal cones slip slightly early; soft friction creeps.</li>
+<li><a href="06-04-solref-solimp.html">6.4 solref and solimp</a>: <code>solref="timeconst dampratio"</code> (or
+<code>"-stiffness -damping"</code>) sets how fast and how bouncy; <code>solimp</code> sets the impedance (strength) vs
+penetration depth. The behaviour is mass-independent. The time constant is clamped to ≥ 2 timesteps (refsafe). MuJoCo
+4.1 replaced per-geom <code>solmix</code> with the global <code>&lt;option solmix="average|series"/&gt;</code>.</li>
+<li><a href="06-05-reading-contacts.html">6.5 Reading contacts</a>: <code>mj_contactForce</code> gives the force in the
+contact frame (normal first); rotate with <code>frame.reshape(3,3).T</code>; it is the force of geom[0] on geom[1].
+Sum per body with a sign flip; touch sensors give a scalar alternative. Landing impacts depend strongly on contact
+softness.</li>
+<li><a href="06-06-integrators-stability.html">6.6 Integrators and stability</a>: Euler (semi-implicit, default),
+implicitfast, implicit, RK4. Implicit integrators make strong damping and actuator <code>kv</code> stable; RK4 is the
+most accurate per step. Too-large timesteps and stiff/light combinations explode; MuJoCo prints a "simulation is
+unstable" warning, counts it in <code>data.warning</code> and auto-resets (beware of time-based loops).</li>
+<li><a href="06-07-performance.html">6.7 Performance</a>: measure steps/s and the real-time factor; contacts, solver
+choices, noslip and RK4 cost the most; the timestep is the cheapest lever. <code>mujoco.rollout</code> runs open-loop
+batches on many threads; <code>mujoco.batch.Batch</code> runs closed-loop batches with live NumPy views.</li>
+</ul>
+
+<h2>Glossary</h2>
+
+<table>
+<tr><th>Term</th><th>Meaning</th></tr>
+<tr><td>Broad / mid / narrow phase</td><td>Stages of collision detection, from cheap bounding-box tests to exact geometry.</td></tr>
+<tr><td>Soft constraint</td><td>A constraint whose violation is corrected over time instead of instantly.</td></tr>
+<tr><td>Friction cone</td><td>The set of allowed contact forces: tangential ≤ μ × normal (pyramidal or elliptic).</td></tr>
+<tr><td>Tunnelling</td><td>A fast object passing through a thin one between two steps.</td></tr>
+<tr><td>contype / conaffinity</td><td>Collision bitmasks: "what I am" / "what I react to".</td></tr>
+<tr><td>condim</td><td>Number of force components per contact: 1, 3, 4 or 6.</td></tr>
+<tr><td>fricmix / solmix</td><td>Global rules (MuJoCo 4.1) for combining two geoms' friction / solver parameters.</td></tr>
+<tr><td>solref</td><td>Time constant and damping ratio (or stiffness and damping) of a soft constraint.</td></tr>
+<tr><td>solimp / impedance</td><td>How strongly a constraint is enforced, as a function of violation depth.</td></tr>
+<tr><td>Creep</td><td>Slow slip of a "stuck" contact due to soft friction; reduced by elliptic cones and noslip.</td></tr>
+<tr><td>Contact frame</td><td>Normal + two tangents of a contact; the frame of <code>mj_contactForce</code>'s output.</td></tr>
+<tr><td>Integrator</td><td>The method that turns accelerations into the next velocities and positions.</td></tr>
+<tr><td>Autoreset</td><td>MuJoCo resetting the state after detecting NaN/Inf/huge values.</td></tr>
+<tr><td>Real-time factor</td><td>Simulated seconds per wall-clock second.</td></tr>
+</table>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+
+<div class="question"><p><strong>Question #1</strong></p><p>A drone's four propeller discs are geoms in the drone
+body with default contype/conaffinity. List two problems this causes and the fix.</p>
+<details class="solution"><summary>Show Solution</summary><p>The discs collide with the ground and obstacles (the drone
+"lands on its propellers", catches on edges) and they add collision-detection work. Give them
+<code>contype="0" conaffinity="0"</code> so they are visual only. (They don't collide with the drone's own geoms
+anyway: same body.)</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>What is wrong with this contact-force code?</p>
+<pre><code class="language-python">f6 = np.zeros(6)
+for i in range(len(data.contact)):
+    mujoco.mj_contactForce(model, data, i, f6)
+    total_z += f6[2]</code></pre>
+<details class="solution"><summary>Show Solution</summary><p>Three things: it loops over the whole buffer instead of
+<code>range(data.ncon)</code>; f6[2] is a <em>tangential</em> component in the contact frame, not the world z force
+(use f6[0], the normal, or rotate with <code>frame.reshape(3, 3).T @ f6[:3]</code>); and <code>total_z</code> is never
+initialized.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>Your robot's gripper slowly loses an object, a ball
+rolls forever on the carpet, and a box slides on a ramp at 26° although μ = 0.5. Match each symptom with a setting.</p>
+<details class="solution"><summary>Show Solution</summary><p>Gripper: creep — elliptic cone, higher
+<code>impratio</code>, noslip, condim 4 on the fingertips. Ball: condim 6 with a rolling coefficient. Ramp: pyramidal
+cone approximation (and creep) — use <code>cone="elliptic"</code>.</p></details></div>
+
+<div class="question"><p><strong>Question #4</strong></p><p>You set <code>solref="0.001 1"</code> to make the
+floor stiffer and nothing changes. Then you set <code>"0.002 0.3"</code> and the robot starts bouncing. Explain
+both.</p>
+<details class="solution"><summary>Show Solution</summary><p>With a 2 ms timestep, refsafe clamps any time constant
+below 4 ms to 4 ms, so 0.001 and 0.002 behave the same. The damping ratio 0.3, however, is used: it makes the contact
+under-damped, hence bouncy.</p></details></div>
+
+<div class="question"><p><strong>Question #5</strong></p><p>Which integrator would you choose for (a) an arm with
+position servos with large kv, (b) a high-accuracy orbit or pendulum study without contacts, (c) a quick test of a
+new model? Why?</p>
+<details class="solution"><summary>Show Solution</summary><p>(a) implicitfast: stable with large velocity gains.
+(b) RK4: highest accuracy per step for smooth dynamics. (c) the default Euler (or implicitfast): cheap, robust, and
+energy errors don't drift.</p></details></div>
+
+<div class="question"><p><strong>Question #6 (programming)</strong></p><p>Write a program that finds, by bisection
+to within 0.05°, the ramp angle at which a box starts to slide (more than 1 cm in 1 s) for μ = 0.3, 0.5 and 1.0, using
+elliptic cones. Compare with atan(μ).</p>
+<details class="solution"><summary>Show Solution</summary>
+<pre data-file="examples/ch06/ex_friction_threshold.py"><code class="language-python">"""Chapter 6 quiz solution: find the sliding angle of a box on a ramp by bisection."""
+import mujoco
+import numpy as np
+
+XML = """
+&lt;mujoco&gt;
+  &lt;option cone="elliptic"/&gt;
+  &lt;worldbody&gt;
+    &lt;geom type="box" size="1 0.5 0.05" euler="0 {angle} 0" friction="{mu} 0.005 0.0001"/&gt;
+    &lt;body pos="{x} 0 {z}" euler="0 {angle} 0"&gt;
+      &lt;freejoint/&gt;
+      &lt;geom type="box" size="0.05 0.05 0.05" mass="1" friction="{mu} 0.005 0.0001"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;
+"""
+
+
+def slides(angle_deg, mu):
+    a = np.radians(angle_deg)
+    model = mujoco.MjModel.from_xml_string(
+        XML.format(angle=angle_deg, mu=mu, x=0.1 * np.sin(a), z=0.1 * np.cos(a)))
+    data = mujoco.MjData(model)
+    start = data.qpos[:3].copy()
+    for _ in range(500):
+        mujoco.mj_step(model, data)
+    return np.linalg.norm(data.qpos[:3] - start) &gt; 0.01      # moved more than 1 cm in 1 s
+
+
+for mu in [0.3, 0.5, 1.0]:
+    low, high = 0.0, 60.0                                      # holds at low, slides at high
+    while high - low &gt; 0.05:
+        mid = (low + high) / 2
+        if slides(mid, mu):
+            high = mid
+        else:
+            low = mid
+    print(f"mu = {mu}: slides above {high:.2f} deg (theory atan(mu) = {np.degrees(np.arctan(mu)):.2f} deg)")</code></pre>
+<pre class="output">mu = 0.3: slides above 16.79 deg (theory atan(mu) = 16.70 deg)
+mu = 0.5: slides above 26.63 deg (theory atan(mu) = 26.57 deg)
+mu = 1.0: slides above 44.74 deg (theory atan(mu) = 45.00 deg)</pre>
+<p>All three thresholds are within 0.3° of the theory; the small differences come from the "1 cm in 1 s" definition of
+sliding (very slow sliding near the threshold doesn't reach 1 cm) and from soft-contact creep.</p></details></div>
+
+<div class="question"><p><strong>Question #7 (programming)</strong></p><p>For the stiff spring of
+<code>timestep_explosion.py</code> (k = 4000 N/m, m = 1 kg), find the largest stable timestep (1 ms resolution, up to
+100 ms) for Euler, implicitfast and RK4, first without damping and then with joint <code>damping="200"</code>. Use
+the warning counters, and count steps rather than time.</p>
+<details class="solution"><summary>Show Solution</summary>
+<pre data-file="examples/ch06/ex_max_timestep.py"><code class="language-python">"""Chapter 6 quiz solution: the largest timestep that keeps a stiff spring stable, per integrator."""
+import mujoco
+
+mujoco.set_mju_user_warning(lambda message: None)   # silence printed warnings; we check data.warning
+
+XML = """
+&lt;mujoco&gt;
+  &lt;option timestep="{dt}" integrator="{integrator}"/&gt;
+  &lt;worldbody&gt;
+    &lt;body&gt;
+      &lt;joint type="slide" axis="1 0 0" stiffness="4000" damping="{damping}"/&gt;
+      &lt;geom type="sphere" size="0.05" mass="1"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;
+"""
+
+
+def stable(dt, integrator, damping):
+    model = mujoco.MjModel.from_xml_string(XML.format(dt=dt, integrator=integrator, damping=damping))
+    data = mujoco.MjData(model)
+    data.qpos[0] = 0.1
+    for _ in range(round(3.0 / dt)):                           # 3 s, counted in steps
+        mujoco.mj_step(model, data)
+        if abs(data.qpos[0]) &gt; 1.0 or data.warning[mujoco.mjtWarning.mjWARN_BADQACC].number:
+            return False
+    return True
+
+
+for damping in [0, 200]:
+    for integrator in ["Euler", "implicitfast", "RK4"]:
+        dts = [dt / 1000 for dt in range(1, 101)]                # 1 ms ... 100 ms
+        largest = max((dt for dt in dts if stable(dt, integrator, damping)), default=None)
+        print(f"damping {damping:3d}, {integrator:12s}: largest stable timestep {largest * 1000:5.0f} ms")</code></pre>
+<pre class="output">damping   0, Euler       : largest stable timestep    31 ms
+damping   0, implicitfast: largest stable timestep    31 ms
+damping   0, RK4         : largest stable timestep    44 ms
+damping 200, Euler       : largest stable timestep   100 ms
+damping 200, implicitfast: largest stable timestep   100 ms
+damping 200, RK4         : largest stable timestep    15 ms</pre>
+<p>Without damping, semi-implicit Euler is stable up to 31 ms — matching the theoretical limit 2/ω = 2/63 s ≈ 32 ms —
+and RK4 up to 44 ms. With strong joint damping the picture flips: Euler and implicitfast treat joint damping implicitly
+and stay stable even at 100 ms (though a 100 ms step is far too coarse to be <em>accurate</em>), while RK4, which is
+explicit, becomes unstable above 15 ms. <code>set_mju_user_warning</code> replaces MuJoCo's printed warnings with a
+function of your own (here one that ignores them), which keeps the output readable when you deliberately run unstable
+cases.</p></details></div>
+</div>
+
+<p>Chapter 7 switches from tuning models to <em>building</em> them in code with MjSpec.</p>
+
+</article>
+</body>
+</html>

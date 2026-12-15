@@ -1,0 +1,514 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="13.4">
+<article class="lesson">
+
+<p>You have an environment. Now let an algorithm find the policy. In this lesson you will use
+<strong>Stable-Baselines3</strong> (SB3), a well-tested library of RL algorithms built on PyTorch, to train
+<strong>PPO</strong> — first on a built-in environment that learns in under a minute, then on your drone-hover
+environment from <a href="13-03-custom-env.html">lesson 13.3</a>, for real, on the CPU of a laptop. You will also see
+how much one environment-design decision (what action 0 means) changes the result.</p>
+
+<div class="callout note"><div class="callout-title">Note</div><p>The course venv already has
+<code>stable-baselines3</code> 2.9.2 and a CPU build of PyTorch. On a fresh machine:
+<code>pip install stable-baselines3</code>. Documentation:
+<a href="https://stable-baselines3.readthedocs.io/en/master/">stable-baselines3.readthedocs.io</a> — read its
+<a href="https://stable-baselines3.readthedocs.io/en/master/guide/rl_tips.html">RL Tips and Tricks</a> page before
+your course starts; it is short and excellent.</p></div>
+
+<h2>PPO in one paragraph</h2>
+
+<p>The policy is a small neural network that outputs, for each action, the mean of a Gaussian distribution (plus a
+learned standard deviation): during training, actions are <em>sampled</em>, which is how the policy explores. PPO
+repeats a simple cycle: (1) run the current policy in the environments for a while and record everything
+(a <em>rollout</em>); (2) use a second network, the <em>value function</em>, to estimate for each step whether things went
+better or worse than expected (the <em>advantage</em>); (3) nudge the policy to make better-than-expected actions more
+likely and worse ones less likely — but only a little, by <em>clipping</em> how far the policy may move in one update;
+(4) throw the data away and repeat. The clipping is what makes PPO stable and forgiving, which is why it is the default
+choice for robotics simulation. The original paper is Schulman et al.,
+<a href="https://arxiv.org/abs/1707.06347">"Proximal Policy Optimization Algorithms"</a> (2017); an RL course will
+derive it properly.</p>
+
+<h2>Step 1: a run that must work</h2>
+
+<p>Always start with an environment that is known to be learnable, to check your setup. InvertedPendulum-v5 gives +1
+per step while the pole is up, with a maximum return of 1000:</p>
+
+<pre data-file="examples/ch13/ppo_inverted_pendulum.py"><code class="language-python">"""Lesson 13.4: a first PPO run on a built-in env that learns in about a minute.
+
+InvertedPendulum-v5: reward +1 per step while the pole is up, episodes truncated at 1000 steps.
+"""
+import time
+from pathlib import Path
+
+import gymnasium as gym
+import torch
+from stable_baselines3 import PPO
+from stable_baselines3.common.evaluation import evaluate_policy
+from stable_baselines3.common.monitor import Monitor
+
+torch.set_num_threads(2)
+HERE = Path(__file__).resolve().parent
+
+env = Monitor(gym.make("InvertedPendulum-v5"))     # Monitor records true episode returns
+model = PPO("MlpPolicy", env, seed=0, device="cpu", verbose=0)
+
+mean, std = evaluate_policy(model, env, n_eval_episodes=10)
+print(f"before training : mean return {mean:7.1f} +- {std:.1f}")
+
+t0 = time.time()
+for chunk in range(3):
+    model.learn(total_timesteps=20_000, reset_num_timesteps=False)
+    mean, std = evaluate_policy(model, env, n_eval_episodes=10)
+    print(f"after {model.num_timesteps:6d} steps: mean return {mean:7.1f} +- {std:.1f}"
+          f"   ({time.time() - t0:.0f} s)")
+
+model.save(HERE / "ppo_inverted_pendulum")      # writes ppo_inverted_pendulum.zip
+loaded = PPO.load(HERE / "ppo_inverted_pendulum", device="cpu")
+obs, _ = env.reset(seed=123)
+action, _ = loaded.predict(obs, deterministic=True)
+print("loaded model, first action:", action)
+env.close()</code></pre>
+<pre class="output">before training : mean return    24.1 +- 6.1
+after  20480 steps: mean return   127.9 +- 6.2   (18 s)
+after  40960 steps: mean return  1000.0 +- 0.0   (37 s)
+after  61440 steps: mean return  1000.0 +- 0.0   (56 s)
+loaded model, first action: [0.01564644]</pre>
+
+<p>Three lines do the work: <code>PPO("MlpPolicy", env)</code> builds a policy (an MLP: two hidden layers of 64 units
+by default) and the algorithm; <code>model.learn(total_timesteps=...)</code> trains; <code>evaluate_policy</code> runs
+complete episodes with the <em>deterministic</em> policy (the Gaussian's mean, no sampling) and reports the mean return.
+After about 41 000 steps — 37 seconds — the pendulum is balanced for the full 1000 steps every time. The
+<code>Monitor</code> wrapper records true episode returns and lengths; SB3 warns if you evaluate without it.</p>
+
+<p><code>model.save(path)</code> writes a zip file with the network weights and hyperparameters;
+<code>PPO.load(path)</code> restores it, and <code>model.predict(obs, deterministic=True)</code> is how you use a policy
+anywhere — in an evaluation script, a viewer loop, or a ROS 2 node. Training is stochastic, so your exact numbers will
+differ a little.</p>
+
+<h2>Step 2: training the drone</h2>
+
+<p>The hover task is harder: 18 observations, 4 continuous actions, a policy that must learn a full flight
+controller. A serious training script adds five things to the three lines above:</p>
+
+<pre data-file="examples/ch13/train_drone_ppo.py"><code class="language-python"># check_site: skip   (trains for many minutes; evaluate the result with eval_drone_ppo.py)
+r"""Lesson 13.4: train PPO (Stable-Baselines3) on the drone-hover environment from 13.3.
+
+Usage (from the project root):
+    cd examples\ch13
+    ..\..\.venv\Scripts\python.exe train_drone_ppo.py --mode residual --steps 1200000 --n-envs 8
+"""
+import argparse
+import time
+from pathlib import Path
+
+import torch
+from stable_baselines3 import PPO
+from stable_baselines3.common.callbacks import BaseCallback, EvalCallback
+from stable_baselines3.common.env_util import make_vec_env
+from stable_baselines3.common.logger import configure
+from stable_baselines3.common.vec_env import SubprocVecEnv, VecNormalize
+
+from drone_hover_env import DroneHoverEnv
+
+HERE = Path(__file__).resolve().parent
+
+
+class SaveVecNormalize(BaseCallback):
+    """Called by EvalCallback on every new best model: save the matching normalization stats."""
+
+    def __init__(self, path):
+        super().__init__()
+        self.path = path
+
+    def _on_step(self):
+        self.model.get_vec_normalize_env().save(self.path)
+        return True
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--mode", choices=["absolute", "residual"], default="residual")
+    parser.add_argument("--steps", type=int, default=2_000_000)
+    parser.add_argument("--n-envs", type=int, default=4)    # the author used 8 on 16 threads
+    parser.add_argument("--seed", type=int, default=0)
+    args = parser.parse_args()
+    torch.set_num_threads(2)     # a small network trains fastest with few threads; leaves CPUs for the envs
+
+    run_dir = HERE / "runs" / f"hover_{args.mode}"
+    env_kwargs = {"action_mode": args.mode}
+
+    # n_envs copies of the env, each in its own process. make_vec_env also wraps each
+    # copy in a Monitor, which logs every episode's return and length to a CSV file.
+    venv = make_vec_env(DroneHoverEnv, n_envs=args.n_envs, seed=args.seed,
+                        env_kwargs=env_kwargs, vec_env_cls=SubprocVecEnv,
+                        monitor_dir=str(run_dir / "monitor"))
+    # Normalize observations and rewards with running mean/std (a big help for PPO).
+    venv = VecNormalize(venv, norm_obs=True, norm_reward=True, clip_obs=10.0)
+
+    # A separate env for evaluation. EvalCallback copies the training env's
+    # normalization statistics into it before every evaluation.
+    eval_env = make_vec_env(DroneHoverEnv, n_envs=1, seed=args.seed + 1000, env_kwargs=env_kwargs)
+    eval_env = VecNormalize(eval_env, norm_obs=True, norm_reward=False, training=False)
+    eval_cb = EvalCallback(eval_env, eval_freq=max(50_000 // args.n_envs, 1), n_eval_episodes=10,
+                           log_path=str(run_dir), best_model_save_path=str(run_dir),
+                           deterministic=True,
+                           callback_on_new_best=SaveVecNormalize(str(run_dir / "best_vecnormalize.pkl")))
+
+    model = PPO("MlpPolicy", venv, n_steps=1024, batch_size=256, n_epochs=10,
+                learning_rate=3e-4, gamma=0.99, gae_lambda=0.95, clip_range=0.2,
+                policy_kwargs={"net_arch": [128, 128]}, seed=args.seed, device="cpu",
+                verbose=1)
+    # Log to the terminal and to run_dir/progress.csv (+ TensorBoard if it is installed).
+    formats = ["stdout", "csv"]
+    try:
+        import tensorboard  # noqa: F401  (optional: pip install tensorboard)
+        formats.append("tensorboard")
+    except ImportError:
+        pass
+    model.set_logger(configure(str(run_dir), formats))
+    t0 = time.time()
+    model.learn(total_timesteps=args.steps, callback=eval_cb)
+    minutes = (time.time() - t0) / 60
+    model.save(run_dir / "final_model")
+    venv.save(str(run_dir / "vecnormalize.pkl"))     # save the normalization statistics too!
+    print(f"done: {model.num_timesteps} steps in {minutes:.1f} min "
+          f"({model.num_timesteps / (minutes * 60):.0f} steps/s)")
+    venv.close()
+    eval_env.close()
+
+
+if __name__ == "__main__":       # required: SubprocVecEnv starts new processes (Windows!)
+    main()</code></pre>
+
+<h3>1. Parallel environments</h3>
+<p><code>make_vec_env(..., n_envs=8, vec_env_cls=SubprocVecEnv)</code> (with <code>--n-envs 8</code>) creates 8 copies of the environment, each in
+its own process, stepped in parallel. PPO collects <code>n_steps = 1024</code> steps from each, so every update sees
+8 × 1024 = 8192 steps. Each copy is wrapped in a <code>Monitor</code> that writes episode returns to CSV files — the raw
+material for learning curves.</p>
+
+<div class="callout warning"><div class="callout-title">Warning</div><p>On Windows, <code>SubprocVecEnv</code> starts new
+Python processes that <em>import your script</em>. Without the <code>if __name__ == "__main__":</code> guard at the bottom,
+each child process would run the training code again and try to start its own children; Python stops this with a
+<code>RuntimeError</code> about "the bootstrapping phase". Put everything in <code>main()</code> and call it under the
+guard. (On Linux the default start method is different and the guard is not strictly needed, but keep it — your code
+stays portable.)</p></div>
+
+<h3>2. Normalization</h3>
+<p><code>VecNormalize</code> keeps a running mean and standard deviation of every observation component and of the
+returns, and feeds the network normalized values. Positions in metres, velocities in m/s and a rotation matrix live on
+different scales; normalization puts them all near ±1, which helps PPO a lot on continuous-control tasks. The price:
+the statistics are now <em>part of the policy</em>. They must be saved with it and loaded at evaluation time — the
+<code>SaveVecNormalize</code> callback saves them every time a new best model is saved.</p>
+
+<h3>3. Evaluation during training</h3>
+<p><code>EvalCallback</code> pauses every 50 000 steps, runs 10 deterministic episodes in a separate environment, logs
+the result to <code>evaluations.npz</code> and saves <code>best_model.zip</code> whenever the mean return improves. The
+training curve (stochastic actions) and the evaluation curve (deterministic actions) are different things; the
+deterministic one is what you will deploy.</p>
+
+<h3>4. Logging</h3>
+<p>The logger prints a table every iteration and writes <code>progress.csv</code>. If you
+<code>pip install tensorboard</code>, it also writes TensorBoard logs; view them with
+<code>tensorboard --logdir examples\ch13\runs</code> and open the address it prints in a browser.</p>
+
+<h3>5. Threads</h3>
+<p><code>torch.set_num_threads(2)</code> looks like a detail, but on this 16-thread laptop it mattered more than any
+hyperparameter. Running two trainings at once with PyTorch's default (all cores per process), each managed about
+600 steps/s, because the network updates and the 16 environment processes fought over the CPU. With 2 threads each,
+both ran at about 2000 steps/s. A small MLP does not benefit from many threads.</p>
+
+<h3>The hyperparameters that matter</h3>
+
+<table>
+<tr><th>Parameter</th><th>Value here</th><th>What it does</th></tr>
+<tr><td><code>n_envs × n_steps</code></td><td>8 × 1024</td><td>Data per update. More = smoother, slower updates. Episodes are 500 steps, so each env completes about two per rollout.</td></tr>
+<tr><td><code>batch_size</code>, <code>n_epochs</code></td><td>256, 10</td><td>How the rollout is reused: 10 passes in minibatches of 256.</td></tr>
+<tr><td><code>learning_rate</code></td><td>3e-4</td><td>The step size of the network updates; 3e-4 is the classic default.</td></tr>
+<tr><td><code>gamma</code></td><td>0.99</td><td>Discount: rewards ~100 steps (2 s) ahead still matter. For long tasks use 0.995–0.999.</td></tr>
+<tr><td><code>gae_lambda</code>, <code>clip_range</code></td><td>0.95, 0.2</td><td>Advantage smoothing and PPO's clipping. Rarely changed.</td></tr>
+<tr><td><code>net_arch</code></td><td>[128, 128]</td><td>Two hidden layers of 128 units, for both policy and value networks.</td></tr>
+<tr><td>Environment design</td><td>13.3</td><td>Observation, action mapping, reward, randomization. Usually matters <em>more</em> than all of the above.</td></tr>
+</table>
+
+<h2>Running it</h2>
+
+<p>Training runs for many minutes, so start it from a terminal (the first line of the file tells the course's checker
+script to skip it). The author ran both action modes from lesson 13.3 side by side, 1.2 million steps each:</p>
+
+<pre><code class="language-powershell">cd examples\ch13
+..\..\.venv\Scripts\python.exe train_drone_ppo.py --mode absolute --steps 1200000 --n-envs 8
+..\..\.venv\Scripts\python.exe train_drone_ppo.py --mode residual --steps 1200000 --n-envs 8</code></pre>
+
+<p>The script's default is <code>--n-envs 4</code>, which is kinder to a PC that is also doing other things (each
+environment process needs a CPU thread and a couple of hundred MB of RAM). With 4 environments, expect roughly half
+the steps per second; the number of steps needed to learn stays about the same.</p>
+
+<p>The end of the residual run's log looks like this:</p>
+<pre class="output">Eval num_timesteps=1200000, episode_reward=476.55 +/- 8.41
+Episode length: 500.00 +/- 0.00
+...
+---------------------------------
+| rollout/           |          |
+|    ep_len_mean     | 500      |
+|    ep_rew_mean     | 473      |
+| time/              |          |
+|    fps             | 2016     |
+|    iterations      | 147      |
+|    time_elapsed    | 597      |
+|    total_timesteps | 1204224  |
+---------------------------------
+done: 1204224 steps in 10.0 min (2011 steps/s)</pre>
+
+<p>Both runs took <strong>10.0 minutes</strong> of wall time, in parallel, at about 2000 environment steps per second
+each. Useful entries in the log: <code>ep_rew_mean</code> and <code>ep_len_mean</code> (training episodes: 500 means no
+crashes), <code>std</code> (the policy's exploration noise, which shrinks as it becomes confident: here from 1.0 to
+0.12), <code>explained_variance</code> (how well the value function predicts returns; close to 1 is good) and
+<code>approx_kl</code> / <code>clip_fraction</code> (how much the policy changes per update).</p>
+
+<h2>The results</h2>
+
+<p>Learning curves, from the Monitor CSV files and <code>evaluations.npz</code> (<code>plot_training.py</code>):</p>
+
+<figure><img src="../img/ch13/hover_learning_curves.png" alt="Two plots of episode return versus environment steps. Both action modes start near zero and rise steeply between 0.1 and 0.25 million steps; the residual mode rises earlier and plateaus near 475, the absolute mode plateaus near 445 to 460" width="640">
+<figcaption>Left: training episodes (smoothed over 200 episodes). Right: deterministic evaluations, mean ± std over 10 episodes.</figcaption></figure>
+
+<pre data-file="examples/ch13/plot_training.py"><code class="language-python">"""Lesson 13.4: plot learning curves of the two hover runs (absolute vs residual actions)."""
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+IMG = HERE.parents[1] / "site" / "img" / "ch13"
+
+
+def load_monitor(folder):
+    """Read all Monitor CSVs (columns r = return, l = length, t = wall time) into one curve."""
+    rows = np.vstack([np.loadtxt(f, delimiter=",", skiprows=2, ndmin=2)
+                      for f in sorted(Path(folder).glob("*.monitor.csv"))])
+    rows = rows[np.argsort(rows[:, 2])]               # sort all episodes by finishing time
+    return np.cumsum(rows[:, 1]), rows[:, 0]          # (env steps so far, episode return)
+
+
+fig, ax = plt.subplots(1, 2, figsize=(9, 3.8))
+for mode, color in [("absolute", "tab:orange"), ("residual", "tab:blue")]:
+    run_dir = HERE / "runs" / f"hover_{mode}"
+    # Training episodes, from the Monitor CSV files (stochastic policy, with exploration noise)
+    x, y = load_monitor(run_dir / "monitor")
+    window = 200
+    smooth = np.convolve(y, np.ones(window) / window, mode="valid")
+    ax[0].plot(x[window - 1:] / 1e6, smooth, color=color, label=mode)
+    # Periodic evaluations from EvalCallback (deterministic policy, 10 episodes each)
+    ev = np.load(run_dir / "evaluations.npz")
+    mean, std = ev["results"].mean(axis=1), ev["results"].std(axis=1)
+    ax[1].plot(ev["timesteps"] / 1e6, mean, color=color, label=mode)
+    ax[1].fill_between(ev["timesteps"] / 1e6, mean - std, mean + std, color=color, alpha=0.2)
+    print(f"{mode:8s}: first eval {mean[0]:6.1f}, best eval {mean.max():6.1f} "
+          f"at {ev['timesteps'][mean.argmax()]:,} steps, last eval {mean[-1]:6.1f}")
+
+ax[0].set_title("training episodes (smoothed)")
+ax[1].set_title("evaluation (deterministic, 10 episodes)")
+for a in ax:
+    a.set_xlabel("environment steps [millions]")
+    a.set_ylabel("episode return")
+    a.grid(alpha=0.3)
+    a.legend(title="action mode")
+fig.tight_layout()
+fig.savefig(IMG / "hover_learning_curves.png", dpi=110)
+print("saved hover_learning_curves.png")</code></pre>
+<pre class="output">absolute: first eval   -3.4, best eval  463.1 at 1,150,000 steps, last eval  462.4
+residual: first eval   14.5, best eval  477.6 at 500,000 steps, last eval  476.5</pre>
+
+<p>The returns tell you that learning happened; they don't tell you whether the drone hovers. For that, evaluate the
+best model on 20 fresh random episodes, compare it with a baseline — constant hover thrust, no feedback — and watch a
+video:</p>
+
+<pre data-file="examples/ch13/eval_drone_ppo.py"><code class="language-python">"""Lesson 13.4: evaluate a trained hover policy (from train_drone_ppo.py) and record a video.
+
+Usage: .venv\\Scripts\\python.exe examples\\ch13\\eval_drone_ppo.py [--mode residual|absolute]
+"""
+import argparse
+from pathlib import Path
+
+import imageio.v2 as imageio
+import numpy as np
+from stable_baselines3 import PPO
+from stable_baselines3.common.vec_env import DummyVecEnv, VecNormalize
+
+from drone_hover_env import DroneHoverEnv
+
+HERE = Path(__file__).resolve().parent
+IMG = HERE.parents[1] / "site" / "img" / "ch13"
+
+
+def run_episode(env, policy, seed, frames=None):
+    obs, _ = env.reset(seed=seed)
+    dists = []
+    while True:
+        obs, reward, terminated, truncated, info = env.step(policy(obs))
+        dists.append(info["dist"])
+        if frames is not None and env.steps % 2 == 0:       # 25 fps video
+            frames.append(env.render())
+        if terminated or truncated:
+            return np.array(dists), terminated
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--mode", choices=["absolute", "residual"], default="residual")
+    parser.add_argument("--episodes", type=int, default=20)
+    args = parser.parse_args()
+    run_dir = HERE / "runs" / f"hover_{args.mode}"
+
+    env = DroneHoverEnv(action_mode=args.mode, render_mode="rgb_array", width=480, height=352)
+    model = PPO.load(run_dir / "best_model", device="cpu")
+    # Load the observation-normalization statistics saved together with the best model.
+    vecnorm = VecNormalize.load(str(run_dir / "best_vecnormalize.pkl"),
+                                DummyVecEnv([lambda: DroneHoverEnv(action_mode=args.mode)]))
+    vecnorm.training = False
+
+    def ppo_policy(obs):
+        action, _ = model.predict(vecnorm.normalize_obs(obs), deterministic=True)
+        return action
+
+    hover = np.zeros(4) if args.mode == "residual" else np.full(4, 2 * 3.2496 / 13 - 1)
+
+    def constant_hover_policy(obs):                       # baseline: hover thrust, no feedback
+        return hover
+
+    for name, policy in [("PPO policy", ppo_policy), ("constant hover thrust", constant_hover_policy)]:
+        finals, crashes, lengths = [], 0, []
+        for ep in range(args.episodes):
+            dists, terminated = run_episode(env, policy, seed=10_000 + ep)
+            crashes += terminated
+            lengths.append(len(dists))
+            finals.append(dists[-50:].mean())                  # mean distance, last second
+        print(f"{name:22s}: failures {crashes}/{args.episodes}, mean length {np.mean(lengths):5.0f}"
+              f" steps, distance in last second {np.median(finals):.3f} m (median), "
+              f"{np.max(finals):.3f} m (worst)")
+
+    frames = []
+    for ep in range(3):                                       # video: 3 episodes
+        run_episode(env, ppo_policy, seed=20_000 + ep, frames=frames)
+    imageio.mimsave(IMG / f"hover_{args.mode}.mp4", frames, fps=25, quality=5)
+    print(f"saved hover_{args.mode}.mp4 ({len(frames)} frames)")
+    env.close()
+
+
+if __name__ == "__main__":
+    main()</code></pre>
+<pre class="output">&gt; eval_drone_ppo.py --mode residual
+PPO policy            : failures 0/20, mean length   500 steps, distance in last second 0.005 m (median), 0.008 m (worst)
+constant hover thrust : failures 20/20, mean length    70 steps, distance in last second 1.040 m (median), 1.286 m (worst)
+saved hover_residual.mp4 (750 frames)
+
+&gt; eval_drone_ppo.py --mode absolute
+PPO policy            : failures 0/20, mean length   500 steps, distance in last second 0.023 m (median), 0.027 m (worst)
+constant hover thrust : failures 20/20, mean length    70 steps, distance in last second 1.040 m (median), 1.286 m (worst)
+saved hover_absolute.mp4 (750 frames)</pre>
+
+<p>Note how the evaluation script uses the policy: it loads the saved statistics into a <code>VecNormalize</code>
+object, normalizes each raw observation with <code>vecnorm.normalize_obs(obs)</code>, and calls
+<code>model.predict(..., deterministic=True)</code>. The environment itself stays the plain, un-normalized
+<code>DroneHoverEnv</code>.</p>
+
+<table>
+<tr><th></th><th>absolute actions</th><th>residual actions</th></tr>
+<tr><td>First evaluation above 400</td><td>250 000 steps</td><td>150 000 steps</td></tr>
+<tr><td>Best evaluation return</td><td>463.1</td><td>477.6</td></tr>
+<tr><td>Failures in 20 test episodes</td><td>0</td><td>0</td></tr>
+<tr><td>Hover error in the last second (median)</td><td>2.3 cm</td><td>0.5 cm</td></tr>
+</table>
+
+<video controls width="480" style="max-width:100%" src="../img/ch13/hover_residual.mp4"></video>
+<p><em>Video: the residual-action policy, three random starts (3 × 10 s, played at real time). Each episode starts
+up to 0.5 m away, tilted, with a random mass; the drone flies to the red marker and parks on it.</em></p>
+
+<p>Both runs learned to hover — the honest summary is: <strong>yes, in 10 minutes on a laptop CPU, PPO learned a
+working hover controller for the X2 in simulation</strong>, and the constant-thrust baseline (which tips over and flies
+out of bounds within 1.4 s every time) shows that the policy really uses feedback. The residual action mapping got there
+sooner (150 000 instead of 250 000 steps to pass a return of 400) and hovers about four times more precisely. Nothing about the algorithm changed — only what
+"action = 0" means. When an untrained policy starts near "hover" instead of "double thrust", it spends its early
+training learning to correct, instead of first learning not to shoot into the sky.</p>
+
+<video controls width="480" style="max-width:100%" src="../img/ch13/hover_absolute.mp4"></video>
+<p><em>Video: the absolute-action policy. It also reaches the target, but settles a couple of centimetres off.</em></p>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div><p>In robotics RL, the environment design
+— action parametrization, observation, reward, randomization — usually matters more than the choice of algorithm or
+its hyperparameters. When training goes badly, look at the environment first.</p></div>
+
+<h2>What this policy can't do (yet)</h2>
+
+<p>Before you get excited about flying this on a real X2: the simulation is idealized. The policy sees perfect state,
+the motors respond instantly, there's no sensor noise, no latency, no battery sag, no wind, and the target is always
+the same point. Policies that exploit such perfection fail on hardware — the <strong>sim-to-real gap</strong>. The usual
+next steps, each a few lines in <code>drone_hover_env.py</code>:</p>
+<ul>
+<li>add noise to observations and randomize motor strength (quiz in 13.3), wind and pushes;</li>
+<li>model motor lag (filter the action before writing <code>data.ctrl</code>) and a one-step action delay;</li>
+<li>penalize action changes (smoothness), which real motors appreciate;</li>
+<li>randomize the target, and put the target in the observation, to get a general position controller;</li>
+<li>if training then struggles: more steps (several million is normal), larger <code>n_envs</code>, or a curriculum
+(start easy, increase randomization over time).</li>
+</ul>
+
+<div class="callout best-practice"><div class="callout-title">Best practice</div><p>Save everything needed to
+reproduce and deploy a policy together: the model zip, the normalization statistics, the exact environment code (a git
+commit) and the command line. Six weeks from now, "best_model.zip" alone will be a mystery.</p></div>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div><p>Compare with your hand-written cascaded
+controller from <a href="11-05-position-waypoints.html">lesson 11.5</a>: that took understanding and tuning; this took
+a reward function and 10 minutes of compute — but you can analyse and trust the PID, while the network is a black box
+that was only tested on the situations its training covered. Real drone-RL work (e.g. the champion-level racing
+policies of Kaufmann et al., Nature 2023) spends most of its effort on the sim-to-real list above.</p></div>
+
+<div class="callout ros2"><div class="callout-title">Looking ahead to ROS 2</div>
+<p>Deploying the policy means re-creating <code>_get_obs()</code> from ROS 2 messages and running
+<code>model.predict</code> in a timer callback at the training rate (50 Hz). <code>examples/ch13/ros2_policy_node.py</code>
+is a sketch of such a node (not executed by the author: it needs Ubuntu with ROS 2 Jazzy, and the topic names are
+placeholders). Two details in it are typical deployment bugs: <code>nav_msgs/Odometry</code> gives velocity in the
+<em>body</em> frame while our environment used the world frame, and SciPy's quaternions are <code>[x, y, z, w]</code>
+while MuJoCo's are <code>[w, x, y, z]</code>. Every such mismatch silently feeds the policy observations it has
+never seen. <a href="14-03-bridge-node.html">Lesson 14.3</a> builds a real MuJoCo ↔ ROS 2 bridge node you can test this
+against.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>A friend evaluates the trained drone policy with
+<code>model.predict(obs)</code> on raw observations from <code>DroneHoverEnv</code>, and the drone crashes every time,
+although training curves looked great. Name the two most likely mistakes.</p>
+<details class="solution"><summary>Show Solution</summary><p>(1) The observations are not normalized with the
+<code>VecNormalize</code> statistics saved during training, so the network sees inputs on completely different
+scales. (2) <code>deterministic</code> defaults to <code>False</code> in <code>predict</code>, so actions are sampled with
+exploration noise. Also check that the env uses the same <code>action_mode</code> as in training.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>With <code>n_envs = 8</code> and <code>n_steps = 1024</code>,
+how many PPO updates (iterations) does a 1.2-million-step run perform, and how many gradient steps is that with
+<code>batch_size = 256</code> and <code>n_epochs = 10</code>?</p>
+<details class="solution"><summary>Show Solution</summary><p>8192 steps per iteration, so 1 200 000 / 8192 ≈ 147
+iterations (the log shows 147; SB3 finishes the last full rollout, hence 1 204 224 steps). Each iteration does
+10 epochs × 8192/256 = 320 gradient steps, so about 47 000 gradient steps in total (the log's <code>n_updates</code>
+counts epochs: 1460 = 146 × 10 at the last printed update).</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>Why does the residual action mapping learn faster than the
+absolute one?</p>
+<details class="solution"><summary>Show Solution</summary><p>An untrained PPO policy outputs actions around 0 with a
+large spread. In residual mode, 0 means exact hover thrust, so early episodes already roughly hover and the policy
+only has to learn corrections. In absolute mode, 0 means twice the hover thrust: early episodes shoot upward out of
+bounds, and the policy first has to discover the hover point (−0.5) before it can learn anything about
+stabilization.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

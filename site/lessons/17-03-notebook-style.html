@@ -1,0 +1,715 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="17.3">
+<article class="lesson">
+
+<p>DeepMind's MuJoCo tutorial notebooks never open a window. They step the simulation in a cell, render a picture or a
+short video with <code>mujoco.Renderer</code>, and show it right under the code with <code>mediapy</code>. That style
+works everywhere: in Jupyter, in Colab, over SSH on a server with no screen, and in automated tests. It also gives you
+exactly the frames you ask for, which a screen recording never does.</p>
+
+<p>Lessons <a href="04-06-offscreen-renderer.html">4.6</a>–<a href="04-08-depth-segmentation.html">4.8</a> covered
+the basics: <code>Renderer(model, height, width)</code>, <code>update_scene</code> + <code>render</code>, videos at a
+fixed frame rate, depth and segmentation. This lesson builds the toolbox you reach for after that: a reusable helper,
+camera grids, scene options, smooth camera moves, colour maps for depth and segmentation, a real notebook, headless
+Linux and CI, and the one performance rule that matters.</p>
+
+<h2>A reusable render helper</h2>
+
+<p>After a few notebooks you notice that you write the same five lines again and again, and that switching a renderer
+into depth mode and forgetting to switch it back is an easy way to get a confusing error ten cells later. A small class
+fixes both:</p>
+
+<pre data-file="examples/ch17/nbrender.py"><code class="language-python">"""nbrender.py - notebook-style rendering helpers for lesson 17.3 (no window needed).
+
+    from nbrender import Shots, label
+    with Shots(model, height=240, width=320) as shots:
+        img = shots.rgb(data, camera="fpv")
+        tile = shots.grid(data, ["fpv", "down", "chase", "side"], cols=2)
+"""
+import mujoco
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+
+
+def label(img, text):
+    """Return a copy of an RGB image with a small dark caption box in the top-left corner."""
+    pil = Image.fromarray(img)
+    draw = ImageDraw.Draw(pil)
+    font = ImageFont.load_default(size=max(12, img.shape[0] // 16))
+    box = draw.textbbox((8, 6), text, font=font)
+    draw.rectangle((box[0] - 4, box[1] - 3, box[2] + 4, box[3] + 3), fill=(20, 20, 20))
+    draw.text((8, 6), text, fill=(255, 255, 255), font=font)
+    return np.asarray(pil)
+
+
+class Shots:
+    """One mujoco.Renderer, reused for every picture: colour, depth, segmentation, grids."""
+
+    def __init__(self, model, height=240, width=320):
+        self.model = model
+        self.renderer = mujoco.Renderer(model, height=height, width=width)
+
+    def rgb(self, data, camera=-1, option=None):
+        """Colour image (H, W, 3) uint8 from a camera name/id or an MjvCamera."""
+        self.renderer.update_scene(data, camera=camera, scene_option=option)
+        return self.renderer.render()
+
+    def depth(self, data, camera=-1, option=None):
+        """Depth image (H, W) float32, metres along the camera's view axis."""
+        self.renderer.enable_depth_rendering()
+        try:
+            return self.rgb(data, camera, option)
+        finally:
+            self.renderer.disable_depth_rendering()   # back to colour, even after an error
+
+    def segmentation(self, data, camera=-1, option=None):
+        """(H, W, 2) int32: [:, :, 0] = object id, [:, :, 1] = object type (-1 = background)."""
+        self.renderer.enable_segmentation_rendering()
+        try:
+            return self.rgb(data, camera, option)
+        finally:
+            self.renderer.disable_segmentation_rendering()
+
+    def grid(self, data, cameras, cols=2, option=None):
+        """Several cameras side by side in ONE image, each tile labelled with its camera name."""
+        tiles = [label(self.rgb(data, cam, option), str(cam)) for cam in cameras]
+        tiles += [np.zeros_like(tiles[0])] * (-len(tiles) % cols)          # pad the last row
+        rows = [np.hstack(tiles[i:i + cols]) for i in range(0, len(tiles), cols)]
+        return np.vstack(rows)
+
+    def close(self):
+        self.renderer.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()</code></pre>
+
+<ul>
+<li><strong>One Renderer inside.</strong> Every method reuses the same <code>mujoco.Renderer</code>, so its OpenGL
+context is created once (the last section shows why that matters).</li>
+<li><strong><code>try</code>/<code>finally</code></strong> switches depth or segmentation mode off again even if
+rendering raised an error, so the next <code>rgb()</code> really returns colours.</li>
+<li><strong><code>__enter__</code>/<code>__exit__</code></strong> make <code>Shots</code> a context manager, like
+<code>Renderer</code> itself: <code>with Shots(model) as shots:</code> closes the renderer at the end of the block.</li>
+<li><strong><code>label()</code></strong> uses Pillow to draw a caption box; that is all a figure in a notebook usually
+needs.</li>
+<li><strong>The camera argument</strong> is passed straight to <code>update_scene</code>, so it can be a camera name
+from the XML, a camera id, <code>-1</code> for the default free camera, or an <code>MjvCamera</code>.</li>
+</ul>
+
+<h2>Several cameras in one frame</h2>
+
+<p>A drone has an FPV camera, a downward camera and usually one or two external views. Looking at them side by side, at
+the same instant, is much more useful than four separate images:</p>
+
+<pre data-file="examples/ch17/camera_grid.py"><code class="language-python">"""Four cameras of the flying drone side by side in one picture. Writes site/img/ch17/camera_grid.png."""
+import time
+
+import mediapy
+
+import dronescene as ds
+from nbrender import Shots
+
+model, data = ds.load_world()
+pilot = ds.Autopilot(model)
+while data.time &lt; 7.0:                         # fly a bit so the drone is banking through the eight
+    pilot.step(model, data)
+
+with Shots(model, height=240, width=320) as shots:
+    t0 = time.perf_counter()
+    grid = shots.grid(data, ["fpv", "down", "chase", "side"], cols=2)
+    ms = 1000 * (time.perf_counter() - t0)
+
+print(f"t = {data.time:.2f} s, drone at {data.body('quad').xpos.round(2)}")
+print(f"grid {grid.shape} {grid.dtype}, 4 renders in {ms:.0f} ms")
+mediapy.write_image(ds.IMG / "camera_grid.png", grid)</code></pre>
+
+<pre class="output">t = 7.00 s, drone at [-1.51  1.32  1.35]
+grid (480, 640, 3) uint8, 4 renders in 10 ms</pre>
+
+<figure><img src="../img/ch17/camera_grid.png" alt="Two by two grid: the drone's forward camera with its own propellers at the top edge, the downward camera showing the drone's shadow on the floor, a chase view from behind the drone between a red and a yellow pillar, and the side camera" width="640">
+<figcaption>Four cameras at t = 7&nbsp;s in one 640×480 image.</figcaption></figure>
+
+<p><code>grid</code> renders each camera into the same buffer one after another and stacks the tiles with
+<code>np.hstack</code> and <code>np.vstack</code>: all four images in 10&nbsp;ms. Because every tile has the
+renderer's size, the grid always fits together; if you want different sizes per camera, use two
+<code>Shots</code> objects. Notice the brown arcs at the top of the FPV tile: the drone's own propellers. Hiding
+geom group 1, as below, removes them.</p>
+
+<h2>scene_option: what MjvOption can show</h2>
+
+<p><code>update_scene(..., scene_option=opt)</code> takes the same <code>MjvOption</code> as the viewer's
+<code>viewer.opt</code>. For debugging a drone on the ground the useful ones are contacts, transparency, frames and the
+inertia box:</p>
+
+<pre data-file="examples/ch17/scene_options.py"><code class="language-python">"""MjvOption as scene_option: contacts, forces, transparency, frames and inertia on the landed drone.
+
+Writes site/img/ch17/scene_options.png.
+"""
+import mediapy
+import mujoco
+import numpy as np
+
+import dronescene as ds
+from nbrender import Shots, label
+
+VIS = mujoco.mjtVisFlag
+model, data = ds.load_world()
+mujoco.mj_resetData(model, data)                 # qpos0: the drone standing on its legs
+for _ in range(500):                             # motors off, let it settle for 1 s
+    mujoco.mj_step(model, data)
+model.vis.map.force = 0.1                        # longer force arrows (default 0.005)
+scale = model.vis.scale                          # sizes are multiples of model.stat.meansize
+scale.framelength, scale.framewidth, scale.forcewidth, scale.com = 0.35, 0.02, 0.02, 0.1
+
+cam = mujoco.MjvCamera()                         # a free camera close to the drone
+cam.lookat[:] = data.body("quad").xpos
+cam.distance, cam.azimuth, cam.elevation = 0.8, 150.0, -25.0
+
+contacts = mujoco.MjvOption()
+contacts.flags[VIS.mjVIS_CONTACTPOINT] = contacts.flags[VIS.mjVIS_CONTACTFORCE] = True
+contacts.flags[VIS.mjVIS_TRANSPARENT] = True     # see the contacts through the body
+frames = mujoco.MjvOption()
+frames.frame = mujoco.mjtFrame.mjFRAME_SITE      # x/y/z axes of every visible site...
+frames.sitegroup[5] = True                       # ...and our sites live in group 5
+frames.label = mujoco.mjtLabel.mjLABEL_SITE
+inertia = mujoco.MjvOption()
+inertia.flags[VIS.mjVIS_INERTIA] = inertia.flags[VIS.mjVIS_COM] = True
+inertia.geomgroup[1] = False                     # hide the propeller discs
+
+with Shots(model, height=300, width=400) as shots:
+    tiles = [label(shots.rgb(data, cam, opt), name) for name, opt in
+             [("defaults", None), ("contacts + forces, transparent", contacts),
+              ("site frames + labels", frames), ("inertia box + centre of mass", inertia)]]
+f6, normal = np.zeros(6), 0.0
+for i in range(data.ncon):                       # normal force of each contact (lesson 5.x style)
+    mujoco.mj_contactForce(model, data, i, f6)
+    normal += f6[0]
+print(f"{data.ncon} contacts, total normal force {normal:.2f} N, "
+      f"weight {ds.ql.total_mass(model) * 9.81:.2f} N")
+mediapy.write_image(ds.IMG / "scene_options.png", np.vstack([np.hstack(tiles[:2]), np.hstack(tiles[2:])]))</code></pre>
+
+<pre class="output">4 contacts, total normal force 8.97 N, weight 8.97 N</pre>
+
+<figure><img src="../img/ch17/scene_options.png" alt="Four close-ups of the landed drone on the orange pad: plain; see-through with four white force arrows pointing up from the feet; with x, y, z axes and names on the rotor, imu and range sites; and with a red translucent inertia box around the body" width="640">
+<figcaption>The same moment with four different <code>MjvOption</code>s.</figcaption></figure>
+
+<ul>
+<li><code>mj_resetData</code> puts the drone at <code>qpos0</code>, standing on its legs. With motors off it settles
+in one second, and the printed check confirms the contacts carry exactly the weight, 8.97&nbsp;N.</li>
+<li>Decoration sizes are <em>model</em> settings in multiples of <code>model.stat.meansize</code> (0.29&nbsp;m here),
+so the defaults are far too big for a drone about 40&nbsp;cm across in a large world. Shrinking <code>framelength</code>,
+<code>framewidth</code>, <code>forcewidth</code> and <code>com</code> fixed that; <code>map.force</code> sets how many
+metres an arrow is per newton.</li>
+<li><code>sitegroup[5] = True</code> is needed because <code>quadrotor.xml</code> keeps its sites in group 5.</li>
+<li>The inertia box is the box with the same mass and inertia as the drone. If you add a payload in the wrong place,
+this box moves or tilts before you see anything in the flight.</li>
+</ul>
+
+<h2>Free cameras for a smooth fly-around</h2>
+
+<p>An <code>MjvCamera</code> is free by default: you set <code>lookat</code>, <code>distance</code>,
+<code>azimuth</code> and <code>elevation</code> yourself for every frame. The trick to a fly-around that looks filmed
+rather than computed is <em>easing</em>: start and end slowly.</p>
+
+<pre data-file="examples/ch17/flyaround.py"><code class="language-python">"""A smooth fly-around of the hovering drone with a free MjvCamera. Writes site/img/ch17/flyaround.mp4."""
+import shutil
+
+import imageio_ffmpeg
+import mediapy
+import mujoco
+import numpy as np
+
+import dronescene as ds
+from nbrender import Shots
+
+FPS, SECONDS = 30, 6.0
+
+
+def smooth(s):
+    """0 -&gt; 1 with zero speed at both ends (smoothstep), so the camera eases in and out."""
+    s = np.clip(s, 0.0, 1.0)
+    return s * s * (3 - 2 * s)
+
+
+model, data = ds.load_world()
+ctrl = ds.ql.FlightController(model, dt=0.004)
+cam = mujoco.MjvCamera()                         # type is mjCAMERA_FREE by default
+frames = []
+with Shots(model, height=360, width=640) as shots:
+    for i in range(round(FPS * SECONDS)):
+        while data.time &lt; i / FPS:               # hover at 1.5 m between frames
+            data.ctrl[:] = ctrl.update(ds.ql.read_state(data), [0, 0, 1.5])
+            mujoco.mj_step(model, data, 2)
+        s = smooth(i / (FPS * SECONDS - 1))      # 0 -&gt; 1 over the clip
+        cam.lookat[:] = data.body("quad").xpos
+        cam.azimuth = -150 + 300 * s                          # most of a circle
+        cam.elevation = -10 - 25 * np.sin(np.pi * s)          # rise to -35 deg and back
+        cam.distance = 2.5 - 1.3 * np.sin(np.pi * s)          # move in to 1.2 m and out again
+        frames.append(shots.rgb(data, cam))
+
+if shutil.which("ffmpeg") is None:
+    mediapy.set_ffmpeg(imageio_ffmpeg.get_ffmpeg_exe())
+mediapy.write_video(ds.IMG / "flyaround.mp4", frames, fps=FPS, codec="h264", crf=28)
+mediapy.write_image(ds.IMG / "flyaround_poster.jpg", frames[len(frames) // 2])
+print(f"{len(frames)} frames, {(ds.IMG / 'flyaround.mp4').stat().st_size / 1e6:.2f} MB")</code></pre>
+
+<pre class="output">180 frames, 0.33 MB</pre>
+
+<video controls src="../img/ch17/flyaround.mp4" poster="../img/ch17/flyaround_poster.jpg" width="640"></video>
+
+<p><code>smooth(s)</code> is the "smoothstep" curve <code>3s² − 2s³</code>: it goes from 0 to 1 like
+<code>s</code>, but its slope is zero at both ends, so the camera accelerates out of the first frame and settles into
+the last one. Azimuth follows <code>smooth</code>; elevation and distance follow <code>sin(πs)</code>, which goes
+0&nbsp;→&nbsp;1&nbsp;→&nbsp;0, so the camera rises and moves in during the middle of the clip and comes back for the
+end. Two more details: the physics loop keeps the drone hovering <em>between</em> frames (the video is 30&nbsp;fps, the
+controller 250&nbsp;Hz), and <code>lookat</code> follows the drone, so small hover motions do not shake the
+picture. The MP4 is H.264 with <code>crf=28</code> (higher = smaller file): 0.33&nbsp;MB for 6&nbsp;s.</p>
+
+<h2>Depth to a colour map</h2>
+
+<p>Lesson 4.8 showed depth with <code>plt.imshow</code> and a colour bar. For videos and for images you compare
+across runs, you want two things <code>imshow</code> does not give you by default: a <strong>fixed range</strong> (so
+the same colour means the same distance in every frame) and a plain RGB array you can stack, label and save.</p>
+
+<pre data-file="examples/ch17/depth_colormap.py"><code class="language-python">"""Depth (metres) -&gt; colour picture, with a FIXED range so every frame of a video uses the same colours.
+
+Writes site/img/ch17/depth_colormap.png: colour | linear depth | inverse depth.
+"""
+import matplotlib
+import mediapy
+import mujoco
+import numpy as np
+
+import dronescene as ds
+from nbrender import Shots, label
+
+TURBO = (matplotlib.colormaps["turbo"](np.linspace(0, 1, 256))[:, :3] * 255).astype(np.uint8)
+
+
+def depth_to_rgb(depth, near=1.0, far=10.0, inverse=False):
+    """Map depth to a 256-colour lookup table. Beyond `far` (e.g. sky) becomes black."""
+    d = np.clip(depth, near, far)
+    if inverse:                        # 1/d spends more colours on close things
+        x = (1 / d - 1 / far) / (1 / near - 1 / far)
+    else:
+        x = (far - d) / (far - near)   # near = 1 (red), far = 0 (blue)
+    img = TURBO[(x * 255).astype(np.uint8)]
+    img[depth &gt;= far] = 0
+    return img
+
+
+model, data = ds.load_world()
+pilot = ds.Autopilot(model)
+while data.time &lt; 7.0:
+    pilot.step(model, data)
+
+no_ray = mujoco.MjvOption()
+no_ray.flags[mujoco.mjtVisFlag.mjVIS_RANGEFINDER] = False   # decorations show up in depth too!
+with Shots(model, height=240, width=320) as shots:
+    rgb = shots.rgb(data, "chase")
+    depth = shots.depth(data, "chase", no_ray)
+print(f"depth: {depth.dtype}, min {depth.min():.2f} m, max {depth.max():.1f} m, "
+      f"{(depth &gt;= 10).mean():.0%} of pixels farther than 10 m")
+row = np.hstack([label(rgb, "colour"), label(depth_to_rgb(depth), "depth 1-10 m"),
+                 label(depth_to_rgb(depth, inverse=True), "inverse depth")])
+mediapy.write_image(ds.IMG / "depth_colormap.png", row)</code></pre>
+
+<pre class="output">depth: float32, min 1.25 m, max 586.6 m, 24% of pixels farther than 10 m</pre>
+
+<figure><img src="../img/ch17/depth_colormap.png" alt="Three images of the drone from behind: colour; a rainbow depth map where the drone is dark red, near floor orange, far floor blue and the sky black; and an inverse-depth map where the drone stands out in yellow against blue floor" width="900">
+<figcaption>Colour, depth 1–10&nbsp;m, and inverse depth. The sky (586&nbsp;m, the far plane) is black.</figcaption></figure>
+
+<ul>
+<li><code>TURBO</code> is a 256×3 lookup table built once from Matplotlib's <code>turbo</code> colour map. Indexing it
+with an array of integers, <code>TURBO[index_image]</code>, colours a whole image in one NumPy operation, which is fast
+enough for every video frame.</li>
+<li>Depth beyond <code>far</code> is set to black: here that is the sky, whose depth is the far clipping plane, 586.6&nbsp;m.
+24&nbsp;% of the pixels are sky or floor beyond 10&nbsp;m.</li>
+<li><strong>Inverse depth</strong> (1/d) spends most colours on nearby things. Drone perception networks often use it:
+a 10&nbsp;cm error matters at 1&nbsp;m and does not at 50&nbsp;m.</li>
+<li>The first version drew the rangefinder's yellow ray into the depth image as a thin line. Decorations are real
+geometry for the renderer; switch off what you do not want measured (<code>mjVIS_RANGEFINDER</code> here).</li>
+</ul>
+
+<h2>Segmentation to colours</h2>
+
+<p>The segmentation image tells you, per pixel, which <em>geom</em> is visible. For perception you usually want
+<em>objects</em>: the drone, the floor, each pillar. The model knows which body each geom belongs to,
+<code>model.geom_bodyid</code>, and one array lookup converts the whole image:</p>
+
+<pre data-file="examples/ch17/segmentation_colors.py"><code class="language-python">"""Segmentation -&gt; colours you choose: one stable colour per BODY, plus an overlay on the photo.
+
+Writes site/img/ch17/segmentation_colors.png and prints what fills the picture.
+"""
+import matplotlib
+import mediapy
+import mujoco
+import numpy as np
+
+import dronescene as ds
+from nbrender import Shots, label
+
+model, data = ds.load_world()
+pilot = ds.Autopilot(model)
+while data.time &lt; 7.0:
+    pilot.step(model, data)
+
+no_ray = mujoco.MjvOption()
+no_ray.flags[mujoco.mjtVisFlag.mjVIS_RANGEFINDER] = False
+with Shots(model, height=240, width=320) as shots:
+    rgb = shots.rgb(data, "chase")
+    seg = shots.segmentation(data, "chase", no_ray)
+ids, types = seg[:, :, 0], seg[:, :, 1]
+
+# Every pixel that shows a geom gets the id of the geom's BODY, so the whole drone is one object.
+is_geom = types == mujoco.mjtObj.mjOBJ_GEOM
+body = np.where(is_geom, model.geom_bodyid[np.where(is_geom, ids, 0)], -1)
+# The world body (id 0) holds floor, pad and pillars: give those their own geom-based colour.
+key = np.where(body == 0, 1000 + ids, body)
+key[~is_geom] = -1
+
+TAB10 = (matplotlib.colormaps["tab10"].colors * np.array(255)).astype(np.uint8)
+palette = {k: TAB10[i % 10] for i, k in enumerate(np.unique(key)) if k &gt;= 0}   # same order every run
+palette[1000 + model.geom("floor").id] = np.array([90, 90, 90])               # floor: plain grey
+palette[model.body("quad").id] = np.array([0, 230, 255])                     # drone: bright cyan
+colours = np.zeros_like(rgb)
+for k, c in palette.items():
+    colours[key == k] = c
+overlay = np.where((key == model.body("quad").id)[..., None],
+                   (0.5 * rgb + 0.5 * colours).astype(np.uint8), rgb)
+
+for k in sorted(palette):
+    name = model.body(k).name if k &lt; 1000 else model.geom(k - 1000).name or f"geom {k - 1000}"
+    print(f"{name:10s} {np.mean(key == k):6.1%} of the image")
+print(f"{'(sky)':10s} {np.mean(key == -1):6.1%}")
+mediapy.write_image(ds.IMG / "segmentation_colors.png",
+                    np.hstack([label(rgb, "colour"), label(colours, "one colour per body"),
+                               label(overlay, "drone mask on photo")]))</code></pre>
+
+<pre class="output">quad         2.1% of the image
+floor       80.0% of the image
+pad          1.2% of the image
+pillar0      8.9% of the image
+pillar1      0.0% of the image
+pillar2      1.7% of the image
+(sky)        6.2%</pre>
+
+<figure><img src="../img/ch17/segmentation_colors.png" alt="Colour image of the drone; the same view with the floor grey, the drone cyan, pillars purple and pink, the pad red and the sky black; and the colour image with only the drone tinted cyan" width="900">
+<figcaption>One colour per object, and the drone mask blended onto the photo.</figcaption></figure>
+
+<ul>
+<li><code>seg[:, :, 0]</code> is the object id and <code>seg[:, :, 1]</code> its type; only pixels whose type is
+<code>mjOBJ_GEOM</code> are geoms (the sky is −1). <code>model.geom_bodyid[ids]</code> then replaces every geom id
+by its body id: the drone's 22 geoms (hub, arms, motors, props, legs…) become one object.</li>
+<li>The floor, pad and pillars all belong to the world body (id 0), so those keep a per-geom key
+(<code>1000 + geom id</code>) to stay separate.</li>
+<li>Colours come from Matplotlib's <code>tab10</code> list in a fixed order, so they are the same every run. Random
+colours change between runs and make masks hard to compare; for a training set, keep a fixed table.</li>
+<li><code>pillar1</code> shows 0.0&nbsp;%: a handful of pixels at the edge of the view, too few to show at this
+precision. Counting pixels per object like this is also a quick visibility test for an object detector.</li>
+</ul>
+
+<h2>Inside a Jupyter notebook</h2>
+
+<p>In a notebook, <code>mediapy.show_image(img)</code> displays an array under the cell,
+<code>show_images([...], titles=[...])</code> shows several in a row, and <code>show_video(frames, fps=30)</code>
+encodes the frames and embeds a playable video. Grey-scale arrays such as depth can be shown directly with
+<code>cmap</code>, <code>vmin</code> and <code>vmax</code>. The course keeps notebooks as plain Python files with
+<code>#&nbsp;%%</code> cell markers: VS Code shows a "Run Cell" button above each one, Jupyter can open the matching
+<code>notebook_tour.ipynb</code> (same cells), and <code>python notebook_tour.py</code> runs everything at once.</p>
+
+<pre data-file="examples/ch17/notebook_tour.py"><code class="language-python"># %% [markdown]
+# # Notebook tour: the chapter-17 drone without a window
+# Lesson 17.3. Each "# %%" line starts a cell: VS Code and Jupyter can run them one by one,
+# and `python notebook_tour.py` runs them all. notebook_tour.ipynb has the same cells.
+# Open it from examples/ch17 (the folder with dronescene.py and nbrender.py).
+
+# %%
+# On Colab or a headless Linux box, pick the OpenGL backend BEFORE importing mujoco:
+# import os; os.environ["MUJOCO_GL"] = "egl"
+import shutil
+
+import imageio_ffmpeg
+import mediapy
+import mujoco
+import numpy as np
+
+import dronescene as ds
+from nbrender import Shots
+
+model, data = ds.load_world()
+pilot = ds.Autopilot(model)
+while data.time &lt; 7.0:
+    pilot.step(model, data)
+shots = Shots(model, height=240, width=320)      # one Renderer for the whole notebook
+if shutil.which("ffmpeg") is None:               # show_video needs ffmpeg
+    mediapy.set_ffmpeg(imageio_ffmpeg.get_ffmpeg_exe())
+print(f"t = {data.time:.2f} s, drone at {data.body('quad').xpos.round(2)}")
+
+# %%
+mediapy.show_image(shots.grid(data, ["fpv", "down", "chase", "side"], cols=2))
+
+# %%
+opt = mujoco.MjvOption()
+opt.flags[mujoco.mjtVisFlag.mjVIS_TRANSPARENT] = True
+opt.frame = mujoco.mjtFrame.mjFRAME_BODY
+mediapy.show_images([shots.rgb(data, "chase"), shots.rgb(data, "chase", opt)],
+                    titles=["default", "transparent + body frames"])
+
+# %%
+depth = shots.depth(data, "chase")
+mediapy.show_image(np.clip(depth, 1, 10), cmap="turbo_r", vmin=1, vmax=10)   # near = red
+
+# %%
+cam = mujoco.MjvCamera()
+frames = []
+for i in range(60):                              # 2 s at 30 fps, orbiting while it flies
+    while data.time &lt; 7.0 + i / 30:
+        pilot.step(model, data)
+    cam.lookat[:] = data.body("quad").xpos
+    cam.distance, cam.elevation, cam.azimuth = 2.5, -20, 3 * i
+    frames.append(shots.rgb(data, cam))
+mediapy.show_video(frames, fps=30)
+
+# %%
+shots.close()                                    # free the OpenGL context when you are done
+print(f"{len(frames)} video frames, last one {frames[-1].shape}")</code></pre>
+
+<p>Run as a plain script, outside Jupyter, every <code>show_*</code> call prints a placeholder instead of a picture:</p>
+
+<pre class="output">t = 7.00 s, drone at [-1.51  1.32  1.35]
+&lt;IPython.core.display.HTML object&gt;
+&lt;IPython.core.display.HTML object&gt;
+&lt;IPython.core.display.HTML object&gt;
+&lt;IPython.core.display.HTML object&gt;
+60 video frames, last one (240, 320, 3)</pre>
+
+<div class="callout note"><div class="callout-title">Note</div><p>Jupyter is not part of the course's environment, so
+<code>notebook_tour.ipynb</code> was not opened in Jupyter by the author. Its code cells were executed one by one in an
+IPython shell (the engine underneath Jupyter), and all of them ran. To use it yourself: <code>pip install
+jupyterlab</code> in the venv, then <code>jupyter lab examples\ch17\notebook_tour.ipynb</code>, or open the
+<code>.py</code> file in VS Code with the Python and Jupyter extensions. On Colab, upload <code>dronescene.py</code>,
+<code>nbrender.py</code> and the <code>ch11</code> model files next to the notebook and
+<code>pip install mujoco mediapy</code> first.</p></div>
+
+<div class="callout tip"><div class="callout-title">Tip</div><p>Create the <code>Shots</code> (or
+<code>Renderer</code>) in one cell near the top and reuse it in every later cell. Re-running a cell that creates a new
+renderer each time quietly leaks OpenGL contexts until you call <code>close()</code> or restart the kernel.</p></div>
+
+<h2>Headless Linux and CI</h2>
+
+<p>On Windows and on a Linux desktop the renderer gets its OpenGL context from GLFW, through an invisible window. A
+server, a Docker container or a CI runner has no window system, so you pick another backend with the environment
+variable <code>MUJOCO_GL</code>, <strong>before</strong> <code>import mujoco</code> (lesson 4.6):</p>
+
+<table>
+<tr><th><code>MUJOCO_GL</code></th><th>Needs</th><th>Use it for</th></tr>
+<tr><td><code>egl</code></td><td>a GPU driver with EGL (NVIDIA, or Mesa on Intel/AMD)</td><td>servers with a GPU: fast</td></tr>
+<tr><td><code>osmesa</code></td><td><code>sudo apt install libosmesa6</code>; no GPU</td><td>CI runners, small VMs: slow but works anywhere</td></tr>
+<tr><td><code>glfw</code> (default)</td><td>a screen</td><td>desktops</td></tr>
+</table>
+
+<p>A CI job needs more than "it did not crash": a broken OpenGL setup can render a perfectly black image without any
+error. This smoke test fails if the picture has no contrast:</p>
+
+<pre data-file="examples/ch17/headless_ci.py"><code class="language-python">"""A render smoke test for CI and headless Linux: fails (exit code 1) if the image is blank.
+
+On Linux without a display, choose the OpenGL backend BEFORE mujoco is imported:
+  MUJOCO_GL=egl     (GPU driver, fast)      MUJOCO_GL=osmesa  (CPU only, slow, works anywhere)
+"""
+import os
+import sys
+
+if sys.platform.startswith("linux"):
+    os.environ.setdefault("MUJOCO_GL", "egl")      # respect a value set by the CI job
+
+import mujoco  # noqa: E402  (must come after MUJOCO_GL is set)
+import numpy as np  # noqa: E402
+
+import dronescene as ds  # noqa: E402
+
+print(f"platform {sys.platform}, MUJOCO_GL = {os.environ.get('MUJOCO_GL', '(unset)')}, "
+      f"mujoco {mujoco.__version__}")
+model, data = ds.load_world()
+with mujoco.Renderer(model, height=120, width=160) as renderer:
+    renderer.update_scene(data, camera="chase")
+    img = renderer.render()
+contrast = float(img.std())
+print(f"rendered {img.shape}, mean {img.mean():.1f}, std {contrast:.1f}")
+if contrast &lt; 5.0:                                   # one flat colour = nothing was drawn
+    sys.exit("FAIL: the rendered image is blank")
+print("OK: rendering works on this machine")</code></pre>
+
+<pre class="output">platform win32, MUJOCO_GL = (unset), mujoco 4.1.0
+rendered (120, 160, 3), mean 100.8, std 27.6
+OK: rendering works on this machine</pre>
+
+<p>On Windows, the Linux-only values are rejected when mujoco is imported (traceback shortened):</p>
+
+<pre class="output">&gt; $env:MUJOCO_GL="egl"; python examples\ch17\headless_ci.py
+Traceback (most recent call last):
+  ...
+RuntimeError: invalid value for environment variable MUJOCO_GL: egl</pre>
+
+<p>A GitHub Actions job for it could look like this. <strong>Not run by the author</strong> (the course was built on
+Windows); the package name and variables follow the MuJoCo documentation:</p>
+
+<pre data-label="snippet (not executed)"><code class="language-yaml">jobs:
+  render-check:
+    runs-on: ubuntu-24.04
+    env:
+      MUJOCO_GL: osmesa          # no GPU on the free runners
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: sudo apt-get update &amp;&amp; sudo apt-get install -y libosmesa6
+      - run: pip install mujoco mediapy matplotlib pillow
+      - run: python examples/ch17/headless_ci.py</code></pre>
+
+<div class="callout ros2"><div class="callout-title">Looking ahead to ROS 2</div><p>A ROS 2 camera node on a
+headless robot computer is this lesson in a timer callback: one <code>Renderer</code> created at start-up,
+<code>update_scene</code> + <code>render</code> at the camera's rate, and the array published as a
+<code>sensor_msgs/Image</code>. Start the node with <code>MUJOCO_GL=egl</code> in its environment (for example in the
+launch file), not in the code after other imports.</p></div>
+
+<h2>Performance: one Renderer, reused, then closed</h2>
+
+<pre data-file="examples/ch17/renderer_reuse.py"><code class="language-python">"""Why you reuse one Renderer: time 30 frames made with a new Renderer each vs one shared Renderer."""
+import time
+
+import mujoco
+
+import dronescene as ds
+
+N = 30
+model, data = ds.load_world()
+
+t0 = time.perf_counter()
+for _ in range(N):                                   # the slow way: a new OpenGL context per frame
+    with mujoco.Renderer(model, height=240, width=320) as renderer:
+        renderer.update_scene(data, camera="chase")
+        renderer.render()
+new_each = (time.perf_counter() - t0) / N
+
+for height, width in [(240, 320), (720, 1280)]:
+    with mujoco.Renderer(model, height=height, width=width) as renderer:   # created once
+        renderer.update_scene(data, camera="chase")
+        renderer.render()                            # warm-up (first frame uploads textures)
+        t0 = time.perf_counter()
+        for _ in range(N):
+            renderer.update_scene(data, camera="chase")
+            renderer.render()
+        reused = (time.perf_counter() - t0) / N
+    print(f"reused Renderer {width:4d}x{height:&lt;3d}: {1000 * reused:6.2f} ms per frame")
+print(f"new Renderer each frame 320x240: {1000 * new_each:6.2f} ms per frame")</code></pre>
+
+<pre class="output">reused Renderer  320x240:   1.12 ms per frame
+reused Renderer 1280x720:   2.81 ms per frame
+new Renderer each frame 320x240: 376.66 ms per frame</pre>
+
+<p>Creating a renderer took about 380&nbsp;ms (it creates an OpenGL context and uploads every texture and the
+4096×4096 shadow map that <code>quadrotor.xml</code> asks for); rendering a frame with an existing one took about
+1&nbsp;ms. Making a new renderer per frame is 300 times slower. So:</p>
+<ul>
+<li>Create one renderer per size you need and keep it for the whole script or notebook.</li>
+<li>Larger images cost more, but much less than proportionally: 12 times the pixels took 2.5 times as long.</li>
+<li>Close it when you are done (<code>with</code> or <code>close()</code>). Each open renderer holds GPU memory;
+on a 4&nbsp;GB laptop GPU that you share with training jobs, that adds up.</li>
+<li>The first frame of a new renderer is slower than the rest: warm up once before you time anything.</li>
+</ul>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div><p>For a vision-based drone, the
+pieces of this lesson are a data pipeline: the camera grid is your debug view, depth with a fixed range is the input of
+an obstacle detector, the per-body segmentation is free ground truth for training it, and the smoke test keeps the
+whole thing honest in CI. Lesson <a href="17-04-fog-haze-light.html">17.4</a> adds bad weather to the same
+pipeline.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>You call <code>shots.depth(data, "fpv")</code> and then
+<code>renderer.render()</code> directly on <code>shots.renderer</code>, and you get colours. Why doesn't the second call
+return depth?</p>
+<details class="solution"><summary>Show Solution</summary><p><code>depth()</code> switches depth rendering off again
+in its <code>finally</code> block, so the renderer is back in colour mode after it returns. That is deliberate: every
+method leaves the renderer as it found it.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>Your depth video flickers: the same wall changes colour from
+frame to frame although the drone hovers. What did you probably do?</p>
+<details class="solution"><summary>Show Solution</summary><p>Normalised each frame by its own minimum and maximum
+(for example <code>depth / depth.max()</code>, or <code>imshow</code> without <code>vmin</code>/<code>vmax</code>).
+When anything near or far changes, the whole mapping shifts. Use a fixed <code>near</code>/<code>far</code>
+range.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>A CI job renders an all-black image and passes. Name two
+things that could be wrong and one line of code that would catch it.</p>
+<details class="solution"><summary>Show Solution</summary><p>No working OpenGL backend (for example
+<code>MUJOCO_GL</code> unset or set after <code>import mujoco</code>, or OSMesa missing), or the camera looks at
+nothing / the scene was never filled with <code>mj_forward</code> (lesson 4.6). A check such as
+<code>if img.std() &lt; 5: sys.exit("blank image")</code> catches both.</p></details></div>
+
+<div class="question"><p><strong>Question #4</strong></p><p>Why does the segmentation script map geoms to bodies
+with <code>model.geom_bodyid</code> instead of using the geom ids directly?</p>
+<details class="solution"><summary>Show Solution</summary><p>The drone is made of 22 geoms. A detector should learn
+"drone", not "left front motor"; mapping every geom to its body turns all of them into one object id.</p></details></div>
+
+<div class="question"><p><strong>Question #5 (programming)</strong></p><p>Make a 6&nbsp;s video of the flying drone's
+FPV camera with colour on the left and colour-mapped depth (fixed range 0.3–8&nbsp;m) on the right. Hide the
+propellers and the rangefinder ray.</p>
+<details class="solution"><summary>Show Solution</summary>
+<pre data-file="examples/ch17/ex_depth_video.py"><code class="language-python">"""Exercise 17.3: a 6 s video of the FPV camera, colour and colour-mapped depth side by side."""
+import shutil
+
+import imageio_ffmpeg
+import matplotlib
+import mediapy
+import mujoco
+import numpy as np
+
+import dronescene as ds
+from nbrender import Shots, label
+
+FPS, NEAR, FAR = 20, 0.3, 8.0
+TURBO = (matplotlib.colormaps["turbo"](np.linspace(0, 1, 256))[:, :3] * 255).astype(np.uint8)
+
+model, data = ds.load_world()
+pilot = ds.Autopilot(model)
+clean = mujoco.MjvOption()
+clean.geomgroup[1] = False                                     # no propellers in front of the lens
+clean.flags[mujoco.mjtVisFlag.mjVIS_RANGEFINDER] = False       # no ray in the depth image
+frames = []
+with Shots(model, height=180, width=240) as shots:
+    while data.time &lt; 9.0:
+        pilot.step(model, data)
+        if data.time &gt;= 3.0 and len(frames) &lt; (data.time - 3.0) * FPS:
+            depth = shots.depth(data, "fpv", clean)
+            x = (FAR - np.clip(depth, NEAR, FAR)) / (FAR - NEAR)   # same colours in every frame
+            depth_rgb = TURBO[(x * 255).astype(np.uint8)]
+            depth_rgb[depth &gt;= FAR] = 0
+            frames.append(np.hstack([label(shots.rgb(data, "fpv", clean), "fpv"),
+                                     label(depth_rgb, f"depth {NEAR}-{FAR:.0f} m")]))
+if shutil.which("ffmpeg") is None:
+    mediapy.set_ffmpeg(imageio_ffmpeg.get_ffmpeg_exe())
+mediapy.write_video(ds.IMG / "ex_depth_video.mp4", frames, fps=FPS, codec="h264", crf=30)
+print(f"{len(frames)} frames of {frames[0].shape}, "
+      f"{(ds.IMG / 'ex_depth_video.mp4').stat().st_size / 1e3:.0f} kB")</code></pre>
+<pre class="output">121 frames of (180, 480, 3), 71 kB</pre>
+<p>One <code>MjvOption</code> does both hiding jobs and is passed to both renders. The video starts at
+<code>t = 3&nbsp;s</code>, after the figure eight has eased in.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

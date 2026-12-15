@@ -1,0 +1,202 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="2.9">
+<article class="lesson">
+
+<p>Every model in this chapter has had a <code>&lt;light&gt;</code> line with a comment pointing here. Time to explain
+it. Lights, like materials, are purely visual: they never change the physics. But they decide whether you can read a
+scene at all, they create the shadows that let you judge how high something is above the floor, and for camera-based
+learning they are part of what the robot "sees".</p>
+
+<h2>The headlight: light you get for free</h2>
+
+<p>Even a model without any <code>&lt;light&gt;</code> isn't pitch black. The renderer adds a <strong>headlight</strong>:
+a light attached to the camera, shining wherever you look, like a lamp on a miner's helmet. Because it comes from the
+camera, it never produces visible shadows, which is why the model in <a href="02-02-smallest-model.html">lesson
+2.2</a>'s <code>one_sphere.xml</code> looked flat. You configure it in the <code>&lt;visual&gt;</code> section:</p>
+
+<pre><code class="language-xml">&lt;visual&gt;
+  &lt;headlight ambient="0.1 0.1 0.1" diffuse="0.4 0.4 0.4" specular="0.5 0.5 0.5" active="auto"/&gt;
+&lt;/visual&gt;</code></pre>
+
+<p>Those are the defaults. Here is how to check them, together with the defaults of a bare <code>&lt;light/&gt;</code>:</p>
+
+<pre data-file="examples/ch02/light_defaults.py"><code class="language-python">"""What does a bare &lt;light/&gt; get by default? And the headlight? (lesson 2.9)"""
+import mujoco
+
+model = mujoco.MjModel.from_xml_string("&lt;mujoco&gt;&lt;worldbody&gt;&lt;light/&gt;&lt;/worldbody&gt;&lt;/mujoco&gt;")
+
+print("type:      ", mujoco.mjtLightType(model.light_type[0]).name)
+print("pos, dir:  ", model.light_pos[0], model.light_dir[0])
+print("diffuse:   ", model.light_diffuse[0])
+print("specular:  ", model.light_specular[0])
+print("ambient:   ", model.light_ambient[0])
+print("castshadow:", model.light_castshadow[0], "  cutoff:", model.light_cutoff[0],
+      "  exponent:", model.light_exponent[0])
+
+head = model.vis.headlight
+print("headlight active:", head.active, "(0 = false, 1 = true, 2 = auto)")
+print("headlight ambient/diffuse/specular:", head.ambient, head.diffuse, head.specular)</code></pre>
+
+<pre class="output">type:       mjLIGHT_SPOT
+pos, dir:   [0. 0. 0.] [ 0.  0. -1.]
+diffuse:    [0.7 0.7 0.7]
+specular:   [0.3 0.3 0.3]
+ambient:    [0. 0. 0.]
+castshadow: True   cutoff: 45.0   exponent: 10.0
+headlight active: 2 (0 = false, 1 = true, 2 = auto)
+headlight ambient/diffuse/specular: [0.1 0.1 0.1] [0.4 0.4 0.4] [0.5 0.5 0.5]</pre>
+
+<div class="callout mj4"><div class="callout-title">MuJoCo 4 note</div>
+<p>Before 4.0, <code>headlight active</code> was a true/false switch, on by default. MuJoCo 4 accepts
+<code>"true"</code>, <code>"false"</code> or <code>"auto"</code> (or 1, 0, 2), and the default is now
+<code>auto</code>, which "allows the runtime to decide" whether the headlight is on. The classic renderer behind
+<code>mujoco.viewer</code> and <code>mujoco.Renderer</code> treats <code>auto</code> as on: we rendered the same scene
+with <code>auto</code> and <code>true</code> and got identical images, with or without other lights. The new
+Filament renderer of MuJoCo Studio may decide differently, and 4.1 also adjusted its default headlight intensity. If you
+want the same result everywhere, set <code>active</code> explicitly.</p></div>
+
+<h2>Adding lights</h2>
+
+<p>A <code>&lt;light&gt;</code> element can go in the world body (fixed in the scene) or in any body (it then moves with
+that body, like a lamp on a robot). Its main attributes:</p>
+
+<table>
+<tr><th>Attribute</th><th>Default</th><th>Meaning</th></tr>
+<tr><td><code>type</code></td><td><code>spot</code></td><td><code>spot</code>: a cone of light from a point; <code>directional</code>: parallel rays from infinitely far away, like the sun; <code>point</code>: shines in all directions</td></tr>
+<tr><td><code>pos</code></td><td><code>0 0 0</code></td><td>Where the light is, in the parent body's frame</td></tr>
+<tr><td><code>dir</code></td><td><code>0 0 -1</code></td><td>Which way it points (straight down by default); need not be unit length</td></tr>
+<tr><td><code>diffuse</code></td><td><code>0.7 0.7 0.7</code></td><td>Colour and strength of the main, direction-dependent light</td></tr>
+<tr><td><code>specular</code></td><td><code>0.3 0.3 0.3</code></td><td>Colour and strength of highlights on shiny surfaces</td></tr>
+<tr><td><code>ambient</code></td><td><code>0 0 0</code></td><td>Light added everywhere, regardless of direction (fills in shadows)</td></tr>
+<tr><td><code>castshadow</code></td><td><code>true</code></td><td>Whether this light casts shadows</td></tr>
+<tr><td><code>cutoff</code>, <code>exponent</code></td><td>45, 10</td><td>Spotlights only: cone half-angle in degrees, and how quickly brightness falls off towards the edge</td></tr>
+<tr><td><code>attenuation</code></td><td><code>1 0 0</code></td><td>Dimming with distance (constant, linear, quadratic terms); the default means none</td></tr>
+<tr><td><code>active</code></td><td><code>true</code></td><td>Switch the light on or off</td></tr>
+</table>
+
+<p>Colours here work like in rgba but without alpha: <code>diffuse="1 0.3 0.3"</code> is a reddish light. Values above 1
+are allowed and simply make the light brighter. You will also see the older form
+<code>directional="true"</code> in many models; it means the same as <code>type="directional"</code>.</p>
+
+<h2>Four lighting setups compared</h2>
+
+<p>The same scene (a checker floor, a crate, a ball and a pole) lit four ways. Each variant is a complete file, so you
+can open each one in the viewer:</p>
+
+<pre data-file="examples/ch02/lights_directional.xml"><code class="language-xml">&lt;mujoco model="lights: directional"&gt;
+  &lt;!-- Lesson 2.9: one directional light, like the sun --&gt;
+  &lt;asset&gt;
+    &lt;texture name="grid" type="2d" builtin="checker" rgb1="0.7 0.7 0.7" rgb2="0.6 0.6 0.6"
+             width="200" height="200"/&gt;
+    &lt;material name="floor" texture="grid" texrepeat="4 4" texuniform="true"/&gt;
+  &lt;/asset&gt;
+
+  &lt;worldbody&gt;
+    &lt;light name="sun" type="directional" pos="-1.5 -0.9 3" dir="0.5 0.3 -1" diffuse="0.8 0.8 0.8"/&gt;
+    &lt;geom name="floor" type="plane" size="2 2 0.1" material="floor"/&gt;
+    &lt;geom name="crate" type="box" size="0.2 0.2 0.2" pos="-0.6 0 0.2" rgba="0.8 0.6 0.3 1"/&gt;
+    &lt;geom name="ball" type="sphere" size="0.2" pos="0 0 0.2" rgba="0.8 0.1 0.1 1"/&gt;
+    &lt;geom name="pole" type="capsule" size="0.05 0.4" pos="0.6 0 0.45" rgba="0.3 0.5 0.9 1"/&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;</code></pre>
+
+<p>The other three files differ only in their <code>&lt;light&gt;</code> lines and the <code>&lt;visual&gt;</code>
+headlight settings:</p>
+
+<pre><code class="language-xml">&lt;!-- lights_headlight.xml: no &lt;light&gt; at all --&gt;
+
+&lt;!-- lights_spot.xml: one narrow spotlight, headlight dimmed --&gt;
+&lt;visual&gt;
+  &lt;headlight ambient="0.05 0.05 0.05" diffuse="0.1 0.1 0.1" specular="0 0 0"/&gt;
+&lt;/visual&gt;
+&lt;light name="spot" type="spot" pos="0.8 -0.8 2" dir="-0.4 0.4 -1" cutoff="20" exponent="5"
+       diffuse="1 1 1"/&gt;
+
+&lt;!-- lights_colored.xml: two coloured spotlights, headlight off --&gt;
+&lt;visual&gt;
+  &lt;headlight active="false"/&gt;
+&lt;/visual&gt;
+&lt;light name="red" pos="-1.5 -1.5 3" dir="0.5 0.5 -1" diffuse="1 0.3 0.3" cutoff="30"/&gt;
+&lt;light name="blue" pos="1.5 -1.5 3" dir="-0.5 0.5 -1" diffuse="0.3 0.4 1" cutoff="30"/&gt;</code></pre>
+
+<p>The figure was made by <code>lights_compare.py</code>, which renders all four files into one image:</p>
+
+<pre><code class="language-powershell">.venv\Scripts\python.exe examples\ch02\lights_compare.py</code></pre>
+
+<figure><img src="../img/ch02/lights_compare.png" alt="Four renders of the same scene: top left dim with no shadows (headlight only); top right brightly lit with shadows falling to the right (directional); bottom left dark except a bright pool of light around the ball (spot); bottom right purple-tinted floor lit by red and blue spotlights, each object casting a red and a blue shadow" width="640"><figcaption>Top left: headlight only, flat and shadowless. Top right: one directional "sun"; all shadows are parallel. Bottom left: a narrow spotlight makes a pool of light. Bottom right: two coloured spotlights, headlight off; each object casts two shadows, one per light, each tinted by the other light.</figcaption></figure>
+
+<p>What to notice:</p>
+
+<ul>
+<li><strong>Headlight only</strong>: you can see everything, but nothing tells you whether the ball touches the floor.
+Shadows are depth cues.</li>
+<li><strong>Directional</strong>: parallel shadows, uniform brightness: the best general-purpose setup for robotics
+scenes. Menagerie scenes all have <code>&lt;light pos="0 0 1.5" dir="0 0 -1" directional="true"/&gt;</code>,
+sometimes plus a spotlight (the Panda and Skydio X2 scenes add one).</li>
+<li><strong>Spot</strong>: brightness drops at the edge of the <code>cutoff</code> cone. Good for drawing attention,
+or for simulating a robot's own lamp.</li>
+<li><strong>Two coloured spots</strong>: lights add up. Where both reach, the floor looks purple; each shadow is
+coloured by the <em>other</em> light.</li>
+</ul>
+
+<div class="callout tip"><div class="callout-title">Tip</div>
+<p>A directional light has no position as far as illumination is concerned, but MuJoCo still uses its
+<code>pos</code> when computing its shadows. With the default position (at the origin, i.e. in the floor) our
+directional light cast no visible shadows; placing it above the scene, "upstream" along its direction
+(<code>pos="-1.5 -0.9 3"</code> with <code>dir="0.5 0.3 -1"</code>), fixed that. If shadows are missing or speckled,
+move the light.</p></div>
+
+<h2>Lights that move</h2>
+
+<p>A light inside a body is carried along with it: put a spotlight in a drone's body pointing forward and you have a
+searchlight. A light can also stay in place but follow something with <code>mode</code>: <code>trackcom</code> keeps
+a fixed offset from a body's centre of mass, and <code>targetbody</code> keeps pointing at the body named in
+<code>target</code>. Cameras have the same modes, and we use them properly in <a href="04-04-xml-cameras.html">lesson
+4.4</a>.</p>
+
+<div class="callout best-practice"><div class="callout-title">Best practice</div>
+<p>Start every scene with one directional light from above (or slightly to the side) and the default headlight. Add more
+lights only when there is a reason. Every shadow-casting light costs render time, which matters when you render camera
+images for thousands of training episodes.</p></div>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>For drones, shadows are not just pretty. In the viewer, the drone's shadow on the floor is your best cue for its
+altitude, and a downward-looking camera in chapter 11 will literally see it. For vision-based flight, vary light
+direction and colour during training so a policy doesn't come to rely on one particular shadow.</p></div>
+
+<div class="callout tip"><div class="callout-title">Going deeper</div>
+<p>For outdoor drone scenes, lesson <a href="17-04-fog-haze-light.html">17.4</a> adds fog, haze and time-of-day lighting, and shows what they do (and do not) change.</p>
+</div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>Write a light that imitates the late-afternoon sun: parallel
+rays from low in the west (−x), slightly orange.</p>
+<details class="solution"><summary>Show Solution</summary>
+<pre><code class="language-xml">&lt;light type="directional" pos="-3 0 1.5" dir="1 0 -0.4" diffuse="1 0.8 0.6"/&gt;</code></pre>
+<p>The direction points east and slightly down; the position is "upstream" so shadows are computed correctly.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>Your scene has a lamp on a robot, and when the robot drives
+away the lamp's light stays behind. What's wrong?</p>
+<details class="solution"><summary>Show Solution</summary><p>The <code>&lt;light&gt;</code> was written in
+<code>&lt;worldbody&gt;</code> instead of inside the robot's <code>&lt;body&gt;</code>. Move it into the body (and adjust
+<code>pos</code>/<code>dir</code>, which are then relative to that body).</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>True or false: turning off all lights (including the
+headlight) makes a falling ball fall more slowly.</p>
+<details class="solution"><summary>Show Solution</summary><p>False. Lights are purely visual; the simulation is identical.
+The rendered picture would just be black.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

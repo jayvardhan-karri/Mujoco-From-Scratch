@@ -1,0 +1,389 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="3.1">
+<article class="lesson">
+
+<p>Since <a href="00-07-first-simulation.html">lesson 0.7</a> every program you wrote started with the same two lines:</p>
+
+<pre data-label="snippet"><code class="language-python">model = mujoco.MjModel.from_xml_path("something.xml")
+data = mujoco.MjData(model)</code></pre>
+
+<p>Chapter 2 was all about the XML that goes into the first line. This chapter is about what you do with the two
+objects that come out — and the first step is understanding why there are <em>two</em> of them at all. Almost every
+confusing moment beginners have with MuJoCo's Python API ("why didn't my change do anything?", "why is this
+position zero?") comes from mixing up these two objects, so it is worth getting the picture right now.</p>
+
+<h2>Two kinds of information</h2>
+
+<p>Think about everything a simulator has to know about a swinging pendulum. Some of it never changes while the
+pendulum swings: the rod is 1 m long, the ball weighs 1 kg, the hinge turns about the y axis, gravity is
+9.81 m/s², and the simulator advances time in steps of 2 ms. Other things change all the time: the current angle,
+how fast it is turning, what the clock says, where the ball is in space right now.</p>
+
+<p>MuJoCo keeps these two kinds of information in two separate objects:</p>
+
+<ul>
+<li><strong><code>MjModel</code></strong> — the <em>description</em> of the world: sizes, masses, shapes, joint
+axes, colours, the timestep, gravity, names. It is created once, by <em>compiling</em> your XML.</li>
+<li><strong><code>MjData</code></strong> — the <em>current situation</em>: joint positions and velocities, the
+simulation time, the controls you are sending, and every quantity MuJoCo computes from them (world positions,
+contacts, forces, sensor readings, energy…).</li>
+</ul>
+
+<p>A board game is a good analogy. <code>MjModel</code> is the box: the rulebook, the board, the set of pieces.
+<code>MjData</code> is one game in progress: where each piece stands right now and whose turn it is. You can play
+many games with the same box, and playing a game never rewrites the rulebook.</p>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div>
+<p><strong>model = the rules and the description; data = the current situation.</strong> The model is (mostly)
+constant while you simulate. Everything that changes over time, and everything computed from the current state,
+lives in data. When you ask "where is X now?" or "how fast is Y moving?", the answer is in <code>data</code>.</p></div>
+
+<h2>A first look inside both</h2>
+
+<p>We'll use three small models throughout this chapter, all stored in <code>examples/ch03/</code>: a pendulum, a
+double pendulum and a free-falling box. Here is the pendulum. It only uses elements from chapter 2, plus one line,
+<code>&lt;flag energy="enable"/&gt;</code>, that we'll need in <a href="03-08-logging-plotting.html">lesson 3.8</a>.</p>
+
+<pre data-file="examples/ch03/pendulum.xml"><code class="language-xml">&lt;mujoco model="pendulum"&gt;
+  &lt;!-- A single pendulum: a 1 m rod with a heavy ball at the end, swinging about the y axis. --&gt;
+  &lt;option timestep="0.002"&gt;
+    &lt;flag energy="enable"/&gt;
+  &lt;/option&gt;
+
+  &lt;asset&gt;
+    &lt;texture type="skybox" builtin="gradient" rgb1="0.55 0.7 0.9" rgb2="0.1 0.1 0.15" width="64" height="64"/&gt;
+  &lt;/asset&gt;
+
+  &lt;worldbody&gt;
+    &lt;light pos="0 -2 4" dir="0 0.4 -1"/&gt;
+    &lt;geom name="floor" type="plane" size="2 2 0.1" rgba="0.85 0.85 0.85 1"/&gt;
+    &lt;!-- The post is decoration only: contype/conaffinity="0" turns off its collisions (lesson 6.2). --&gt;
+    &lt;geom name="post" type="cylinder" fromto="0 0.1 0 0 0.1 1.5" size="0.03" rgba="0.4 0.4 0.4 1" contype="0" conaffinity="0"/&gt;
+
+    &lt;body name="pole" pos="0 0 1.5"&gt;
+      &lt;joint name="hinge" type="hinge" axis="0 1 0"/&gt;
+      &lt;geom name="rod" type="capsule" fromto="0 0 0 0 0 -1" size="0.015" mass="0.1" rgba="0.3 0.5 0.8 1"/&gt;
+      &lt;geom name="bob" type="sphere" pos="0 0 -1" size="0.08" mass="1" rgba="0.9 0.4 0.2 1"/&gt;
+      &lt;site name="tip" pos="0 0 -1" size="0.02"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;</code></pre>
+
+<figure><img src="../img/ch03/pendulum.png" alt="A grey post with a thin blue rod hinged at its top and an orange ball at the rod's end, tilted to the left, above a grey floor" width="480">
+<figcaption>pendulum.xml, drawn with the rod tilted by 0.6 rad. (The script that makes chapter 3's pictures is
+<code>examples/ch03/render_models.py</code>; rendering itself is chapter 4.)</figcaption></figure>
+
+<p>Now let's load it, look at both objects, and simulate one second:</p>
+
+<pre data-file="examples/ch03/model_and_data.py"><code class="language-python">from pathlib import Path
+
+import mujoco
+
+XML_PATH = Path(__file__).parent / "pendulum.xml"
+
+model = mujoco.MjModel.from_xml_path(str(XML_PATH))   # the description (compiled once)
+data = mujoco.MjData(model)                            # the state that changes
+
+print("model is a", type(model).__name__, "| data is a", type(data).__name__)
+
+# Sizes: plain integers stored in the model
+print(f"nbody={model.nbody} njnt={model.njnt} ngeom={model.ngeom} "
+      f"nq={model.nq} nv={model.nv} nu={model.nu}")
+
+# Model arrays: one row per object
+print("body_mass:", model.body_mass)        # one entry per body (body 0 = world)
+print("geom_size shape:", model.geom_size.shape)
+print("timestep:", model.opt.timestep, " gravity:", model.opt.gravity)
+
+# Data: the current situation
+print("before: time =", data.time, " qpos =", data.qpos)
+data.qpos[0] = 0.5                            # tilt the pendulum by 0.5 rad
+for _ in range(500):                          # 500 steps x 0.002 s = 1 s
+    mujoco.mj_step(model, data)
+print(f"after:  time = {data.time:.3f}  qpos = {data.qpos}")
+print("body_mass after simulating:", model.body_mass)   # unchanged</code></pre>
+<pre class="output">model is a MjModel | data is a MjData
+nbody=2 njnt=1 ngeom=4 nq=1 nv=1 nu=0
+body_mass: [0.  1.1]
+geom_size shape: (4, 3)
+timestep: 0.002  gravity: [ 0.    0.   -9.81]
+before: time = 0.0  qpos = [0.]
+after:  time = 1.000  qpos = [-0.49970177]
+body_mass after simulating: [0.  1.1]</pre>
+
+<p>Run it from the project folder with <code>.venv\Scripts\python.exe examples\ch03\model_and_data.py</code>.
+Let's walk through it.</p>
+
+<ul>
+<li><code>Path(__file__).parent / "pendulum.xml"</code> builds the path of the XML file that sits next to the script,
+so the program works no matter which folder you run it from. <code>str(...)</code> turns the <code>Path</code>
+object into a plain string for MuJoCo.</li>
+<li><code>from_xml_path</code> reads the XML, checks it and <em>compiles</em> it into an <code>MjModel</code>. All
+the work you learned about in chapter 2 — default classes, <code>fromto</code>, inertia from geoms, angles in degrees
+— is done here, once.</li>
+<li><code>MjData(model)</code> creates a fresh state for that model: time zero, every joint at its default position,
+everything at rest.</li>
+<li>The model's sizes and arrays are printed. We'll look at those next.</li>
+<li>We tilt the pendulum by writing into <code>data.qpos</code>, take 500 steps of 0.002 s, and the angle changes from
++0.5 to almost −0.5 rad (it swung to the other side). The model's masses didn't change at all.</li>
+</ul>
+
+<h2>MjModel: sizes and flat arrays</h2>
+
+<p>The XML is a <em>tree</em> of nested elements. The compiled model is not: it is a collection of flat NumPy arrays,
+one row per object, plus a set of integers that say how many objects of each kind there are. These sizes all start
+with <code>n</code>:</p>
+
+<table>
+<tr><th>Size</th><th>Counts</th><th>pendulum.xml</th></tr>
+<tr><td><code>nbody</code></td><td>bodies, <strong>including the world body</strong> (id 0)</td><td>2</td></tr>
+<tr><td><code>njnt</code></td><td>joints</td><td>1</td></tr>
+<tr><td><code>ngeom</code></td><td>geoms (floor, post, rod, bob)</td><td>4</td></tr>
+<tr><td><code>nsite</code></td><td>sites</td><td>1</td></tr>
+<tr><td><code>nq</code></td><td>numbers needed to describe the <em>position</em> of all joints</td><td>1</td></tr>
+<tr><td><code>nv</code></td><td>numbers needed to describe their <em>velocity</em> (degrees of freedom)</td><td>1</td></tr>
+<tr><td><code>nu</code></td><td>actuators (controls)</td><td>0</td></tr>
+<tr><td><code>nsensor</code>, <code>nkey</code></td><td>sensors, keyframes</td><td>0, 0</td></tr>
+</table>
+
+<p>Why have both <code>nq</code> and <code>nv</code>? For hinges they are equal, but for joints that rotate freely
+in 3D they are not. That is the topic of <a href="03-03-generalized-coords.html">lesson 3.3</a>.</p>
+
+<p>The arrays are named <code>&lt;object&gt;_&lt;property&gt;</code>, and row <em>i</em> belongs to the object with
+id <em>i</em> (ids are given in the order objects appear in the XML):</p>
+
+<ul>
+<li><code>model.body_mass</code> has <code>nbody</code> entries. Entry 0 is the world (mass 0); entry 1 is the
+pendulum body: 0.1 kg rod + 1 kg ball = 1.1 kg.</li>
+<li><code>model.geom_size</code> has shape <code>(ngeom, 3)</code>: every geom gets three size numbers, even a sphere
+that only needs one (unused entries are 0).</li>
+<li>Others you will meet: <code>geom_rgba</code>, <code>geom_friction</code>, <code>jnt_type</code>,
+<code>jnt_axis</code>, <code>body_pos</code>, <code>body_inertia</code>, <code>actuator_gear</code>…</li>
+<li>Global settings from <code>&lt;option&gt;</code> live in <code>model.opt</code>: <code>model.opt.timestep</code>,
+<code>model.opt.gravity</code>, <code>model.opt.integrator</code>.</li>
+</ul>
+
+<p>Looking things up by row number is error-prone, so <a href="03-04-named-access.html">lesson 3.4</a> shows how to
+use names instead (<code>model.body("pole").mass</code>). Under the hood, though, it's always these flat arrays.</p>
+
+<div class="callout note"><div class="callout-title">Note</div>
+<p>The model also stores things you never wrote in the XML: computed inertias, the default joint positions
+<code>qpos0</code>, bounding spheres for collision, and so on. The compiler fills them in. Lesson
+<a href="03-09-inspect-save.html">3.9</a> shows how to print the entire model to a text file and look at all of
+it.</p></div>
+
+<h2>MjData: the state and everything computed from it</h2>
+
+<p><code>MjData</code> holds two kinds of numbers:</p>
+
+<ol>
+<li><strong>The state</strong> — what you need to continue the simulation: <code>data.time</code>,
+<code>data.qpos</code> (joint positions), <code>data.qvel</code> (joint velocities), plus <code>data.ctrl</code>
+(your actuator commands) and a few others we'll meet later.</li>
+<li><strong>Derived quantities</strong> — everything MuJoCo computes from the state: positions and orientations of
+every body in the world (<code>data.xpos</code>, <code>data.xquat</code>; lesson
+<a href="03-05-global-quantities.html">3.5</a>), accelerations (<code>data.qacc</code>), contacts
+(<code>data.contact</code>; chapter 6), sensor readings (<code>data.sensordata</code>; chapter 5), energy…</li>
+</ol>
+
+<p>There are around 240 attributes in an <code>MjData</code>. You will use maybe a dozen regularly, and this chapter
+introduces them one at a time. Data also remembers which model it was made for: <code>data.model</code> is the same
+object as <code>model</code>.</p>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p>Always pass a model and a data that belong together: <code>mujoco.mj_step(model, data)</code> where
+<code>data</code> was created with <code>MjData(model)</code>. MuJoCo does not check this for you. If you load two
+models in one program and accidentally pass the pendulum's model with the box's data, you get no error — just
+nonsense results (or, in the worst case, a crash). Clear names like <code>arm_model</code> / <code>arm_data</code>
+help when you have several.</p></div>
+
+<h2>One model, many datas</h2>
+
+<p>Because the description and the situation are separate, you can create as many <code>MjData</code> objects from
+one model as you like. Each one is an independent copy of the world, with its own time and state:</p>
+
+<pre data-file="examples/ch03/two_datas.py"><code class="language-python">from pathlib import Path
+
+import mujoco
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "pendulum.xml"))
+
+# Two independent "situations" that share the same rules
+small = mujoco.MjData(model)
+large = mujoco.MjData(model)
+small.qpos[0] = 0.2      # small swing (radians)
+large.qpos[0] = 1.5      # large swing
+
+for _ in range(250):     # 250 steps x 0.002 s = 0.5 s
+    mujoco.mj_step(model, small)
+    mujoco.mj_step(model, large)
+
+print(f"small: t={small.time:.2f}  angle={small.qpos[0]:+.4f}  speed={small.qvel[0]:+.4f}")
+print(f"large: t={large.time:.2f}  angle={large.qpos[0]:+.4f}  speed={large.qvel[0]:+.4f}")</code></pre>
+<pre class="output">small: t=0.50  angle=-0.0010  speed=-0.6295
+large: t=0.50  angle=+0.3316  speed=-4.1671</pre>
+
+<p>Both pendulums follow the same rules (same model), but they are in different situations. After 0.5 s the small
+swing is passing through the bottom (angle ≈ 0, a quarter of its period), while the large swing, which is slower,
+hasn't got there yet. Neither simulation affects the other.</p>
+
+<p>You will use this pattern a lot:</p>
+<ul>
+<li>comparing different starting conditions side by side (like above);</li>
+<li>keeping a "scratch" data for planning or testing an action without disturbing the real simulation;</li>
+<li>running several environments at once in reinforcement learning (chapter 13) — one model, one data per
+environment.</li>
+</ul>
+
+<div class="callout tip"><div class="callout-title">Tip</div>
+<p>Need a complete duplicate of an existing data, including its current state? Use <code>copy.copy(data)</code> (after
+<code>import copy</code>); it returns a new, independent <code>MjData</code> with the same contents. A new
+<code>MjData(model)</code>, by contrast, always starts from the initial state.</p></div>
+
+<h2>Changing the model while simulating</h2>
+
+<p>"The model is constant" is mostly true: MuJoCo itself never changes it while stepping. <em>You</em> can change
+many model values between steps, though, and the next step will use them. This is how you would simulate the
+pendulum on the Moon without editing the XML, or randomise masses and friction for reinforcement learning.</p>
+
+<pre data-file="examples/ch03/change_model_at_runtime.py"><code class="language-python">from pathlib import Path
+
+import mujoco
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "falling_box.xml"))
+data = mujoco.MjData(model)
+
+
+def height_after(seconds):
+    """Reset the box to its starting pose, let it fall, return its height (qpos[2])."""
+    mujoco.mj_resetData(model, data)          # back to the start (lesson 3.6)
+    while data.time &lt; seconds:
+        mujoco.mj_step(model, data)
+    return data.qpos[2]
+
+
+print(f"Earth gravity:       z after 0.3 s = {height_after(0.3):.3f} m")
+
+model.opt.gravity[2] = -1.62                  # the Moon
+print(f"Moon gravity:        z after 0.3 s = {height_after(0.3):.3f} m")
+
+model.geom("box_geom").rgba = [1, 0, 0, 1]    # red: only changes how it is drawn
+print(f"Red box:             z after 0.3 s = {height_after(0.3):.3f} m")
+
+model.body("box").mass = 5.0                  # heavier box...
+print(f"5 kg (no setConst):  z after 0.3 s = {height_after(0.3):.3f} m   &lt;-- wrong!")
+
+mujoco.mj_setConst(model, data)               # ...needs derived constants recomputed
+print(f"5 kg + mj_setConst:  z after 0.3 s = {height_after(0.3):.3f} m")</code></pre>
+<pre class="output">Earth gravity:       z after 0.3 s = 0.556 m
+Moon gravity:        z after 0.3 s = 0.927 m
+Red box:             z after 0.3 s = 0.927 m
+5 kg (no setConst):  z after 0.3 s = 0.633 m   &lt;-- wrong!
+5 kg + mj_setConst:  z after 0.3 s = 0.927 m</pre>
+
+<p>The helper function resets the box (lesson <a href="03-06-forward-reset.html">3.6</a> explains
+<code>mj_resetData</code>) and drops it for 0.3 s. Going through the results:</p>
+
+<ul>
+<li>Changing <code>model.opt.gravity</code> works immediately: on the Moon the box has only fallen 7 cm instead of
+44 cm.</li>
+<li>Changing the colour (<code>rgba</code>) affects only drawing, so the physics is identical.</li>
+<li>Changing the mass to 5 kg <em>should</em> make no difference (in free fall, every mass falls the same way) — but
+the box suddenly falls much faster. This is a real bug in the program, not in MuJoCo.</li>
+<li>After calling <code>mujoco.mj_setConst(model, data)</code>, the result is correct again.</li>
+</ul>
+
+<p>What went wrong? When the XML is compiled, MuJoCo pre-computes some quantities that depend on masses (for
+example the total mass of each subtree, <code>model.body_subtreemass</code>, and per-joint inertia constants used to
+speed up the dynamics). Writing a new <code>body_mass</code> doesn't update those, so part of the computation used the
+new mass (gravity force = 5 kg × g) and part still used the old one (1 kg of inertia). The result is a box that
+accelerates five times faster than gravity allows.</p>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p>After changing masses or inertias (<code>body_mass</code>, <code>body_inertia</code>, <code>body_ipos</code>) at
+runtime, call <code>mujoco.mj_setConst(model, data)</code> before simulating again. It recomputes the derived
+constants. Forgetting this gives plausible-looking but wrong physics, with no error message.</p></div>
+
+<p>Here is a rough guide to what you can change on a compiled model:</p>
+
+<table>
+<tr><th>Kind of field</th><th>Examples</th><th>Change at runtime?</th></tr>
+<tr><td>Global options</td><td><code>opt.gravity</code>, <code>opt.timestep</code>, <code>opt.integrator</code>,
+<code>opt.wind</code></td><td>Yes, takes effect next step</td></tr>
+<tr><td>Appearance</td><td><code>geom_rgba</code>, <code>light_pos</code></td><td>Yes</td></tr>
+<tr><td>Simple physical parameters</td><td><code>geom_friction</code>, <code>dof_damping</code>,
+<code>jnt_stiffness</code>, actuator gains</td><td>Yes</td></tr>
+<tr><td>Mass and inertia</td><td><code>body_mass</code>, <code>body_inertia</code></td><td>Yes, then call
+<code>mj_setConst</code></td></tr>
+<tr><td>Shapes</td><td><code>geom_size</code></td><td>Risky: collision detection uses pre-computed bounding sizes that
+don't update. Recompile instead.</td></tr>
+<tr><td>Sizes / structure</td><td><code>nbody</code>, <code>nq</code>, adding a body or joint</td><td>No — edit the
+XML (or an <code>MjSpec</code>) and recompile</td></tr>
+</table>
+
+<p>The sizes are protected. Trying to change one raises an error:</p>
+
+<pre data-label="snippet"><code class="language-python">model.nbody = 3</code></pre>
+<pre class="output">AttributeError: property of 'MjModel' object has no setter</pre>
+
+<p>That makes sense: <code>nbody</code> is not a setting, it's a fact about the compiled model, and every array in
+the model and in every data was allocated with that size. To add or remove things you go back to the description
+and compile a new model. You'll get a small preview of doing this from Python in
+<a href="03-09-inspect-save.html">lesson 3.9</a>, and the full story in <a href="07-01-why-mjspec.html">chapter 7</a>
+(<code>MjSpec</code>).</p>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>For a quadrotor, the model holds the frame's mass and inertia, the arm length, the rotor positions and how much
+thrust each actuator produces per unit of control. The data holds where the drone is, how it's tilted, how fast it's
+moving and spinning, and the four motor commands you are sending right now. When you train a hover policy with RL next
+month, a common trick ("domain randomisation") is to change <code>model.body_mass</code> slightly at the start of every
+episode so the policy doesn't overfit to one exact drone — and now you know to call <code>mj_setConst</code>
+afterwards.</p></div>
+
+<div class="callout advanced"><div class="callout-title">For advanced readers</div>
+<p>Under the Python objects are the C structs <code>mjModel</code> and <code>mjData</code>. The NumPy arrays you see
+(<code>model.body_mass</code>, <code>data.qpos</code>) are <em>views</em> into the C memory, not copies (see
+<a href="01-03-views-vs-copies.html">lesson 1.3</a>), which is why writing <code>data.qpos[0] = 0.5</code> changes
+the simulation directly. Each <code>MjData</code> also reserves a block of scratch memory (the "arena") for contacts
+and constraints; its size is set by <code>&lt;size memory="..."/&gt;</code> from
+<a href="02-10-option-compiler.html">lesson 2.10</a>. The official reference is the
+<a href="https://mujoco.readthedocs.io/en/latest/overview.html">MuJoCo overview</a> and the
+<a href="https://mujoco.readthedocs.io/en/latest/APIreference/APItypes.html">API types page</a>.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>For each item, say whether it lives in the model or in
+the data: (a) the radius of a sphere geom, (b) the current angle of a hinge, (c) the timestep, (d) the world position
+of a body, (e) the control signal you send to a motor, (f) the name of a joint.</p>
+<details class="solution"><summary>Show Solution</summary><p>(a) model (<code>geom_size</code>), (b) data
+(<code>qpos</code>), (c) model (<code>opt.timestep</code>), (d) data (<code>xpos</code> — it changes as things move),
+(e) data (<code>ctrl</code> — it changes every step), (f) model (names are part of the description).</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>A model has 3 bodies in its XML (not counting
+<code>&lt;worldbody&gt;</code> itself). What is <code>model.nbody</code>, and what is
+<code>model.body_mass[0]</code>?</p>
+<details class="solution"><summary>Show Solution</summary><p><code>nbody</code> is 4, because the world body counts
+as body 0. <code>body_mass[0]</code> is 0: the world has no mass.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>You want to compare how a pendulum swings with and
+without air resistance, at the same time, in one program. Do you need two models or two datas? What if you wanted to
+compare a 1 m rod with a 2 m rod?</p>
+<details class="solution"><summary>Show Solution</summary><p>Air resistance (e.g. <code>opt.viscosity</code> or
+<code>opt.density</code>) is a model setting, so two situations with the same model aren't enough: you need two models
+(load the XML twice and change the option in one of them), each with its own data. The same goes for a different rod
+length — that is a change in shape and mass, so it's a different model (ideally a different XML or a recompiled
+spec). Two datas from one model only differ in <em>state</em>.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

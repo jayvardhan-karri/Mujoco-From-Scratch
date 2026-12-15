@@ -1,0 +1,278 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="0.9">
+<article class="lesson">
+
+<p>You're learning on Windows now, but your robots will eventually run <strong>ROS 2 Jazzy</strong> on
+<strong>Ubuntu 24.04</strong>. The good news: everything in this course works the same on Ubuntu, and because Ubuntu
+24.04's own Python is 3.12, setting up is <em>simpler</em> there — there's only one Python to worry about. This lesson
+repeats lessons 0.4–0.8 for Ubuntu, adds the Linux-specific bits (headless rendering, WSL2), and previews how a venv will
+coexist with ROS 2. You can skip it until you have an Ubuntu machine and come back later.</p>
+
+<div class="callout note"><div class="callout-title">Note</div>
+<p>This course was written and tested on Windows 11. The Ubuntu commands in this lesson (marked <em>not executed by the
+author</em>) were <strong>not run on the author's machine</strong>; they follow the official Ubuntu, uv and MuJoCo
+documentation. The Python programs are the same files you already ran on Windows.</p></div>
+
+<h2>Step 1: system packages</h2>
+
+<p>Ubuntu 24.04 ships Python 3.12 as <code>python3</code>, but not the module that creates virtual environments. Install
+it, plus git:</p>
+
+<pre data-label="bash — not executed by the author"><code class="language-bash">sudo apt update
+sudo apt install -y python3.12-venv python3-pip git
+python3 --version        # should print Python 3.12.x</code></pre>
+
+<p>On Ubuntu the command is <code>python3</code>, not <code>python</code> (there is no <code>python</code> command unless
+you install the <code>python-is-python3</code> package). Inside an activated venv, both <code>python</code> and
+<code>python3</code> work.</p>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p>On Ubuntu 24.04, <code>pip install mujoco</code> <em>outside</em> a virtual environment fails with
+<code>error: externally-managed-environment</code>. That's deliberate (PEP 668): the system Python belongs to
+<code>apt</code>, and pip installing into it could break Ubuntu tools — and ROS. Don't "fix" it with
+<code>--break-system-packages</code>. Use a venv, exactly as on Windows.</p></div>
+
+<h2>Step 2: uv (optional but recommended)</h2>
+
+<pre data-label="bash — not executed by the author"><code class="language-bash">curl -LsSf https://astral.sh/uv/install.sh | sh
+# open a new terminal (or: source ~/.bashrc), then
+uv --version</code></pre>
+
+<h2>Step 3: the project venv and MuJoCo</h2>
+
+<p>The same commands as lesson 0.5, with Linux paths: <code>.venv/bin/</code> instead of <code>.venv\Scripts\</code>, and
+<code>source</code> to activate:</p>
+
+<pre data-label="bash — not executed by the author"><code class="language-bash">mkdir -p ~/mujoco_from_scratch &amp;&amp; cd ~/mujoco_from_scratch
+uv venv --python 3.12 .venv          # or, without uv:  python3 -m venv .venv
+source .venv/bin/activate            # prompt now starts with (.venv)
+uv pip install mujoco numpy scipy matplotlib mediapy "imageio[ffmpeg]" "gymnasium[mujoco]" stable-baselines3
+python examples/ch00/check_install.py</code></pre>
+
+<p>If you copied your project over from Windows (with git, or a USB stick — but <strong>not</strong> the
+<code>.venv</code> folder, which only works on the machine that created it), you can recreate the exact environment with
+<code>uv pip install -r requirements.txt</code>. The lean <code>"mujoco-core[rendering]"</code> option from lesson 0.5
+works the same on Linux.</p>
+
+<table>
+<tr><th>Windows (PowerShell)</th><th>Ubuntu (bash)</th></tr>
+<tr><td><code>.venv\Scripts\python.exe</code></td><td><code>.venv/bin/python</code></td></tr>
+<tr><td><code>.venv\Scripts\Activate.ps1</code></td><td><code>source .venv/bin/activate</code></td></tr>
+<tr><td><code>py -3.12 -m venv .venv</code></td><td><code>python3 -m venv .venv</code></td></tr>
+<tr><td><code>where.exe python</code></td><td><code>which -a python3</code></td></tr>
+<tr><td><code>examples\ch00\first_simulation.py</code></td><td><code>examples/ch00/first_simulation.py</code></td></tr>
+</table>
+
+<div class="callout tip"><div class="callout-title">Tip</div>
+<p>Write paths in your Python code with <code>pathlib.Path</code> and forward slashes (or the <code>/</code> operator),
+as this course's examples do, and the same file runs on both systems. Backslashes in strings (<code>"models\new.xml"</code>)
+break on Linux — and even on Windows <code>\n</code> becomes a newline! <a href="01-01-python-refresher.html">Lesson 1.1</a>
+shows <code>pathlib</code>.</p></div>
+
+<h2>Step 4: graphics — viewer windows and headless rendering</h2>
+
+<p>MuJoCo draws with OpenGL. On a normal Ubuntu desktop with working graphics drivers, the viewer
+(<code>python -m mujoco.viewer</code>), MuJoCo Studio and <code>mujoco.Renderer</code> just work. For NVIDIA GPUs, install
+the proprietary driver (Ubuntu's <em>Additional Drivers</em> tool, or <code>sudo ubuntu-drivers install</code>) for good
+performance.</p>
+
+<p>Things change when there is <strong>no screen</strong> — an SSH session, a cloud machine, a Docker container, an RL
+training server. A window-based OpenGL context can't be created there. MuJoCo lets you choose another OpenGL backend for
+<code>mujoco.Renderer</code> with the environment variable <code>MUJOCO_GL</code>:</p>
+
+<table>
+<tr><th><code>MUJOCO_GL</code></th><th>What it uses</th><th>When</th></tr>
+<tr><td>(unset) or <code>glfw</code></td><td>A normal (possibly hidden) window via GLFW</td><td>Desktops; the default</td></tr>
+<tr><td><code>egl</code></td><td>GPU rendering without a display (EGL)</td><td>Headless machines with a GPU driver — fast</td></tr>
+<tr><td><code>osmesa</code></td><td>Pure software rendering on the CPU (OSMesa)</td><td>Headless machines without a GPU — slow but works anywhere</td></tr>
+</table>
+
+<pre data-label="bash — not executed by the author"><code class="language-bash">sudo apt install -y libegl1 libosmesa6       # the system libraries for the two headless backends
+MUJOCO_GL=egl python examples/ch00/check_rendering.py
+MUJOCO_GL=osmesa python examples/ch00/check_rendering.py</code></pre>
+
+<p><code>check_rendering.py</code> renders one small image off-screen and prints its size and average brightness — a
+quick test that rendering works on a new machine:</p>
+
+<pre data-file="examples/ch00/check_rendering.py"><code class="language-python"># Check that off-screen rendering works (useful on Ubuntu, WSL2 and headless servers).
+import os
+
+import mujoco
+
+print("MUJOCO_GL =", os.environ.get("MUJOCO_GL", "(not set: platform default)"))
+
+model = mujoco.MjModel.from_xml_string("""
+&lt;mujoco&gt;
+  &lt;worldbody&gt;
+    &lt;light pos="0 0 2"/&gt;
+    &lt;geom type="plane" size="1 1 0.1" rgba="0.8 0.8 0.8 1"/&gt;
+    &lt;geom type="sphere" pos="0 0 0.2" size="0.2" rgba="0.9 0.2 0.2 1"/&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;""")
+data = mujoco.MjData(model)
+mujoco.mj_forward(model, data)
+
+with mujoco.Renderer(model, height=120, width=160) as renderer:
+    renderer.update_scene(data)
+    image = renderer.render()
+
+print("image shape:", image.shape, "dtype:", image.dtype)
+print("mean brightness:", round(float(image.mean()), 1), "(0 would mean a black image: something is wrong)")</code></pre>
+
+<p>On the author's Windows laptop (no <code>MUJOCO_GL</code> set):</p>
+
+<pre class="output">MUJOCO_GL = (not set: platform default)
+image shape: (120, 160, 3) dtype: uint8
+mean brightness: 135.1 (0 would mean a black image: something is wrong)</pre>
+
+<p>On Ubuntu with <code>MUJOCO_GL=egl</code> the first line changes to <code>MUJOCO_GL = egl</code>; the image should be
+the same.</p>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p><code>MUJOCO_GL</code> is read when MuJoCo's rendering code is first imported, so it must be set <em>before</em> the
+program starts (as above) or at the very top of the script before <code>import mujoco</code>
+(<code>os.environ["MUJOCO_GL"] = "egl"</code>). The <code>egl</code> and <code>osmesa</code> values are Linux-only: on
+Windows, MuJoCo rejects them with <code>RuntimeError: invalid value for environment variable MUJOCO_GL: egl</code>
+(the author checked this one). The interactive viewer
+always needs a real display.</p></div>
+
+<h2>Laptops with two GPUs (hybrid graphics)</h2>
+
+<p>Most laptops with an NVIDIA GPU have <em>hybrid graphics</em>: the integrated GPU (Intel or AMD, inside the CPU)
+always drives the screen, and the NVIDIA GPU renders the programs that ask for it. Without a hardware switch (a
+<em>MUX</em>), every frame the NVIDIA GPU renders is copied into the integrated GPU's framebuffer to reach the screen.
+That holds on Windows and on Ubuntu, even after <code>sudo prime-select nvidia</code>: PRIME only decides which GPU
+<em>renders</em>. For MuJoCo the copy itself does not matter (a 60 Hz viewer is tiny next to the copy bandwidth), and
+headless rendering (<code>MUJOCO_GL=egl</code>, RL training, chapter 16's GPU simulation) never touches the display.
+What matters is <strong>which GPU a program actually renders on</strong>, because it can quietly end up on the weaker one.</p>
+
+<p>The course ships a checker that answers this and also tries every MuJoCo Studio window mode. Each test runs in its
+own process, each window closes by itself after about 2 seconds, and nothing on the machine is changed:</p>
+
+<pre><code class="language-bash">.venv/bin/python tools/gpu_display_check.py              # Ubuntu
+.venv\Scripts\python.exe tools\gpu_display_check.py      # Windows (PowerShell)</code></pre>
+
+<p>On the author's Windows laptop (AMD integrated GPU + RTX 3050 Ti, paths shortened):</p>
+
+<pre class="output">1. System
+  OS        Windows-11-10.0.26300-SP0
+  Python    3.12.13  (D:\Robotics\mujoco-from-scratch\.venv\Scripts\python.exe)
+  MuJoCo    4.1.0
+  NVIDIA    NVIDIA GeForce RTX 3050 Ti Laptop GPU, 621.40, 4096 MiB
+
+2. Classic OpenGL path (mujoco.Renderer, same as mujoco.viewer)
+  default                    OK    NVIDIA GeForce RTX 3050 Ti Laptop GPU/PCIe/SSE2 (NVIDIA Corporation) | image mean 82
+
+3. MuJoCo Studio
+  gfx=(default)              FAIL  ValueError: Target not found: (exit code 3221226505)
+  gfx=opengl                 FAIL  ValueError: Target not found: (exit code 3221226505)
+  gfx=opengl_headless        OK    ran 2.1 s, 106 frames
+  gfx=vulkan                 FAIL  ValueError: Target not found: (exit code 3221226505)
+  gfx=web (browser viewer)   OK    ran 2.0 s, 115 frames</pre>
+
+<p>On Ubuntu the checker also prints your desktop session (Wayland or Xorg), <code>prime-select query</code>,
+the desktop's OpenGL renderer from <code>glxinfo -B</code> (install it with <code>sudo apt install mesa-utils</code>), and
+tests <code>MUJOCO_GL=egl</code> / <code>osmesa</code> and the NVIDIA offload variables. How to put a program on the
+NVIDIA GPU:</p>
+
+<table>
+<tr><th></th><th>Windows</th><th>Ubuntu</th></tr>
+<tr><td>Check which GPU renders</td><td>Task Manager → Processes → "GPU engine" column (right-click a column header to add it), or the checker</td>
+<td><code>glxinfo -B</code>, <code>nvidia-smi</code> (lists processes using the GPU), or the checker</td></tr>
+<tr><td>One program on NVIDIA</td><td>Settings → System → Display → Graphics → add <code>python.exe</code> →
+Options → High performance (add both the venv's and the base Python's <code>python.exe</code>; the checker prints
+both)</td><td><code>prime-run python script.py</code>, or set <code>__NV_PRIME_RENDER_OFFLOAD=1</code> and
+<code>__GLX_VENDOR_LIBRARY_NAME=nvidia</code></td></tr>
+<tr><td>Everything on NVIDIA</td><td>NVIDIA Control Panel → Manage 3D settings → Preferred graphics processor</td>
+<td><code>sudo prime-select nvidia</code>, then log out and in</td></tr>
+</table>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div>
+<p>The author tested whether the MuJoCo Studio window crash above depends on the GPU: with <code>python.exe</code> forced
+to the NVIDIA GPU, and then to the integrated AMD GPU, the classic path switched GPUs as expected (the checker reported
+"AMD Radeon(TM) Graphics" in the second run), but Studio failed in exactly the same three window modes both times.
+So the crash is <strong>not</strong> caused by hybrid graphics; it is in Studio 4.1.0's window code, and
+<code>--gfx=opengl_headless</code> (still a normal window) avoids it on either GPU.</p></div>
+
+<div class="callout ros2"><div class="callout-title">Wayland or Xorg?</div>
+<p>Ubuntu 24.04 starts a <strong>Wayland</strong> desktop session by default; <strong>Xorg</strong> is the classic X11
+session. MuJoCo's classic viewer opens its window through X11 (on Wayland that means XWayland) and normally works in
+both. MuJoCo Studio's documentation says its <code>opengl</code> window needs an X11 session and falls back to
+<code>opengl_headless</code> under Wayland. If a viewer window misbehaves on Wayland, try the same fix many people use for
+Gazebo: log out, click the gear icon on the login screen and choose <em>Ubuntu on Xorg</em>
+(<code>echo $XDG_SESSION_TYPE</code> tells you which one you are in). The author could not test this on Ubuntu; run
+the checker in both sessions to see what your machine does.</p></div>
+
+<h2>Option: Ubuntu inside Windows with WSL2</h2>
+
+<p>You don't need a second PC to try Ubuntu. <strong>WSL2</strong> (Windows Subsystem for Linux) runs a real Ubuntu
+inside Windows 11. In an administrator PowerShell:</p>
+
+<pre data-label="powershell — not executed by the author"><code class="language-powershell">wsl --install -d Ubuntu-24.04</code></pre>
+
+<p>After a reboot and choosing a Linux user name, you get an Ubuntu terminal; follow steps 1–3 above inside it. Windows
+11 includes <strong>WSLg</strong>, which displays Linux GUI windows on your Windows desktop, so
+<code>python -m mujoco.viewer</code> opens a normal-looking window. WSL2 is also the way to use GPU-accelerated JAX
+(for MJX) on a Windows PC, because JAX's GPU builds are Linux-only (<a href="13-05-gpu-sim.html">lesson 13.5</a>).</p>
+
+<div class="callout tip"><div class="callout-title">Tip</div>
+<p>Keep your WSL projects inside the Linux file system (e.g. <code>~/mujoco_from_scratch</code>), not under
+<code>/mnt/c/...</code>. Accessing Windows drives from WSL is much slower, which you'll notice when installing packages.
+VS Code's <strong>WSL</strong> extension lets you edit those files from Windows.</p></div>
+
+<h2>Preview: a venv that can also see ROS 2</h2>
+
+<p>ROS 2 Jazzy is installed with <code>apt</code> into <code>/opt/ros/jazzy</code>, and its Python library
+<code>rclpy</code> is compiled for Ubuntu's system Python 3.12. To use ROS 2 and MuJoCo in the same program, the venv
+must be built on the <em>system</em> Python and allowed to see system-installed packages:</p>
+
+<pre data-label="bash — not executed by the author"><code class="language-bash">source /opt/ros/jazzy/setup.bash                       # makes ROS 2 (and rclpy) available
+python3 -m venv --system-site-packages .venv-ros       # or: uv venv --python /usr/bin/python3 --system-site-packages .venv-ros
+source .venv-ros/bin/activate
+pip install mujoco                                     # MuJoCo goes into the venv
+python -c "import rclpy, mujoco; print('both work')"</code></pre>
+
+<p><code>--system-site-packages</code> lets the venv fall back to packages installed by <code>apt</code> (which ROS's
+Python code depends on), while anything you install in the venv takes priority. We point uv explicitly at
+<code>/usr/bin/python3</code> because, by default, uv prefers its own downloaded Pythons — and <code>rclpy</code> must
+run on Ubuntu's. <a href="14-02-ubuntu-ros-python.html">Lesson 14.2</a> covers this properly, including the pitfalls
+(for example two different NumPy versions).</p>
+
+<div class="callout ros2"><div class="callout-title">Looking ahead to ROS 2</div>
+<p>This is the payoff for choosing Python 3.12 back in <a href="00-04-python-312.html">lesson 0.4</a>: your Windows venv,
+your Ubuntu venv and ROS 2 Jazzy all use the same Python version, so every script from this course runs next to
+<code>rclpy</code> unchanged.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>On a fresh Ubuntu 24.04, <code>pip install mujoco</code>
+prints <code>error: externally-managed-environment</code>. What should you do?</p>
+<details class="solution"><summary>Show Solution</summary><p>Create and activate a virtual environment
+(<code>python3 -m venv .venv</code> or <code>uv venv --python 3.12 .venv</code>, then
+<code>source .venv/bin/activate</code>) and install there. Don't use <code>--break-system-packages</code>.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>You SSH into a lab server with an NVIDIA GPU and no monitor,
+and <code>mujoco.Renderer</code> fails to create an OpenGL context. What do you try first?</p>
+<details class="solution"><summary>Show Solution</summary><p>Run with <code>MUJOCO_GL=egl</code> (GPU rendering without a
+display), e.g. <code>MUJOCO_GL=egl python examples/ch00/check_rendering.py</code>. If there's no usable GPU driver,
+fall back to <code>MUJOCO_GL=osmesa</code> (software, slower).</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>Why can't you copy the <code>.venv</code> folder from Windows
+to Ubuntu?</p>
+<details class="solution"><summary>Show Solution</summary><p>A venv contains platform-specific executables
+(<code>python.exe</code>, compiled <code>.pyd</code> extension modules) and absolute paths to the Python it was created
+from. Copy <code>requirements.txt</code> instead and recreate the venv on Ubuntu.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

@@ -1,0 +1,9 @@
+<!-- broken_model.xml: deliberately broken (lesson 2.1). Can you spot the bug? -->
+<mujoco model="broken">
+  <worldbody>
+    <body name="ball" pos="0 0 1">
+      <freejoint/>
+      <geom type="sphere" size="0.1">
+    </body>
+  </worldbody>
+</mujoco>

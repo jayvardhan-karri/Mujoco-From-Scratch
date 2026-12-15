@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="14.x">
+<article class="lesson">
+
+<p>This chapter connected MuJoCo to the ROS 2 world you will work in on Ubuntu 24.04. You did not learn ROS 2 itself —
+you learned where MuJoCo plugs into it, and you built and tested the MuJoCo side so that the ROS side is mostly
+plumbing.</p>
+
+<h2>Chapter review</h2>
+<ul>
+<li><a href="14-01-big-picture.html">14.1 — The big picture.</a> ROS 2 nodes exchange typed messages on topics, with
+QoS settings that must be compatible. tf2 tracks frames; <code>robot_state_publisher</code> turns URDF +
+<code>/joint_states</code> into tf. A simulator publishes <code>/clock</code> and other nodes run with
+<code>use_sim_time:=true</code>. Three architectures: your own rclpy bridge, mujoco_ros2_control (MuJoCo 3.12 via
+<code>mujoco_vendor</code>), community packages. For drones, PX4 SITL + Gazebo is the standard ROS stack; MuJoCo is for
+controller design, RL and quick ROS tests.</li>
+<li><a href="14-02-ubuntu-ros-python.html">14.2 — Python environments on Ubuntu.</a> Base a venv on
+<code>/usr/bin/python3</code> (3.12) with <code>--system-site-packages</code>; in each terminal source
+<code>/opt/ros/jazzy/setup.bash</code>, then activate the venv; verify with <code>check_env.py</code>. With colcon, add
+<code>COLCON_IGNORE</code> to the venv and make sure <code>ros2 run</code> uses the venv's Python.</li>
+<li><a href="14-03-bridge-node.html">14.3 — A minimal bridge node.</a> A ROS-free <code>ArmSim</code>/<code>DroneSim</code>
+class (tested on Windows) and thin rclpy nodes: a wall-clock timer applies the latest command, advances the sim by one
+period, and publishes <code>/clock</code>, <code>/joint_states</code> (or <code>/odom</code>, <code>/imu</code>, tf) stamped
+with simulated time. Quaternions: MuJoCo <code>[w, x, y, z]</code> → ROS <code>x, y, z, w</code>.</li>
+<li><a href="14-04-urdf-mjcf.html">14.4 — URDF ↔ MJCF.</a> Keep the URDF/xacro as the master; resolve
+<code>package://</code> URIs; load with <code>MjSpec</code>; add actuators, sensors and scene in code; watch
+<code>fusestatic</code>/<code>discardvisual</code>; check agreement with a script. MJCF → URDF is lossy.</li>
+<li><a href="14-05-ros2-control.html">14.5 — ros2_control with MuJoCo.</a> The plugin
+<code>mujoco_ros2_control/MujocoSystemInterface</code> + <code>mujoco_model</code> parameter + the package's own
+<code>ros2_control_node</code>; MJCF actuators must match the declared command interfaces; controllers such as the
+<code>joint_trajectory_controller</code> are the same as on hardware.</li>
+</ul>
+
+<h2>Glossary</h2>
+<table>
+<tr><th>Term</th><th>Meaning</th></tr>
+<tr><td>node</td><td>a ROS 2 program (or object) with one job; written in Python with <code>rclpy</code></td></tr>
+<tr><td>topic / message</td><td>named channel / typed record sent on it (e.g. <code>sensor_msgs/msg/JointState</code>)</td></tr>
+<tr><td>QoS</td><td>delivery settings of a publisher/subscriber (reliability, depth, ...); must be compatible</td></tr>
+<tr><td>tf2</td><td>ROS library and topics (<code>/tf</code>, <code>/tf_static</code>) tracking coordinate frames</td></tr>
+<tr><td><code>robot_description</code></td><td>the robot's URDF as a string, published by <code>robot_state_publisher</code></td></tr>
+<tr><td><code>/clock</code>, <code>use_sim_time</code></td><td>simulated time topic / parameter telling a node to follow it</td></tr>
+<tr><td>xacro</td><td>URDF with macros; expanded to URDF by the <code>xacro</code> tool</td></tr>
+<tr><td><code>package://</code></td><td>ROS URI for a file inside a package; must be resolved before MuJoCo can open it</td></tr>
+<tr><td>colcon</td><td>the ROS 2 build tool for workspaces</td></tr>
+<tr><td>ros2_control</td><td>framework of hardware interfaces, controller manager and controllers</td></tr>
+<tr><td>JTC</td><td><code>joint_trajectory_controller</code>; follows joint trajectories; action <code>follow_joint_trajectory</code></td></tr>
+<tr><td><code>mujoco_vendor</code></td><td>ROS package that provides the MuJoCo C library (3.12.0) to mujoco_ros2_control</td></tr>
+</table>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+
+<div class="question"><p><strong>Question #1</strong></p><p>Match each need to an architecture — own bridge node,
+mujoco_ros2_control, or no bridge at all: (a) training a hover policy with PPO; (b) testing your trained policy as a ROS 2
+node that reads <code>/odom</code>; (c) a UR5e arm that will be driven by MoveIt on the real robot.</p>
+<details class="solution"><summary>Show Solution</summary><p>(a) No bridge: plain Python/Gymnasium (chapter 13) is faster
+and simpler. (b) Own bridge node, like the drone variant of lesson 14.3. (c) mujoco_ros2_control, so the controllers and
+MoveIt configuration are the same in sim and on hardware.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>What is wrong with this line from a bridge node?</p>
+<pre><code class="language-python">msg.pose.pose.orientation.x, msg.pose.pose.orientation.y, \
+    msg.pose.pose.orientation.z, msg.pose.pose.orientation.w = data.xquat[body_id]</code></pre>
+<details class="solution"><summary>Show Solution</summary><p><code>data.xquat</code> is <code>[w, x, y, z]</code>, so
+<code>w</code> lands in <code>x</code> and everything shifts by one. A level body (<code>[1, 0, 0, 0]</code>) is reported
+as a 180° rotation about x. Use <code>quat_wxyz_to_xyzw(data.xquat[body_id])</code>. (A second, smaller issue: assign
+plain <code>float</code>s, not NumPy scalars.)</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>On Ubuntu, <code>check_env.py</code> prints
+<code>in a venv: True</code>, <code>mujoco 4.1.0</code> but <code>rclpy: MISSING</code> and
+<code>ROS_DISTRO: (not set - ROS not sourced)</code>. Fix it.</p>
+<details class="solution"><summary>Show Solution</summary><p>Run <code>source /opt/ros/jazzy/setup.bash</code> in that
+terminal (then re-activate the venv to keep it first on <code>PATH</code>), or put both lines in an
+<code>env.sh</code> you source every time.</p></details></div>
+
+<div class="question"><p><strong>Question #4</strong></p><p>A colleague converts a URDF to MJCF, and the robot falls
+through the floor at its gripper while the arm links collide fine. The URDF's gripper has only <code>&lt;visual&gt;</code>
+elements. Explain.</p>
+<details class="solution"><summary>Show Solution</summary><p>MuJoCo turns URDF <code>&lt;visual&gt;</code> elements into
+non-colliding geoms (<code>contype=0</code>, <code>conaffinity=0</code>) — or drops them entirely with the URDF default
+<code>discardvisual="true"</code>. Without <code>&lt;collision&gt;</code> elements, the gripper has nothing that collides.
+Add collision geometry (primitives) in the URDF or in the MjSpec post-processing.</p></details></div>
+
+<div class="question"><p><strong>Question #5</strong></p><p>Why does mujoco_ros2_control accept an MJCF that works with
+MuJoCo 3.12 but may reject one that uses <code>&lt;option fricmix="min"/&gt;</code>, even though your Python
+<code>import mujoco</code> loads it fine?</p>
+<details class="solution"><summary>Show Solution</summary><p>The plugin uses the MuJoCo C library from
+<code>mujoco_vendor</code> (3.12.0), not your pip MuJoCo 4.1. <code>fricmix</code> was added in 4.1, so 3.12's parser does
+not know the attribute.</p></details></div>
+
+<div class="question"><p><strong>Question #6 (programming)</strong></p><p>ROS commands often address joints by name. Write a
+subclass <code>NamedArmSim(ArmSim)</code> with a method <code>set_ctrl_by_name(names, values)</code> that sets only the
+named actuators (in any order), keeps the others unchanged, still clips to <code>ctrlrange</code>, and raises
+<code>ValueError</code> for unknown names. Test it on <code>two_link_arm.xml</code>.</p>
+<details class="solution"><summary>Show Solution</summary>
+<pre data-file="examples/ch14/exercise_named_command.py"><code class="language-python">"""Chapter 14 quiz solution: command joints by NAME (like a ROS JointState-style command)."""
+from pathlib import Path
+
+import numpy as np
+
+from bridge_core import ArmSim
+
+
+class NamedArmSim(ArmSim):
+    def set_ctrl_by_name(self, names, values):
+        """Set only the named actuators; leave the others at their current command."""
+        if len(names) != len(values):
+            raise ValueError("names and values must have the same length")
+        ctrl = self.data.ctrl.copy()
+        for name, value in zip(names, values):
+            ctrl[self.actuator_names.index(name)] = value   # ValueError for unknown names
+        self.set_ctrl(ctrl)
+
+
+sim = NamedArmSim(Path(__file__).resolve().parent / "two_link_arm.xml")
+sim.set_ctrl_by_name(["elbow"], [-1.0])          # only the elbow
+sim.advance(1.0)
+print("ctrl after elbow-only command:", sim.data.ctrl)
+sim.set_ctrl_by_name(["elbow", "shoulder"], [0.5, 9.0])   # order free; 9.0 gets clipped
+print("ctrl after reordered command :", sim.data.ctrl)
+sim.advance(1.0)
+print("positions:", np.round(sim.joint_state()["position"], 3))
+try:
+    sim.set_ctrl_by_name(["wrist"], [0.0])
+except ValueError as e:
+    print("ValueError:", e)</code></pre>
+<pre class="output">ctrl after elbow-only command: [ 0. -1.]
+ctrl after reordered command : [2.9 0.5]
+positions: [1.271 0.621]
+ValueError: 'wrist' is not in list</pre>
+<p>Copying <code>data.ctrl</code> first keeps the other actuators' commands; reusing <code>set_ctrl</code> keeps the
+clipping in one place (the shoulder command 9.0 became 2.9). <code>list.index</code> raises the
+<code>ValueError</code> for unknown names for free.</p></details></div>
+
+<div class="question"><p><strong>Question #7 (programming)</strong></p><p>Before trusting a 100 Hz bridge, measure how much
+faster than real time each simulation can run. Advance both <code>ArmSim</code> and the X2 <code>DroneSim</code> by 1000
+ticks of 10 ms, including the state reads the node would do, and print the real-time factor (simulated seconds ÷ wall
+seconds).</p>
+<details class="solution"><summary>Show Solution</summary>
+<pre data-file="examples/ch14/exercise_realtime_factor.py"><code class="language-python">"""Chapter 14 quiz solution: how much faster than real time can each bridge run?
+
+Real-time factor (RTF) = simulated seconds / wall-clock seconds. A bridge ticking at a
+fixed rate needs RTF &gt; 1 (with margin) to keep up with real time.
+"""
+import time
+from pathlib import Path
+
+from bridge_core import ArmSim, DroneSim
+
+HERE = Path(__file__).resolve().parent
+MENAGERIE = HERE.parents[1] / "third_party" / "mujoco_menagerie"
+
+for label, sim in [("two-link arm", ArmSim(HERE / "two_link_arm.xml")),
+                   ("Skydio X2", DroneSim(MENAGERIE / "skydio_x2" / "scene.xml"))]:
+    start = time.perf_counter()
+    for _ in range(1000):                 # 1000 bridge ticks of 10 ms = 10 s of sim time
+        sim.advance(0.01)
+        if isinstance(sim, ArmSim):
+            sim.joint_state()
+        else:
+            sim.odometry(), sim.imu()
+    wall = time.perf_counter() - start
+    print(f"{label:13s}: {sim.time:.1f} s simulated in {wall:.3f} s wall -&gt; RTF ~ {sim.time / wall:.0f}x")</code></pre>
+<pre class="output">two-link arm : 10.0 s simulated in 0.022 s wall -&gt; RTF ~ 448x
+Skydio X2    : 10.0 s simulated in 0.024 s wall -&gt; RTF ~ 416x</pre>
+<p>Your numbers will differ (they depend on the computer and vary from run to run). Both models run hundreds of times
+faster than real time, so a Python bridge at 100 Hz spends well under 1% of each tick on physics; the ROS message
+handling will cost more than MuJoCo does. A big model (a humanoid, many contacts) can change that picture — measure
+before you choose a bridge rate.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

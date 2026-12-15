@@ -1,0 +1,660 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="16.3">
+<article class="lesson">
+
+<p>Before you spend an afternoon making a model GPU-friendly, you want to know: will it run on MJX? On MuJoCo Warp?
+And if it runs, is it the same simulation? Feature tables in blog posts and old notebooks go stale quickly — MJX
+and MuJoCo Warp changed a lot during 2025 and 2026. In this lesson you read the answer from the most reliable source
+there is, the <em>installed</em> packages, and build a script that simply tries a model on both and reports the real
+error messages. You will meet four outcomes, and only one of them is an error message:</p>
+
+<ol>
+<li><strong>Refused</strong>: <code>put_model</code> raises <code>NotImplementedError</code>. Annoying but honest.</li>
+<li><strong>Refused late</strong>: loading works, the first step fails.</li>
+<li><strong>Runs, but differently</strong>: a feature is silently ignored or approximated. The dangerous one.</li>
+<li><strong>Runs, but slowly</strong>: supported, but through a general (slow, slow-to-compile) code path.</li>
+</ol>
+
+<h2>Where the support lists live</h2>
+
+<p>Both packages are plain Python, so you can read them. Open
+<code>.venv\Lib\site-packages\mujoco_warp\_src\io.py</code> (on Ubuntu:
+<code>.venv/lib/python3.12/site-packages/…</code>) and search for <code>NotImplementedError</code>. Near the top of
+<code>put_model</code> you will find this loop:</p>
+
+<pre data-label="mujoco_warp/_src/io.py (excerpt, MuJoCo Warp 4.1.0)"><code class="language-python">  # model: check supported features in array types
+  for field, field_type, mj_type in (
+    (mjm.actuator_trntype, types.TrnType, mujoco.mjtTrn),
+    (mjm.actuator_dyntype, types.DynType, mujoco.mjtDyn),
+    (mjm.actuator_gaintype, types.GainType, mujoco.mjtGain),
+    (mjm.actuator_biastype, types.BiasType, mujoco.mjtBias),
+    (mjm.eq_type, types.EqType, mujoco.mjtEq),
+    (mjm.geom_type, types.GeomType, mujoco.mjtGeom),
+    (mjm.sensor_type, types.SensorType, mujoco.mjtSensor),
+    ...
+  ):
+    missing = ~np.isin(field, field_type)
+    if missing.any():
+      names = [mj_type(v).name for v in field[missing]]
+      raise NotImplementedError(f"{names} not supported.")</code></pre>
+
+<p>So the rule is simple: MuJoCo Warp declares enums such as <code>types.SensorType</code> in
+<code>mujoco_warp/_src/types.py</code>, listing only the values it implements, and <code>put_model</code> refuses any
+model that uses a value outside them. MJX does the same in <code>mujoco/mjx/_src/io.py</code>
+(<code>_put_model_jax</code> and <code>_put_option</code>) with the enums of <code>mujoco/mjx/_src/types.py</code>.
+Its source even says so in comments, for example <code># unsupported: IMPLICIT</code> under
+<code>IntegratorType</code>. The collision functions live in tables: <code>_COLLISION_FUNC</code> in
+<code>mjx/_src/collision_driver.py</code> and <code>MJ_COLLISION_TABLE</code> in
+<code>mujoco_warp/_src/collision_driver.py</code>.</p>
+
+<div class="callout note"><div class="callout-title">Note</div><p>Folders called <code>_src</code> are private: the
+developers can move things between versions without warning. Reading them is the best way to know what <em>your</em>
+installed version does; just don't build your training code on private imports. "MJX" in this lesson means MJX's JAX
+implementation (the default, <code>impl="jax"</code>). MJX can also run on top of MuJoCo Warp
+(<code>mjx.put_model(m, impl="warp")</code>), which then has Warp's feature set — but on Windows that needs
+JAX with CUDA, which only exists on Linux (lesson <a href="13-05-gpu-sim.html">13.5</a>).</p></div>
+
+<h2>Turning the source into tables</h2>
+
+<p>Instead of copying lists by hand, let a script compare every MuJoCo 4.1 enum value with the two packages' lists.
+It uses <code>gpulib.py</code> from lesson <a href="16-02-anatomy-of-mjx-models.html">16.2</a> for the collision
+tables.</p>
+
+<pre data-file="examples/ch16/support_tables.py"><code class="language-python">"""Lesson 16.3: read the feature-support tables straight out of the installed MJX and MuJoCo Warp.
+
+Both packages declare which MuJoCo enum values they implement (mujoco/mjx/_src/types.py and
+mujoco_warp/_src/types.py) and check every model against those lists in put_model. This script
+prints what each one LACKS, plus the geom-pair collision matrix. Private modules: may move later.
+"""
+import mujoco
+from mujoco.mjx._src import types as mjx_types
+from mujoco_warp._src import types as warp_types
+
+import gpulib  # examples/ch16/gpulib.py
+
+CATEGORIES = [("integrator", "mjtIntegrator", "IntegratorType"), ("cone", "mjtCone", "ConeType"),
+              ("solver", "mjtSolver", "SolverType"), ("geom type", "mjtGeom", "GeomType"),
+              ("transmission", "mjtTrn", "TrnType"), ("actuator dynamics", "mjtDyn", "DynType"),
+              ("actuator gain", "mjtGain", "GainType"), ("actuator bias", "mjtBias", "BiasType"),
+              ("equality", "mjtEq", "EqType"), ("tendon wrap", "mjtWrap", "WrapType"),
+              ("sensor", "mjtSensor", "SensorType"), ("enable flag", "mjtEnableBit", "EnableBit"),
+              ("disable flag", "mjtDisableBit", "DisableBit")]
+# not real model choices: placeholders, counters and the decorative/abstract geom types used for drawing
+SKIP = ("NONE", "UNDEFINED", "mjN", "ARROW", "LINE", "LABEL", "TRIANGLE", "SKIN", "DISC", "GEOM_FLEX", "PLUGIN")
+
+
+def missing(enum_name, type_name, module):
+    supported = {int(v) for v in getattr(module, type_name)}
+    names = []
+    for name, value in getattr(mujoco, enum_name).__members__.items():
+        if int(value) not in supported and not any(s in name for s in SKIP):
+            names.append(name.split("_", 1)[1].lower())
+    return ", ".join(names) or "-"
+
+
+print("What each implementation does NOT have (MuJoCo 4.1 enum values missing from its type list)")
+for label, enum_name, type_name in CATEGORIES:
+    print(f"\n{label}:\n  MJX-JAX lacks: {missing(enum_name, type_name, mjx_types)}"
+          f"\n  Warp lacks:    {missing(enum_name, type_name, warp_types)}")
+
+shapes = ["plane", "hfield", "sphere", "capsule", "ellipsoid", "cylinder", "box", "mesh"]
+print("\nCollision pairs.  Warp: P = primitive (analytic), C = convex (GJK/EPA).  MJX-JAX: + has one, - none")
+print(" " * 10 + "".join(f"{s[:7]:&gt;8s}" for s in shapes))
+for i, a in enumerate(shapes):
+    cells = []
+    for j, b in enumerate(shapes):
+        if j &lt; i or (a, b) in [("plane", "plane"), ("plane", "hfield"), ("hfield", "hfield")]:
+            cells.append(f"{'':&gt;8s}")
+            continue
+        w = {"primitive": "P", "convex": "C"}.get(gpulib.warp_collider(a, b), "?")
+        x = "+" if gpulib.mjx_has_collider(a, b) else "-"
+        cells.append(f"{w + ' ' + x:&gt;8s}")
+    print(f"{a:&gt;10s}" + "".join(cells))</code></pre>
+
+<pre class="output">What each implementation does NOT have (MuJoCo 4.1 enum values missing from its type list)
+
+integrator:
+  MJX-JAX lacks: implicit
+  Warp lacks:    -
+
+cone:
+  MJX-JAX lacks: -
+  Warp lacks:    -
+
+solver:
+  MJX-JAX lacks: pgs
+  Warp lacks:    pgs
+
+geom type:
+  MJX-JAX lacks: sdf
+  Warp lacks:    -
+
+transmission:
+  MJX-JAX lacks: slidercrank, body, so3
+  Warp lacks:    so3
+
+actuator dynamics:
+  MJX-JAX lacks: dcmotor, pid, user
+  Warp lacks:    -
+
+actuator gain:
+  MJX-JAX lacks: dcmotor, so3, pid, user
+  Warp lacks:    -
+
+actuator bias:
+  MJX-JAX lacks: dcmotor, so3, user
+  Warp lacks:    so3
+
+equality:
+  MJX-JAX lacks: flex, flexvert, flexstrain, distance
+  Warp lacks:    flexvert, distance
+
+tendon wrap:
+  MJX-JAX lacks: -
+  Warp lacks:    spool
+
+sensor:
+  MJX-JAX lacks: jointlimitpos, jointlimitvel, jointlimitfrc, tendonlimitpos, tendonlimitvel, tendonlimitfrc, insidesite, geomdist, geomnormal, geomfromto, e_potential, e_kinetic, user
+  Warp lacks:    -
+
+enable flag:
+  MJX-JAX lacks: override, energy, fwdinv, diagexact, speculative
+  Warp lacks:    override, fwdinv, diagexact, ipc, speculative
+
+disable flag:
+  MJX-JAX lacks: midphase, autoreset, nativeccd, island, multiccd
+  Warp lacks:    midphase, autoreset
+
+Collision pairs.  Warp: P = primitive (analytic), C = convex (GJK/EPA).  MJX-JAX: + has one, - none
+             plane  hfield  sphere capsule ellipso cylinde     box    mesh
+     plane                     P +     P +     P +     P +     P +     P +
+    hfield                     C +     C +     C -     C -     C +     C +
+    sphere                     P +     P +     C +     P +     P +     C +
+   capsule                             P +     C +     C +     P +     C +
+ ellipsoid                                     C +     C +     C -     C -
+  cylinder                                             C +     C -     C -
+       box                                                     C +     C +
+      mesh                                                             C +</pre>
+
+<p>What matters for you:</p>
+<ul>
+<li><strong>Integrators, cones, solvers.</strong> Both have Euler, RK4, implicitfast, both cones, CG and Newton. MJX
+lacks <code>implicit</code>; neither has PGS (MuJoCo's default is Newton, so you only notice if a model asks for
+PGS).</li>
+<li><strong>Actuators.</strong> MJX lacks the newer actuator types: <code>dcmotor</code> (redesigned in MuJoCo 3.12),
+<code>pid</code>, <code>user</code> callbacks, and slider-crank / body transmissions. Motor, position, velocity,
+general with filters, muscles and site transmissions (our drone's thrust) work in both.</li>
+<li><strong>Sensors.</strong> MJX lacks the limit sensors, <code>insidesite</code>, the geom-distance sensors and the
+energy sensors. Warp has all built-in sensors.</li>
+<li><strong>Geoms.</strong> SDF geoms only in Warp; MJX has every other type, but not every pair (the matrix).</li>
+<li><strong>New MuJoCo 4.1 features arrive late.</strong> Warp does not yet have <code>spool</code> tendon wrapping
+(new in 4.1), the <code>distance</code> equality, nor the <code>speculative</code> contact flag of 4.0. Expect this
+pattern after every MuJoCo release.</li>
+</ul>
+
+<p>Read the collision matrix like this: <code>P</code> means MuJoCo Warp has a short analytic primitive function,
+<code>C</code> means it falls back to the general convex algorithm (GJK/EPA), <code>+</code>/<code>-</code> means
+MJX-JAX has or lacks a function. Every pair works in Warp; plane against anything and sphere/capsule against most
+things are primitive. Box–box is convex by default (MuJoCo Warp's docs: setting <code>mjDSBL_NATIVECCD</code> switches
+it to a primitive box–box collider). MJX lacks cylinder against box, mesh and height field, and ellipsoid against box,
+mesh and height field.</p>
+
+<h2>Beyond the enums: rules hidden in the code</h2>
+
+<p>Not every limit is an enum. Searching both packages for <code>NotImplementedError</code> (and reading what happens
+around it) turns up these, all checked against MuJoCo Warp 4.1.0 and mujoco-mjx 4.1.0:</p>
+
+<table>
+<tr><th>Limit</th><th>MJX (JAX)</th><th>MuJoCo Warp</th></tr>
+<tr><td>Flex (cloth, soft bodies, 1D rods), plasticity</td><td>refused at <code>put_model</code></td><td>supported, with exceptions (quadratic interpolation, some flex collision pairs)</td></tr>
+<tr><td>Plugins (body, actuator, sensor)</td><td>plugin sensors refused</td><td>refused; SDF plugins via Python hooks</td></tr>
+<tr><td>Fluid drag (<code>density</code>/<code>viscosity</code>/<code>wind</code>)</td><td>inertia-box model only; refused with <code>implicitfast</code></td><td>inertia-box and ellipsoid models</td></tr>
+<tr><td>Contact sensors</td><td>refused with site, body or subtree matching, or the net-force reduction</td><td>supported (matching limited by <code>opt.contact_sensor_maxmatch</code>)</td></tr>
+<tr><td><code>margin</code>/<code>gap</code> on mesh or height-field pairs</td><td>refused</td><td>supported</td></tr>
+<tr><td><code>integrator="discrete"</code></td><td>accepted by <code>put_model</code>, fails at the first step</td><td>supported</td></tr>
+<tr><td>Ray casting (rangefinder, <code>mjx.ray</code>)</td><td>plane, sphere, capsule, ellipsoid, box, mesh — cylinders are skipped</td><td>all types, with a BVH</td></tr>
+<tr><td>Precision</td><td>float32 (float64 possible on CPU with <code>jax_enable_x64</code>)</td><td>float32; solver <code>tolerance</code> clamped to ≥ 1e-6</td></tr>
+<tr><td>Other</td><td>—</td><td><code>jacobian="dense"</code> refused for nv &gt; 60; sleeping needs the Newton solver; <code>noslip</code> not with the discrete integrator; camera lens distortion refused</td></tr>
+<tr><td>Gradients</td><td>yes: <code>jax.grad</code> through <code>mjx.step</code></td><td>no (experimental adjoint rules only)</td></tr>
+</table>
+
+<p>For example, here is MJX accepting a model with the discrete integrator and failing only when it steps (run in a
+Python prompt):</p>
+
+<pre data-label="Python prompt"><code class="language-python">&gt;&gt;&gt; m = mujoco.MjModel.from_xml_string('&lt;mujoco&gt;&lt;option integrator="discrete"/&gt;'
+...     '&lt;worldbody&gt;&lt;body&gt;&lt;freejoint/&gt;&lt;geom size=".1"/&gt;&lt;/body&gt;&lt;/worldbody&gt;&lt;/mujoco&gt;')
+&gt;&gt;&gt; mx = mjx.put_model(m)                          # no complaint
+&gt;&gt;&gt; jax.jit(mjx.step)(mx, mjx.make_data(m))
+NotImplementedError: integrator 4 not implemented.</code></pre>
+
+<h2>Just try it: check_gpu_support.py</h2>
+
+<p>Tables tell you what to expect; running the model tells you the truth. This script takes any number of XML files.
+For each, it lists the candidate pairs by type with the collider each backend would use, then tries
+<code>put_model</code> and 100 steps in MJX and in MuJoCo Warp, catching any exception and printing its real message.
+Finally it compares the final <code>qpos</code> with plain MuJoCo on the CPU. It uses the GPU, so run it through the
+course's lock script (lesson <a href="13-05-gpu-sim.html">13.5</a>):</p>
+
+<pre data-file="examples/ch16/check_gpu_support.py"><code class="language-python"># check_site: skip   (compiles GPU kernels and JAX programs: minutes on the first run)
+"""Lesson 16.3: will this model run on MJX and on MuJoCo Warp? Try it and report the real errors.
+
+    python examples/ch16/check_gpu_support.py path/to/model.xml [more.xml ...] [--nsteps 100] [--no-mjx]
+
+For each model:
+  1. lists the collision pairs by geom type, with the collider MuJoCo Warp would use
+     (primitive = fast analytic, convex = general GJK/EPA, slower) and whether MJX-JAX has one at all;
+  2. MJX (JAX implementation): put_model, put_data, jit-compile and run nsteps;
+  3. MuJoCo Warp: put_model, put_data (2 worlds), run nsteps on the GPU;
+  4. compares the final qpos of both with plain MuJoCo on the CPU (float64).
+Run it through tools/run_heavy.py: it uses the GPU.
+"""
+import argparse
+import time
+
+import jax
+import mujoco
+import numpy as np
+import warp as wp
+
+wp.config.log_level = wp.LOG_WARNING        # quiet: no line per GPU module loaded
+import mujoco_warp as mjw                    # noqa: E402
+from mujoco import mjx                       # noqa: E402
+
+import gpulib                                # noqa: E402  (examples/ch16/gpulib.py)
+
+
+def short(err, n=160):
+    text = f"{type(err).__name__}: {err}".replace("\n", " ")
+    return text if len(text) &lt;= n else text[:n] + "..."
+
+
+def cpu_reference(m, nsteps):
+    d = mujoco.MjData(m)
+    if m.nkey:
+        mujoco.mj_resetDataKeyframe(m, d, 0)
+    d0 = mujoco.MjData(m)
+    mujoco.mj_copyData(d0, m, d)
+    for _ in range(nsteps):
+        mujoco.mj_step(m, d)
+    return d0, d.qpos.copy()
+
+
+def try_mjx(m, d0, nsteps):
+    try:
+        mx = mjx.put_model(m)
+        dx = mjx.put_data(m, d0)
+    except Exception as err:                 # noqa: BLE001  (we want to see *any* failure)
+        return f"put_model FAILED  {short(err)}", None
+    run = jax.jit(lambda d: jax.lax.fori_loop(0, nsteps, lambda i, d: mjx.step(mx, d), d))
+    try:
+        t0 = time.perf_counter()
+        qpos = np.asarray(run(dx).qpos)
+        return f"OK  ({nsteps} steps incl. compile: {time.perf_counter() - t0:.1f} s)", qpos
+    except Exception as err:                 # noqa: BLE001
+        return f"step FAILED  {short(err)}", None
+
+
+def try_warp(m, d0, nsteps):
+    try:
+        mw = mjw.put_model(m)
+        dw = mjw.put_data(m, d0, nworld=2)
+    except Exception as err:                 # noqa: BLE001
+        return f"put_model FAILED  {short(err)}", None
+    try:
+        t0 = time.perf_counter()
+        mjw.step(mw, dw)                     # the first call compiles the GPU kernels
+        wp.synchronize()
+        t_first = time.perf_counter() - t0
+        mw.opt.warn_overflow = 0             # warnings (if any) were printed once; don't repeat them
+        for _ in range(nsteps - 1):
+            mjw.step(mw, dw)
+        qpos = dw.qpos.numpy()[0]
+        return f"OK  (first step incl. compile: {t_first:.1f} s)", qpos
+    except Exception as err:                 # noqa: BLE001
+        return f"step FAILED  {short(err)}", None
+
+
+def check(path, nsteps, no_mjx=False):
+    m = mujoco.MjModel.from_xml_path(path)
+    print(f"\n=== {path}")
+    print(f"nq={m.nq} nv={m.nv} ngeom={m.ngeom} collision geoms={len(gpulib.collision_geoms(m))} "
+          f"integrator={mujoco.mjtIntegrator(m.opt.integrator).name} cone={mujoco.mjtCone(m.opt.cone).name}")
+    print("candidate pairs       count  Warp collider  MJX-JAX")
+    for (a, b), n in sorted(gpulib.pair_type_counts(m).items(), key=lambda kv: -kv[1]):
+        mjx_ok = "yes" if gpulib.mjx_has_collider(a, b) else "NO"
+        print(f"  {a + '-' + b:20s}{n:6d}  {gpulib.warp_collider(a, b):13s}  {mjx_ok}")
+    d0, q_cpu = cpu_reference(m, nsteps)
+    for name, fn, skip in (("MJX (JAX)", try_mjx, no_mjx), ("MuJoCo Warp", try_warp, False)):
+        if skip:
+            print(f"{name:12s}: skipped (--no-mjx)")
+            continue
+        status, q = fn(m, d0, nsteps)
+        diff = "" if q is None else f"   max|qpos - CPU| after {nsteps} steps = {np.abs(q - q_cpu).max():.2e}"
+        print(f"{name:12s}: {status}{diff}")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("models", nargs="+")
+    parser.add_argument("--nsteps", type=int, default=100)
+    parser.add_argument("--no-mjx", action="store_true",
+                        help="skip the MJX step (JAX can need many minutes to compile big mesh-mesh models)")
+    args = parser.parse_args()
+    print("JAX devices:", jax.devices(), "| Warp device:", wp.get_device("cuda:0").name)
+    for path in args.models:
+        check(path, args.nsteps, args.no_mjx)</code></pre>
+
+<p>A few details. <code>put_data</code> copies a CPU <code>MjData</code> (reset to keyframe 0) to the device, so both
+backends start from exactly the CPU's state. The MJX run is one <code>jax.jit</code> of a <code>fori_loop</code> (lesson
+13.5), so its time includes compiling. For Warp, the first <code>mjw.step</code> compiles the GPU kernels (or loads them
+from Warp's disk cache) and the others run normally; after the first step we set <code>warn_overflow = 0</code> so a
+warning is printed once instead of on every step. <code>except Exception</code> is normally a bad habit; here catching
+everything is the point.</p>
+
+<pre data-label="run"><code class="language-powershell">.venv\Scripts\python.exe tools\run_heavy.py examples\ch16\check_gpu_support.py examples\ch16\quadrotor_gpu.xml examples\ch11\quadrotor.xml third_party\mujoco_menagerie\unitree_go2\scene.xml third_party\mujoco_menagerie\unitree_go2\scene_mjx.xml third_party\mujoco_menagerie\unitree_g1\scene_mjx.xml examples\ch16\rover.xml examples\ch16\rover_gpu.xml</code></pre>
+
+<pre class="output">JAX devices: [CpuDevice(id=0)] | Warp device: NVIDIA GeForce RTX 3050 Ti Laptop GPU
+
+=== examples/ch16/quadrotor_gpu.xml
+nq=7 nv=6 ngeom=30 collision geoms=9 integrator=mjINT_IMPLICITFAST cone=mjCONE_PYRAMIDAL
+candidate pairs       count  Warp collider  MJX-JAX
+  plane-sphere             8  primitive      yes
+MJX (JAX)   : OK  (100 steps incl. compile: 4.7 s)   max|qpos - CPU| after 100 steps = 1.26e-08
+MuJoCo Warp : OK  (first step incl. compile: 0.8 s)   max|qpos - CPU| after 100 steps = 0.00e+00
+
+=== examples/ch11/quadrotor.xml
+nq=7 nv=6 ngeom=22 collision geoms=17 integrator=mjINT_IMPLICITFAST cone=mjCONE_PYRAMIDAL
+candidate pairs       count  Warp collider  MJX-JAX
+  plane-capsule            8  primitive      yes
+  plane-box                4  primitive      yes
+  plane-cylinder           4  primitive      yes
+MJX (JAX)   : OK  (100 steps incl. compile: 4.8 s)   max|qpos - CPU| after 100 steps = 1.26e-08
+MuJoCo Warp : OK  (first step incl. compile: 0.2 s)   max|qpos - CPU| after 100 steps = 0.00e+00
+
+=== third_party/mujoco_menagerie/unitree_go2/scene.xml
+nq=19 nv=18 ngeom=57 collision geoms=24 integrator=mjINT_EULER cone=mjCONE_ELLIPTIC
+candidate pairs       count  Warp collider  MJX-JAX
+  cylinder-cylinder       70  convex         yes
+  sphere-cylinder         52  primitive      yes
+  cylinder-box            48  convex         NO
+  sphere-box              20  primitive      yes
+  plane-cylinder          13  primitive      yes
+  box-box                 10  convex         yes
+  sphere-sphere           10  primitive      yes
+  plane-box                5  primitive      yes
+  plane-sphere             5  primitive      yes
+MJX (JAX)   : put_model FAILED  NotImplementedError: (mjtGeom.mjGEOM_CYLINDER, mjtGeom.mjGEOM_BOX) collisions not implemented.
+MuJoCo Warp : OK  (first step incl. compile: 0.6 s)   max|qpos - CPU| after 100 steps = 3.12e-06
+
+=== third_party/mujoco_menagerie/unitree_go2/scene_mjx.xml
+nq=19 nv=18 ngeom=57 collision geoms=24 integrator=mjINT_EULER cone=mjCONE_PYRAMIDAL
+candidate pairs       count  Warp collider  MJX-JAX
+  sphere-sphere          210  primitive      yes
+  plane-sphere            23  primitive      yes
+MJX (JAX)   : OK  (100 steps incl. compile: 7.2 s)   max|qpos - CPU| after 100 steps = 3.31e-04
+solver iterations limit reached - please increase iterations beyond 1
+To disable the print warning: m.opt.warn_overflow &amp;= ~mjw.OverflowType.ITERATIONS (or = 0 for all)
+solver iterations limit reached - please increase iterations beyond 1
+To disable the print warning: m.opt.warn_overflow &amp;= ~mjw.OverflowType.ITERATIONS (or = 0 for all)
+MuJoCo Warp : OK  (first step incl. compile: 0.3 s)   max|qpos - CPU| after 100 steps = 3.31e-04
+
+=== third_party/mujoco_menagerie/unitree_g1/scene_mjx.xml
+nq=36 nv=35 ngeom=63 collision geoms=1 integrator=mjINT_IMPLICITFAST cone=mjCONE_PYRAMIDAL
+candidate pairs       count  Warp collider  MJX-JAX
+  plane-capsule           21  primitive      yes
+  capsule-capsule         21  primitive      yes
+  capsule-box              4  primitive      yes
+  plane-sphere             2  primitive      yes
+  box-box                  1  convex         yes
+MJX (JAX)   : OK  (100 steps incl. compile: 12.9 s)   max|qpos - CPU| after 100 steps = 5.75e-06
+nefc overflow - please increase njmax beyond 64
+To disable the print warning: m.opt.warn_overflow &amp;= ~mjw.OverflowType.NEFC (or = 0 for all)
+nefc overflow - please increase njmax beyond 64
+To disable the print warning: m.opt.warn_overflow &amp;= ~mjw.OverflowType.NEFC (or = 0 for all)
+MuJoCo Warp : OK  (first step incl. compile: 1.2 s)   max|qpos - CPU| after 100 steps = 1.76e-03
+
+=== examples/ch16/rover.xml
+nq=11 nv=10 ngeom=14 collision geoms=14 integrator=mjINT_IMPLICITFAST cone=mjCONE_PYRAMIDAL
+candidate pairs       count  Warp collider  MJX-JAX
+  cylinder-box            24  convex         NO
+  box-mesh                 6  convex         yes
+  capsule-box              6  primitive      yes
+  box-box                  6  convex         yes
+  cylinder-cylinder        6  convex         yes
+  plane-cylinder           4  primitive      yes
+  plane-mesh               1  primitive      yes
+  plane-capsule            1  primitive      yes
+  plane-box                1  primitive      yes
+MJX (JAX)   : put_model FAILED  NotImplementedError: (mjtGeom.mjGEOM_CYLINDER, mjtGeom.mjGEOM_BOX) collisions not implemented.
+MuJoCo Warp : OK  (first step incl. compile: 1.1 s)   max|qpos - CPU| after 100 steps = 7.58e-07
+
+=== examples/ch16/rover_gpu.xml
+nq=11 nv=10 ngeom=20 collision geoms=13 integrator=mjINT_IMPLICITFAST cone=mjCONE_PYRAMIDAL
+candidate pairs       count  Warp collider  MJX-JAX
+  sphere-box              24  primitive      yes
+  capsule-box             12  primitive      yes
+  plane-sphere             4  primitive      yes
+  plane-capsule            2  primitive      yes
+MJX (JAX)   : OK  (100 steps incl. compile: 4.9 s)   max|qpos - CPU| after 100 steps = 1.15e-07
+MuJoCo Warp : OK  (first step incl. compile: 0.8 s)   max|qpos - CPU| after 100 steps = 3.53e-07
+[run_heavy] exit code 0, wall time 68.9 s, log: examples\ch16\runs\logs\check_gpu_support-20261209-134037.log</pre>
+
+<p>Reading it model by model:</p>
+<ul>
+<li><strong>Both quadrotors</strong> run everywhere. The chapter-11 model uses only plane–capsule/box/cylinder pairs,
+all primitive in Warp and all present in MJX. (The <code>qpos</code> difference is zero or tiny because the drone
+hovers at an equilibrium; lesson 16.4 flies a real manoeuvre.)</li>
+<li><strong>Go2, full model</strong>: <em>refused</em> by MJX because of its 48 cylinder–box pairs. Warp runs it,
+but 128 of its 233 pairs take the convex path — <em>slow</em>, as the 13.5 benchmark showed.</li>
+<li><strong>Go2, MJX model</strong>: runs in both. Warp warns "solver iterations limit reached" (twice: the warning is printed
+from the GPU by each of the two worlds). That is expected with <code>iterations="1"</code>: the solver stops before its tolerance is met. It is a
+warning about accuracy, not a failure.</li>
+<li><strong>G1, MJX model</strong>: runs in both, but look at Warp's warning: <code>nefc overflow - please increase
+njmax beyond 64</code>, and its <code>qpos</code> differs from the CPU by 1.8 mm after only 100 steps, 300 times more
+than MJX's. We let MuJoCo Warp pick its default buffer size, 64 constraint rows per world, and the humanoid needs
+more (lesson 16.2 measured up to 77). Constraints that don't fit are <em>dropped</em>: the physics is wrong. The fix is
+<code>make_data(…, njmax=…)</code>, which lesson <a href="16-04-gpu-friendly-models.html">16.4</a> shows how to
+size.</li>
+<li><strong>Rover</strong> (built in lesson 16.4): the CPU-style version is refused by MJX (cylinder wheels against box
+rocks) and runs through the convex path in Warp; the GPU-friendly version is primitive-only and runs in both.</li>
+</ul>
+
+<p>Then the two heavy models, without the MJX step:</p>
+
+<pre data-label="run"><code class="language-powershell">.venv\Scripts\python.exe tools\run_heavy.py examples\ch16\check_gpu_support.py --no-mjx third_party\mujoco_menagerie\franka_emika_panda\scene.xml third_party\mujoco_menagerie\unitree_g1\scene.xml</code></pre>
+
+<pre class="output">JAX devices: [CpuDevice(id=0)] | Warp device: NVIDIA GeForce RTX 3050 Ti Laptop GPU
+
+=== third_party/mujoco_menagerie/franka_emika_panda/scene.xml
+nq=9 nv=9 ngeom=82 collision geoms=24 integrator=mjINT_IMPLICITFAST cone=mjCONE_PYRAMIDAL
+candidate pairs       count  Warp collider  MJX-JAX
+  box-mesh               100  convex         yes
+  mesh-mesh               58  convex         yes
+  box-box                 25  convex         yes
+  plane-mesh              12  primitive      yes
+  plane-box               10  primitive      yes
+MJX (JAX)   : skipped (--no-mjx)
+MuJoCo Warp : OK  (first step incl. compile: 1.1 s)   max|qpos - CPU| after 100 steps = 1.22e-07
+
+=== third_party/mujoco_menagerie/unitree_g1/scene.xml
+nq=36 nv=35 ngeom=72 collision geoms=37 integrator=mjINT_IMPLICITFAST cone=mjCONE_PYRAMIDAL
+candidate pairs       count  Warp collider  MJX-JAX
+  mesh-mesh              255  convex         yes
+  sphere-mesh            184  convex         yes
+  cylinder-mesh           88  convex         NO
+  sphere-cylinder         32  primitive      yes
+  plane-mesh              24  primitive      yes
+  sphere-sphere           16  primitive      yes
+  plane-sphere             8  primitive      yes
+  plane-cylinder           4  primitive      yes
+  cylinder-cylinder        4  convex         yes
+MJX (JAX)   : skipped (--no-mjx)
+MuJoCo Warp : OK  (first step incl. compile: 0.7 s)   max|qpos - CPU| after 100 steps = 1.17e-07
+[run_heavy] exit code 0, wall time 22.6 s, log: examples\ch16\runs\logs\check_gpu_support-20261209-134151.log</pre>
+
+<p>Both run in Warp, with every mesh pair on the convex path. The compile times above are small only because the
+kernels were already in Warp's cache: the very first time this script met the full G1, its first step took
+<strong>65.1 s</strong>. And the reason for <code>--no-mjx</code>: an earlier run tried MJX on the full Panda (58
+mesh–mesh and 100 box–mesh pairs, meshes up to 1062 vertices). JAX was still compiling after about 18 minutes, using
+1.6 GB of RAM, when we stopped it. Nothing was "unsupported" — it was just impractically slow. The MJX documentation
+recommends meshes of roughly 200 vertices or less for mesh–primitive collisions and fewer than 32 for mesh–mesh.</p>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div><p>"Supported" means "it won't raise".
+It does not mean fast, and it does not mean identical. Check all three: run it (does it load and step?), time it
+(how much of it takes the convex path?), and compare it with the CPU (did anything get dropped or ignored?).</p></div>
+
+<h2>Runs, but differently</h2>
+
+<p>The last category deserves its own example, because there is no error message to warn you. Here are three
+experiments on the chapter-11 quadrotor, each compared between plain MuJoCo and MJX. It runs on the CPU (about 25 s,
+mostly importing and compiling JAX).</p>
+
+<pre data-file="examples/ch16/silent_differences.py"><code class="language-python">"""Lesson 16.3: "unsupported" is not always an error. Three ways the chapter-11 drone behaves differently in MJX.
+
+Runs on the CPU (plain MuJoCo vs MJX's JAX implementation); no GPU needed.
+"""
+from pathlib import Path
+
+import jax
+import mujoco
+from mujoco import mjx
+
+XML = Path(__file__).resolve().parents[1] / "ch11" / "quadrotor.xml"
+
+
+def compare(spec, label, what):
+    m = spec.compile()
+    d = mujoco.MjData(m)
+    mujoco.mj_resetDataKeyframe(m, d, 0)
+    mujoco.mj_forward(m, d)
+    try:
+        mx = mjx.put_model(m)
+    except NotImplementedError as err:
+        print(f"{label:34s} MJX put_model: NotImplementedError: {err}")
+        return
+    dx = jax.jit(mjx.forward)(mx, mjx.put_data(m, d))
+    print(f"{label:34s} CPU {what(d):8.4f}   MJX {what(dx):8.4f}")
+
+
+# 1) Wind + drag with the implicitfast integrator of the ch11 model: refused outright.
+spec = mujoco.MjSpec.from_file(str(XML))
+spec.option.density, spec.option.wind = 1.2, [5.0, 0.0, 0.0]
+compare(spec, "wind, implicitfast", lambda d: d.qfrc_passive[0])
+
+# 2) Same with Euler, and the hub using the ellipsoid fluid model of lesson 11.8: silently different.
+spec.option.integrator = mujoco.mjtIntegrator.mjINT_EULER
+compare(spec, "wind, Euler, inertia-box model", lambda d: d.qfrc_passive[0])
+spec.geom("hub").fluid_ellipsoid = 1                    # = fluidshape="ellipsoid" in XML
+compare(spec, "wind, Euler, ellipsoid model", lambda d: d.qfrc_passive[0])
+
+# 3) The rangefinder looking down at a cylinder (a 0.5 m pillar under the drone): MJX's rays skip cylinders.
+spec = mujoco.MjSpec.from_file(str(XML))
+spec.worldbody.add_geom(type=mujoco.mjtGeom.mjGEOM_CYLINDER, size=[0.2, 0.25, 0], pos=[0, 0, 0.25],
+                        contype=0, conaffinity=0)       # no collisions: only the ray should see it
+compare(spec, "rangefinder over a cylinder", lambda d: d.sensordata[-1])</code></pre>
+
+<pre class="output">wind, implicitfast                 MJX put_model: NotImplementedError: implicitfast not implemented for fluid drag.
+wind, Euler, inertia-box model     CPU   0.2484   MJX   0.2484
+wind, Euler, ellipsoid model       CPU   0.0848   MJX   0.2484
+rangefinder over a cylinder        CPU   0.4500   MJX   0.9500</pre>
+
+<ol>
+<li><strong>Wind with <code>implicitfast</code></strong>: refused, honestly. The ch11 drone uses
+<code>implicitfast</code>, and MJX has no implicit derivative for fluid forces.</li>
+<li><strong>The ellipsoid fluid model</strong> of lesson <a href="11-08-wind-drag.html">11.8</a>
+(<code>fluidshape="ellipsoid"</code>, here set with MjSpec's <code>fluid_ellipsoid</code>): MJX quietly computes the
+simpler inertia-box drag instead — 0.248 N where MuJoCo gives 0.085 N, a factor of three, with no warning.</li>
+<li><strong>The rangefinder over a cylinder</strong>: MuJoCo sees the 0.5 m pillar (0.45 m below the sensor); MJX's
+ray casting skips cylinders and reports the floor at 0.95 m. A drone landing on a round platform would never know it
+was there. (This is why <code>quadrotor_gpu.xml</code> in lesson 16.4 uses a box for the landing pad.)</li>
+</ol>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div><p>For drones, the features to double-check
+are exactly the ones above: fluid drag and wind (inertia-box model only in MJX, and not with
+<code>implicitfast</code>), rangefinders (no cylinders in MJX), and the integrator. MuJoCo Warp handles all three,
+which is one more reason the companion RL course trains on Warp. Thrust actuators on sites, motor lag
+(<code>dyntype="filterexact"</code>), IMU sensors and keyframes work in both.</p></div>
+
+<h2>Cross-checking with the documentation</h2>
+
+<p>The official pages are the
+<a href="https://mujoco.readthedocs.io/en/latest/mjx.html">MJX "Feature Parity" section</a> and the
+<a href="https://mujoco.readthedocs.io/en/latest/mjwarp/index.html">MuJoCo Warp documentation</a> (which points to the
+"MuJoCo API Compatibility" notes in its GitHub repository). They agree with the source on the big items, and they
+contain advice the source can't give you (performance tuning, mesh sizes, the "sharp bits"). But they are written by
+hand and lag behind. An example found while writing this lesson: the MJX page lists sphere–cylinder collisions as
+unsupported, but the installed MJX has a <code>sphere_cylinder</code> function in its table (and
+<code>support_tables.py</code> shows <code>+</code> for it). When the docs and the code disagree, the code you have
+installed is what runs.</p>
+
+<div class="callout best-practice"><div class="callout-title">Best practice</div><p>Make
+<code>check_gpu_support.py</code> (or your own version of it) the first thing you run on any model you want to train
+on a GPU, and run it again after every <code>pip install --upgrade</code>. It takes a minute and turns "why does my
+policy behave strangely" into a printed error message.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>Name the four ways a model can "fail" on a GPU backend,
+and say which one is the most dangerous and why.</p>
+<details class="solution"><summary>Show Solution</summary><p>Refused at <code>put_model</code>; refused at the first
+step; runs but differently (a feature is ignored or approximated); runs but slowly (the convex path, long compiles). The
+third is the most dangerous because nothing tells you: the simulation runs, the policy trains, and it learns physics
+that the CPU model (and the real robot) don't have.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>Your model has a box-shaped robot base that can touch
+cylinder-shaped obstacles. What happens in MJX and in MuJoCo Warp?</p>
+<details class="solution"><summary>Show Solution</summary><p>MJX's JAX implementation has no cylinder–box collision
+function, so <code>mjx.put_model</code> raises <code>NotImplementedError: (mjtGeom.mjGEOM_CYLINDER,
+mjtGeom.mjGEOM_BOX) collisions not implemented.</code> MuJoCo Warp supports the pair through its general convex
+collider (GJK/EPA): it works, but it is slower and takes longer to compile than a primitive pair.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>Warp printed <code>nefc overflow - please increase njmax
+beyond 64</code> for the G1 but the script still said "OK". Is the result usable?</p>
+<details class="solution"><summary>Show Solution</summary><p>No. The constraint rows that didn't fit in the
+preallocated buffer were dropped, so some contacts or limits were simply missing from the physics (the
+<code>qpos</code> already differed from the CPU by 1.8 mm after 100 steps). Increase <code>njmax</code> in
+<code>make_data</code> until the warning disappears, with some margin.</p></details></div>
+
+<div class="question"><p><strong>Question #4</strong></p><p>Where would you look to find out whether MuJoCo Warp
+supports a new sensor type added in the next MuJoCo release?</p>
+<details class="solution"><summary>Show Solution</summary><p>In the installed package:
+<code>mujoco_warp/_src/types.py</code>, enum <code>SensorType</code> (and the check loop in
+<code>mujoco_warp/_src/io.py</code>'s <code>put_model</code>). Running <code>support_tables.py</code> prints it
+directly. Or simply load a model that uses the sensor with <code>check_gpu_support.py</code>.</p></details></div>
+
+<div class="question"><p><strong>Question #5</strong></p><p>Exercise: write a short script that loads
+<code>examples/ch11/quadrotor.xml</code>, adds <code>density=1.2</code> and a wind of 3 m/s to its options with MjSpec,
+and prints whether <code>mjx.put_model</code> accepts it with the original integrator and with
+<code>mjINT_RK4</code>.</p>
+<details class="solution"><summary>Show Solution</summary>
+<pre data-label="solution"><code class="language-python">from pathlib import Path
+
+import mujoco
+from mujoco import mjx
+
+spec = mujoco.MjSpec.from_file(str(Path("examples/ch11/quadrotor.xml")))
+spec.option.density, spec.option.wind = 1.2, [3.0, 0.0, 0.0]
+for integrator in (mujoco.mjtIntegrator.mjINT_IMPLICITFAST, mujoco.mjtIntegrator.mjINT_RK4):
+    spec.option.integrator = integrator
+    try:
+        mjx.put_model(spec.compile())
+        print(integrator.name, "accepted")
+    except NotImplementedError as err:
+        print(integrator.name, "refused:", err)</code></pre>
+<pre class="output">mjINT_IMPLICITFAST refused: implicitfast not implemented for fluid drag.
+mjINT_RK4 accepted</pre>
+</details></div>
+</div>
+
+</article>
+</body>
+</html>

@@ -1,0 +1,35 @@
+<mujoco model="mass and inertia">
+  <!-- Lesson 2.7: the same shapes with different mass settings. All bodies are free. -->
+  <worldbody>
+    <body name="sphere" pos="0 0 1">
+      <freejoint/>
+      <geom type="sphere" size="0.1"/>                          <!-- density 1000 (default) -->
+    </body>
+    <body name="wood_sphere" pos="0.5 0 1">
+      <freejoint/>
+      <geom type="sphere" size="0.1" density="700"/>            <!-- lighter material -->
+    </body>
+    <body name="box" pos="1 0 1">
+      <freejoint/>
+      <geom type="box" size="0.1 0.2 0.3"/>                     <!-- 0.2 x 0.4 x 0.6 m of water -->
+    </body>
+    <body name="box_2kg" pos="1.5 0 1">
+      <freejoint/>
+      <geom type="box" size="0.1 0.2 0.3" mass="2"/>            <!-- mass given directly -->
+    </body>
+    <body name="hollow_box" pos="2 0 1">
+      <freejoint/>
+      <geom type="box" size="0.1 0.2 0.3" mass="2" shellinertia="true"/>
+    </body>
+    <body name="two_geoms" pos="2.5 0 1">
+      <freejoint/>
+      <geom type="sphere" size="0.1" mass="1"/>
+      <geom type="sphere" size="0.1" mass="1" pos="0 0 0.3"/>   <!-- masses add up -->
+    </body>
+    <body name="explicit" pos="3 0 1">
+      <freejoint/>
+      <inertial pos="0 0 0" mass="2" diaginertia="0.01 0.02 0.03"/>
+      <geom type="box" size="0.1 0.2 0.3"/>                     <!-- shape ignored for mass -->
+    </body>
+  </worldbody>
+</mujoco>

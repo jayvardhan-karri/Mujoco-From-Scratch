@@ -1,0 +1,139 @@
+<!-- quadrotor_gpu.xml: the chapter-11 quadrotor (examples/ch11/quadrotor.xml) made GPU-friendly (lesson 16.4).
+
+     Same names and meanings as the ch11 model, so quadlib-style code works unchanged:
+       body "quad" with freejoint "root"; actuators motor1..motor4 (ctrl = rotor thrust in N, 0..6,
+       20 ms motor lag); sites rotor1..rotor4, imu, range; sensors gyro, accel, quat, pos, linvel, range;
+       keyframe "hover". Mass and inertia are identical to the ch11 model.
+
+     What changed for the GPU (see lesson 16.4 for the reasons):
+       1. Collision: 16 boxes/capsules/cylinders -> 8 small spheres (4 feet + 4 motor bumpers).
+          All other geoms are visual only (contype=0 conaffinity=0, group 2), but they keep their mass.
+       2. Solver: pyramidal cone, iterations=5, ls_iterations=5 (a drone only touches the floor when it lands).
+       3. Landing pad: cylinder -> thin box, so the rangefinder reads the same on CPU, MJX and Warp
+          (MJX's ray casting ignores cylinders).
+       Suggested MuJoCo Warp buffer sizes: make_data(m, nworld=N, nconmax=8, njmax=32)
+       (at most 8 sphere-floor contacts x 4 pyramidal rows each).
+     Rotor numbering (seen from above): 1 = front-right (CCW), 2 = front-left (CW),
+                                        3 = rear-left (CCW),  4 = rear-right (CW). -->
+<mujoco model="quadrotor_gpu">
+  <compiler autolimits="true"/>
+
+  <option timestep="0.002" integrator="implicitfast" cone="pyramidal" iterations="5" ls_iterations="5"/>
+
+  <visual>
+    <global offwidth="1280" offheight="720" azimuth="-130" elevation="-20"/>
+    <headlight ambient="0.35 0.35 0.35" diffuse="0.6 0.6 0.6" specular="0 0 0"/>
+    <quality shadowsize="4096"/>
+  </visual>
+
+  <default>
+    <default class="quad">
+      <!-- by default a drone geom is VISUAL: it has mass but never collides -->
+      <geom contype="0" conaffinity="0" group="2" rgba="0.15 0.15 0.17 1"/>
+      <site group="5"/>
+      <!-- thrust in N; first-order motor lag with time constant 20 ms (unchanged) -->
+      <general dyntype="filterexact" dynprm="0.02" ctrlrange="0 6"/>
+      <default class="prop">
+        <geom type="cylinder" size="0.1 0.002" mass="0"/>
+      </default>
+      <default class="arm">
+        <geom type="capsule" size="0.008" mass="0.03" rgba="0.2 0.2 0.22 1"/>
+      </default>
+      <default class="motor">
+        <geom type="cylinder" size="0.016 0.012" mass="0.05" rgba="0.6 0.6 0.65 1"/>
+      </default>
+      <default class="leg">
+        <geom type="capsule" size="0.005" mass="0.01" rgba="0.1 0.1 0.1 1"/>
+      </default>
+      <!-- the only geoms that collide: massless spheres (sphere-plane is the cheapest contact there is) -->
+      <default class="collision">
+        <geom type="sphere" contype="1" conaffinity="1" condim="3" group="3" mass="0" rgba="0.9 0.2 0.2 0.6"/>
+      </default>
+    </default>
+  </default>
+
+  <asset>
+    <texture type="skybox" builtin="gradient" rgb1="0.45 0.65 0.9" rgb2="0.1 0.15 0.25" width="512" height="3072"/>
+    <texture type="2d" name="grid" builtin="checker" mark="edge" rgb1="0.32 0.42 0.3" rgb2="0.27 0.36 0.25"
+             markrgb="0.8 0.8 0.8" width="300" height="300"/>
+    <material name="ground" texture="grid" texuniform="true" texrepeat="2 2" reflectance="0.05"/>
+    <material name="pad" rgba="0.85 0.55 0.1 1"/>
+  </asset>
+
+  <worldbody>
+    <light pos="0 0 6" dir="0 0 -1" directional="true" diffuse="0.6 0.6 0.6" castshadow="true"/>
+    <geom name="floor" type="plane" size="0 0 0.05" material="ground"/>
+    <!-- square pad (was a cylinder): visual only, but the rangefinder sees it on every backend -->
+    <geom name="pad" type="box" size="0.3 0.3 0.0005" pos="0 0 0.0005" material="pad" contype="0" conaffinity="0"/>
+    <camera name="side" pos="1.6 -1.6 1.5" xyaxes="1 1 0 -0.3 0.3 0.9"/>
+
+    <body name="quad" pos="0 0 0.075" childclass="quad">
+      <freejoint name="root"/>
+
+      <!-- visual geoms: exactly the ch11 shapes and masses -->
+      <geom name="hub" type="box" size="0.06 0.045 0.02" mass="0.35"/>
+      <geom name="battery" type="box" size="0.05 0.025 0.015" pos="0 0 -0.035" mass="0.2" rgba="0.15 0.3 0.6 1"/>
+      <geom name="nose" type="box" size="0.01 0.03 0.006" pos="0.06 0 0.02" mass="0.002" rgba="0.9 0.1 0.1 1"/>
+      <geom name="tail" type="box" size="0.01 0.03 0.006" pos="-0.06 0 0.02" mass="0.002" rgba="0.1 0.8 0.2 1"/>
+      <geom name="arm1" class="arm" fromto="0 0 0  0.13 -0.13 0"/>
+      <geom name="arm2" class="arm" fromto="0 0 0  0.13  0.13 0"/>
+      <geom name="arm3" class="arm" fromto="0 0 0 -0.13  0.13 0"/>
+      <geom name="arm4" class="arm" fromto="0 0 0 -0.13 -0.13 0"/>
+      <geom name="motor1" class="motor" pos=" 0.13 -0.13 0.006"/>
+      <geom name="motor2" class="motor" pos=" 0.13  0.13 0.006"/>
+      <geom name="motor3" class="motor" pos="-0.13  0.13 0.006"/>
+      <geom name="motor4" class="motor" pos="-0.13 -0.13 0.006"/>
+      <geom name="prop1" class="prop" pos=" 0.13 -0.13 0.02" rgba="1 0.5 0.1 0.45"/>
+      <geom name="prop2" class="prop" pos=" 0.13  0.13 0.02" rgba="1 0.5 0.1 0.45"/>
+      <geom name="prop3" class="prop" pos="-0.13  0.13 0.02" rgba="0.7 0.7 0.75 0.45"/>
+      <geom name="prop4" class="prop" pos="-0.13 -0.13 0.02" rgba="0.7 0.7 0.75 0.45"/>
+      <geom name="leg_fl" class="leg" fromto=" 0.04  0.035 -0.02  0.06  0.06 -0.07"/>
+      <geom name="leg_fr" class="leg" fromto=" 0.04 -0.035 -0.02  0.06 -0.06 -0.07"/>
+      <geom name="leg_rl" class="leg" fromto="-0.04  0.035 -0.02 -0.06  0.06 -0.07"/>
+      <geom name="leg_rr" class="leg" fromto="-0.04 -0.035 -0.02 -0.06 -0.06 -0.07"/>
+
+      <!-- collision geoms: 4 feet (bottom at z = -0.075, like the ch11 leg tips) + 4 motor bumpers -->
+      <geom name="foot_fl" class="collision" size="0.01" pos=" 0.06  0.06 -0.065"/>
+      <geom name="foot_fr" class="collision" size="0.01" pos=" 0.06 -0.06 -0.065"/>
+      <geom name="foot_rl" class="collision" size="0.01" pos="-0.06  0.06 -0.065"/>
+      <geom name="foot_rr" class="collision" size="0.01" pos="-0.06 -0.06 -0.065"/>
+      <geom name="bumper1" class="collision" size="0.02" pos=" 0.13 -0.13 0.006"/>
+      <geom name="bumper2" class="collision" size="0.02" pos=" 0.13  0.13 0.006"/>
+      <geom name="bumper3" class="collision" size="0.02" pos="-0.13  0.13 0.006"/>
+      <geom name="bumper4" class="collision" size="0.02" pos="-0.13 -0.13 0.006"/>
+
+      <!-- sites: where thrust acts, where the IMU sits, where the rangefinder looks from (unchanged) -->
+      <site name="rotor1" pos=" 0.13 -0.13 0.02"/>
+      <site name="rotor2" pos=" 0.13  0.13 0.02"/>
+      <site name="rotor3" pos="-0.13  0.13 0.02"/>
+      <site name="rotor4" pos="-0.13 -0.13 0.02"/>
+      <site name="imu" pos="0 0 0"/>
+      <site name="range" pos="0 0 -0.05" quat="0 1 0 0"/>
+
+      <camera name="fpv" pos="0.075 0 -0.01" xyaxes="0 -1 0 0.259 0 0.966" fovy="90"/>
+      <camera name="down" pos="0 0 -0.055" xyaxes="0 -1 0 1 0 0" fovy="70"/>
+      <camera name="chase" pos="-1.4 0 0.6" xyaxes="0 -1 0 0.4 0 1" mode="trackcom" fovy="50"/>
+    </body>
+  </worldbody>
+
+  <actuator>
+    <!-- identical to ch11: thrust along site +z, yaw reaction torque -/+ 0.016 m * thrust -->
+    <general name="motor1" class="quad" site="rotor1" gear="0 0 1 0 0 -0.016"/>
+    <general name="motor2" class="quad" site="rotor2" gear="0 0 1 0 0  0.016"/>
+    <general name="motor3" class="quad" site="rotor3" gear="0 0 1 0 0 -0.016"/>
+    <general name="motor4" class="quad" site="rotor4" gear="0 0 1 0 0  0.016"/>
+  </actuator>
+
+  <sensor>
+    <gyro          name="gyro"   site="imu"/>
+    <accelerometer name="accel"  site="imu"/>
+    <framequat     name="quat"   objtype="site" objname="imu"/>
+    <framepos      name="pos"    objtype="site" objname="imu"/>
+    <framelinvel   name="linvel" objtype="site" objname="imu"/>
+    <rangefinder   name="range"  site="range"/>
+  </sensor>
+
+  <keyframe>
+    <key name="hover" qpos="0 0 1 1 0 0 0" ctrl="2.241585 2.241585 2.241585 2.241585" act="2.241585 2.241585 2.241585 2.241585"/>
+  </keyframe>
+</mujoco>

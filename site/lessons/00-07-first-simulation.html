@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="0.7">
+<article class="lesson">
+
+<p>Time to simulate something with MuJoCo. In this lesson you'll drop a ball, print its height every tenth of a second,
+check the numbers against the free-fall formula from school, and then add a floor and watch the ball stop. The program
+is short, but it contains the skeleton of <em>every</em> MuJoCo program you will ever write: describe a world, compile
+it, create the simulation state, and step.</p>
+
+<p>Each line gets a short explanation here; chapters 2 and 3 cover the same ideas in depth. Don't worry if some details
+feel like magic for now.</p>
+
+<h2>The program</h2>
+
+<pre data-file="examples/ch00/first_simulation.py"><code class="language-python">import mujoco
+
+# 1. Describe the world in MJCF (MuJoCo's XML format): one ball, 1 m above the origin.
+XML = """
+&lt;mujoco&gt;
+  &lt;worldbody&gt;
+    &lt;body name="ball" pos="0 0 1"&gt;
+      &lt;freejoint/&gt;
+      &lt;geom type="sphere" size="0.1" mass="1"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;
+"""
+
+# 2. Compile the XML into a model, and create the data that holds the changing state.
+model = mujoco.MjModel.from_xml_string(XML)
+data = mujoco.MjData(model)
+
+print(f"timestep = {model.opt.timestep} s, gravity = {model.opt.gravity}")
+
+# 3. Step the simulation for 1 s, printing the height every 0.1 s.
+steps_per_print = round(0.1 / model.opt.timestep)    # 0.1 / 0.002 = 50
+for i in range(11):
+    z = data.qpos[2]                                  # height of the ball's centre
+    exact = 1.0 - 0.5 * 9.81 * data.time**2           # free-fall formula
+    print(f"t = {data.time:.1f} s   z = {z:7.4f} m   formula = {exact:7.4f} m")
+    for _ in range(steps_per_print):
+        mujoco.mj_step(model, data)</code></pre>
+
+<p>Run it from the project folder:</p>
+
+<pre><code class="language-powershell">.venv\Scripts\python.exe examples\ch00\first_simulation.py</code></pre>
+
+<pre class="output">timestep = 0.002 s, gravity = [ 0.    0.   -9.81]
+t = 0.0 s   z =  1.0000 m   formula =  1.0000 m
+t = 0.1 s   z =  0.9500 m   formula =  0.9509 m
+t = 0.2 s   z =  0.8018 m   formula =  0.8038 m
+t = 0.3 s   z =  0.5556 m   formula =  0.5585 m
+t = 0.4 s   z =  0.2113 m   formula =  0.2152 m
+t = 0.5 s   z = -0.2312 m   formula = -0.2263 m
+t = 0.6 s   z = -0.7717 m   formula = -0.7658 m
+t = 0.7 s   z = -1.4103 m   formula = -1.4035 m
+t = 0.8 s   z = -2.1470 m   formula = -2.1392 m
+t = 0.9 s   z = -2.9819 m   formula = -2.9731 m
+t = 1.0 s   z = -3.9148 m   formula = -3.9050 m</pre>
+
+<p>Congratulations — that's a physics simulation. Now let's understand it.</p>
+
+<h2>Line by line</h2>
+
+<h3>1. The world, described in MJCF</h3>
+
+<p>The string <code>XML</code> holds a model written in <strong>MJCF</strong>, MuJoCo's XML format. The triple quotes
+(<code>"""…"""</code>) are just Python's syntax for a string that spans several lines. Reading the XML from the outside
+in:</p>
+
+<ul>
+<li><code>&lt;mujoco&gt;</code> — every MJCF model is wrapped in this element.</li>
+<li><code>&lt;worldbody&gt;</code> — the world itself. Everything that exists in the scene lives inside it.</li>
+<li><code>&lt;body name="ball" pos="0 0 1"&gt;</code> — a <strong>body</strong>: a rigid object that can move. It
+starts at x = 0, y = 0, z = 1 (metres). MuJoCo's world has <strong>Z pointing up</strong>, and gravity pulls along −Z.</li>
+<li><code>&lt;freejoint/&gt;</code> — a <strong>joint</strong> decides how a body may move relative to its parent. A
+free joint means "no restrictions": the ball can translate and rotate in all directions. Without any joint, a body is
+welded to its parent (here: the world) and can't move at all.</li>
+<li><code>&lt;geom type="sphere" size="0.1" mass="1"/&gt;</code> — a <strong>geom</strong> gives the body a shape: a
+sphere of radius 0.1 m. Geoms are what you see, what collides, and (by default) where mass comes from; here we set the
+mass to 1 kg directly.</li>
+</ul>
+
+<p>Bodies, joints and geoms are the three building blocks of every model; lessons
+<a href="02-03-geoms.html">2.3</a>, <a href="02-04-bodies-tree.html">2.4</a> and <a href="02-06-joints.html">2.6</a>
+cover them one at a time.</p>
+
+<h3>2. Model and data</h3>
+
+<p><code>mujoco.MjModel.from_xml_string(XML)</code> <strong>compiles</strong> the XML into an <code>MjModel</code>: a
+fast, fixed description of the world — sizes, masses, the timestep, gravity. If the XML has a mistake, this is the line
+that raises an error.</p>
+
+<p><code>mujoco.MjData(model)</code> creates an <code>MjData</code>: the <strong>state</strong> of the simulation
+(positions, velocities, the current time) plus everything MuJoCo computes from it. Remember the split from
+<a href="00-02-what-is-a-simulator.html">lesson 0.2</a>: parameters in <code>model</code>, changing state in
+<code>data</code>. You can have several <code>MjData</code> objects for one model — like several independent copies of the
+same world. <a href="03-01-mjmodel-mjdata.html">Lesson 3.1</a> is all about this pair.</p>
+
+<p><code>model.opt</code> holds the simulation options. Its <code>timestep</code> is 0.002 s by default (500 steps per
+simulated second) and its <code>gravity</code> is (0, 0, −9.81) m/s². The <code>.</code> chain
+<code>model.opt.timestep</code> reads "the <code>timestep</code> attribute of the <code>opt</code> attribute of
+<code>model</code>" — <a href="01-01-python-refresher.html">lesson 1.1</a> refreshes how objects and attributes work.</p>
+
+<h3>3. The loop</h3>
+
+<p><code>mujoco.mj_step(model, data)</code> advances the simulation by <strong>one timestep</strong>: it computes all
+forces, integrates, and writes the new state into <code>data</code>. It's the "state now → state a moment later" machine
+from lesson 0.2. <code>data.time</code> goes up by 0.002 each call.</p>
+
+<p>To print every 0.1 s, we compute how many steps that is (<code>round(0.1 / 0.002) = 50</code>), print, then step 50
+times, eleven times over (t = 0.0 to 1.0).</p>
+
+<p><code>data.qpos</code> is a NumPy array with the <strong>positions</strong> of all joints. For a free joint it holds
+seven numbers: the body's position x, y, z, followed by its orientation as a quaternion (four numbers; see
+<a href="01-06-rotations.html">lesson 1.6</a>). So <code>data.qpos[2]</code> is the height. Lesson
+<a href="03-03-generalized-coords.html">3.3</a> explains <code>qpos</code> fully.</p>
+
+<h2>Checking against the formula</h2>
+
+<p>An object dropped from rest falls according to z(t) = z₀ − ½·g·t². The program prints that next to MuJoCo's answer.
+They agree to within about a centimetre after a full second — and MuJoCo's ball is always slightly <em>lower</em>. That's
+the timestep error from lesson 0.2: MuJoCo's default integrator is <em>semi-implicit</em> Euler (velocity is updated
+first, then used to move the position), which errs on the "too fast" side, the opposite of the explicit Euler you wrote
+by hand. Halve the timestep and the error halves.</p>
+
+<p>Also notice that the ball happily falls through z = 0 to −3.9 m. There is no floor: the world contains only the
+ball.</p>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div>
+<p>Every MuJoCo program has this shape: <strong>model</strong> (from XML) → <strong>data</strong> (state) →
+<strong>loop</strong> of <code>mj_step</code> while you read from (and later write to) <code>data</code>. Everything
+else — controllers, sensors, viewers, RL — plugs into that loop.</p></div>
+
+<h2>Adding a floor</h2>
+
+<p>Add a single line to the world: a <strong>plane</strong> geom. Because it sits directly in
+<code>&lt;worldbody&gt;</code> (not inside a moving body), it's fixed to the world. We'll also print the vertical
+velocity and the number of active contacts, <code>data.ncon</code>:</p>
+
+<pre data-file="examples/ch00/first_simulation_floor.py"><code class="language-python">import mujoco
+
+# The same ball, plus a floor: a plane geom attached directly to the world.
+XML = """
+&lt;mujoco&gt;
+  &lt;worldbody&gt;
+    &lt;geom name="floor" type="plane" size="2 2 0.1"/&gt;
+    &lt;body name="ball" pos="0 0 1"&gt;
+      &lt;freejoint/&gt;
+      &lt;geom type="sphere" size="0.1" mass="1"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;
+"""
+
+model = mujoco.MjModel.from_xml_string(XML)
+data = mujoco.MjData(model)
+
+steps_per_print = round(0.1 / model.opt.timestep)
+for i in range(11):
+    z = data.qpos[2]
+    vz = data.qvel[2]                                 # vertical velocity
+    print(f"t = {data.time:.1f} s   z = {z:7.4f} m   vz = {vz:7.4f} m/s   contacts = {data.ncon}")
+    for _ in range(steps_per_print):
+        mujoco.mj_step(model, data)</code></pre>
+
+<pre class="output">t = 0.0 s   z =  1.0000 m   vz =  0.0000 m/s   contacts = 0
+t = 0.1 s   z =  0.9500 m   vz = -0.9810 m/s   contacts = 0
+t = 0.2 s   z =  0.8018 m   vz = -1.9620 m/s   contacts = 0
+t = 0.3 s   z =  0.5556 m   vz = -2.9430 m/s   contacts = 0
+t = 0.4 s   z =  0.2113 m   vz = -3.9240 m/s   contacts = 0
+t = 0.5 s   z =  0.0932 m   vz =  0.2403 m/s   contacts = 1
+t = 0.6 s   z =  0.0996 m   vz =  0.0039 m/s   contacts = 1
+t = 0.7 s   z =  0.0996 m   vz = -0.0000 m/s   contacts = 1
+t = 0.8 s   z =  0.0996 m   vz =  0.0000 m/s   contacts = 1
+t = 0.9 s   z =  0.0996 m   vz = -0.0000 m/s   contacts = 1
+t = 1.0 s   z =  0.0996 m   vz = -0.0000 m/s   contacts = 1</pre>
+
+<p>Read the story in the numbers:</p>
+
+<ul>
+<li>Until 0.4 s, the motion is identical to the floorless version — free fall, no contacts.</li>
+<li>At about 0.43 s the sphere's bottom touches the plane (its centre is at 0.1 m, the radius). MuJoCo detects one
+contact and pushes back.</li>
+<li>At 0.5 s the ball is moving slightly <em>upwards</em> (+0.24 m/s): a small bounce.</li>
+<li>From 0.6 s on, it rests at z = 0.0996 m with zero velocity.</li>
+</ul>
+
+<p>0.0996, not 0.1000: the ball rests 0.4 mm <em>inside</em> the floor. This is MuJoCo's soft contact model at work —
+contacts behave like very stiff springs, so a small penetration is needed to produce the force that holds the ball up.
+It is normal and tunable (<a href="06-04-solref-solimp.html">lesson 6.4</a>). Also notice what we did <em>not</em> write:
+no collision code, no "if z &lt; 0" rule as in lesson 0.2. Declaring the plane was enough; MuJoCo found the contact and
+solved for the force by itself.</p>
+
+<div class="callout tip"><div class="callout-title">Tip</div>
+<p>The plane's <code>size="2 2 0.1"</code> only affects how it is <em>drawn</em> (a 4 m × 4 m square) and the spacing of
+its grid lines. For collisions, a plane is infinite.</p></div>
+
+<h2>A common mistake: comparing time exactly</h2>
+
+<p>It's tempting to write <code>while data.time != 1.0:</code> to simulate exactly one second. Don't:</p>
+
+<pre data-file="examples/ch00/time_is_a_float.py"><code class="language-python">import mujoco
+
+model = mujoco.MjModel.from_xml_string("&lt;mujoco&gt;&lt;worldbody/&gt;&lt;/mujoco&gt;")   # an empty world
+data = mujoco.MjData(model)
+
+for _ in range(500):                 # 500 steps of 0.002 s should be exactly 1 s...
+    mujoco.mj_step(model, data)
+
+print(repr(data.time))               # repr shows every digit
+print(data.time == 1.0)              # ...but floating-point sums are not exact
+print(abs(data.time - 1.0) &lt; 1e-9)   # compare with a tolerance instead</code></pre>
+
+<pre class="output">1.0000000000000007
+False
+True</pre>
+
+<p>500 additions of 0.002 don't give exactly 1.0 in floating-point arithmetic (0.002 can't be stored exactly in binary).
+A loop waiting for <code>data.time == 1.0</code> would run forever. Count steps (as <code>first_simulation.py</code> does),
+or compare with <code>&lt;</code> / <code>&gt;</code> or a small tolerance.</p>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p>You'll see code that reads a body's position from <code>data.xpos</code> or <code>data.body("ball").xpos</code>.
+Those are computed <em>during</em> <code>mj_step</code> from the state at the <em>start</em> of the step, so right after a
+step they lag one step behind <code>qpos</code>. That's why this lesson reads <code>data.qpos</code>.
+<a href="03-05-global-quantities.html">Lesson 3.5</a> and <a href="03-06-forward-reset.html">lesson 3.6</a> explain when
+each is up to date, and how <code>mj_forward</code> fixes it.</p></div>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>A drone's main body uses exactly the same <code>&lt;freejoint/&gt;</code> as this ball: it can move and rotate
+freely, and its <code>qpos</code> has the same seven numbers (position + quaternion). The difference is that the drone
+also has four thrust forces fighting gravity. Without them, your drone is just this ball — try to remember that the first
+time your simulated drone drops like a stone!</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>What happens if you delete the <code>&lt;freejoint/&gt;</code>
+line from the floorless model and run the program again? Predict, then try it.</p>
+<details class="solution"><summary>Show Solution</summary><p>The body has no joint, so it is welded to the world and
+can't move. The model then has no position variables at all: <code>data.qpos</code> is an empty array, and
+<code>data.qpos[2]</code> raises <code>IndexError: index 2 is out of bounds for axis 0 with size 0</code>.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>Change the starting height in <code>first_simulation_floor.py</code>
+to 2 m. At which printed time do you expect the first contact, roughly?</p>
+<details class="solution"><summary>Show Solution</summary><p>The centre must fall 1.9 m: t = √(2·1.9/9.81) ≈ 0.62 s, so
+the first printed line with <code>contacts = 1</code> should be t = 0.7 s.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>Why does the ball rest at 0.0996 m and not 0.1 m?</p>
+<details class="solution"><summary>Show Solution</summary><p>MuJoCo's contacts are soft: the contact force grows with
+a small penetration, so the ball sinks a fraction of a millimetre into the floor until the contact force balances
+gravity.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

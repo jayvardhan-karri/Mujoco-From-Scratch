@@ -1,0 +1,280 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="2.2">
+<article class="lesson">
+
+<p>The best way to understand a format is to start with nothing and add one piece at a time, checking what changes. In
+this lesson we start from the emptiest model MuJoCo accepts, then add a name, a world, one shape, and finally something
+that falls. Along the way you will discover that MuJoCo quietly fills in dozens of values you never wrote, and you will
+learn where to look them up.</p>
+
+<h2>Step 0: an empty world</h2>
+
+<p>This is a complete, valid MJCF file:</p>
+
+<pre data-file="examples/ch02/empty.xml"><code class="language-xml">&lt;mujoco/&gt;</code></pre>
+
+<p>One self-closing root element and nothing else. Let's load it from Python and ask what MuJoCo built:</p>
+
+<pre data-file="examples/ch02/smallest_model.py"><code class="language-python">"""The smallest possible model, and what MuJoCo fills in for you (lesson 2.2)."""
+from pathlib import Path
+
+import mujoco
+
+model = mujoco.MjModel.from_xml_string("&lt;mujoco/&gt;")
+
+print("bodies:", model.nbody, "  geoms:", model.ngeom, "  joints:", model.njnt)
+print("nq:", model.nq, "  nv:", model.nv)
+print("timestep:", model.opt.timestep)
+print("gravity:", model.opt.gravity)
+print("integrator:", mujoco.mjtIntegrator(model.opt.integrator).name)
+
+# Ask MuJoCo to write the model it just compiled back out as XML.
+saved_path = Path(__file__).parent / "empty_saved.xml"
+mujoco.mj_saveLastXML(str(saved_path), model)
+print(saved_path.read_text())</code></pre>
+
+<pre class="output">bodies: 1   geoms: 0   joints: 0
+nq: 0   nv: 0
+timestep: 0.002
+gravity: [ 0.    0.   -9.81]
+integrator: mjINT_EULER
+&lt;mujoco model="MuJoCo Model"&gt;
+  &lt;compiler angle="radian"/&gt;
+
+  &lt;worldbody/&gt;
+&lt;/mujoco&gt;</pre>
+
+<p>Even an empty file produces a working model:</p>
+
+<ul>
+<li><strong>One body.</strong> The <em>world body</em> always exists. It is the fixed frame of reference everything
+else hangs from, and it has body number 0.</li>
+<li><strong>No geoms, no joints</strong>, so nothing to collide and nothing to move: <code>nq</code> and <code>nv</code>
+(the number of position and velocity values) are zero.</li>
+<li><strong>Physics settings with sensible defaults:</strong> a time step of 0.002 s (500 steps per simulated second),
+Earth gravity pointing down the −Z axis, and the semi-implicit Euler integrator. You can change all of these with the
+<code>&lt;option&gt;</code> element (<a href="02-10-option-compiler.html">lesson 2.10</a>).</li>
+</ul>
+
+<p><code>mj_saveLastXML</code> writes the model MuJoCo just compiled back out as XML. The saved file has a model name we
+never gave (<code>"MuJoCo Model"</code> is the default) and a <code>&lt;compiler angle="radian"/&gt;</code> line. That
+second line is a hint of something important: MuJoCo stores angles in radians internally, while hand-written MJCF uses
+degrees by default. When it saves, it switches the file to radians so the numbers it writes mean what they say.
+<a href="02-05-pos-orientation.html">Lesson 2.5</a> returns to this.</p>
+
+<h2>Step 1: a name and a world</h2>
+
+<p>Give the model a name with the <code>model</code> attribute, and add the <code>&lt;worldbody&gt;</code> element.
+<code>&lt;worldbody&gt;</code> is where you describe the world body: everything physical in the scene is written inside it.
+There is only one <code>&lt;worldbody&gt;</code> per model.</p>
+
+<pre><code class="language-xml">&lt;mujoco model="my first world"&gt;
+  &lt;worldbody&gt;
+    &lt;!-- things go here --&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;</code></pre>
+
+<p>The name is used when MuJoCo prints or saves the model, and it helps you tell files apart. Use something short and
+descriptive.</p>
+
+<h2>Step 2: one geom</h2>
+
+<p>A <strong>geom</strong> (geometric shape) is something with a shape: it can collide, and it is what you see in the
+viewer. Let's add a sphere of radius 0.1 m, half a metre above the origin:</p>
+
+<pre data-file="examples/ch02/one_sphere.xml"><code class="language-xml">&lt;mujoco model="one sphere"&gt;
+  &lt;worldbody&gt;
+    &lt;geom type="sphere" size="0.1" pos="0 0 0.5"/&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;</code></pre>
+
+<p>Open it in the viewer:</p>
+
+<pre><code class="language-powershell">.venv\Scripts\python.exe -m mujoco.viewer --mjcf=examples\ch02\one_sphere.xml</code></pre>
+
+<p>You see a grey sphere floating in black space, and it does <strong>not</strong> fall, even though gravity is on.
+This surprises almost everyone the first time.</p>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div>
+<p>A geom written directly inside <code>&lt;worldbody&gt;</code> belongs to the world body, and the world body never
+moves. Such geoms are <em>static</em>: floors, walls, tables, obstacles. To make something move, its geom must belong to
+a <code>&lt;body&gt;</code> that has a joint connecting it to its parent.</p></div>
+
+<h2>Step 3: something that falls</h2>
+
+<p>Here is the fix, plus a floor and a light so the scene is easier to see:</p>
+
+<pre data-file="examples/ch02/hello_ball.xml"><code class="language-xml">&lt;mujoco model="hello ball"&gt;
+  &lt;worldbody&gt;
+    &lt;light pos="0 0 3" dir="0 0 -1"/&gt;
+    &lt;geom name="floor" type="plane" size="1 1 0.1" rgba="0.8 0.8 0.8 1"/&gt;
+    &lt;body name="ball" pos="0 0 0.5"&gt;
+      &lt;freejoint/&gt;
+      &lt;geom name="ball" type="sphere" size="0.1" rgba="0.9 0.2 0.2 1"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;</code></pre>
+
+<p>Three new things:</p>
+
+<ul>
+<li><code>&lt;body name="ball" pos="0 0 0.5"&gt;</code> creates a new rigid body, 0.5 m above the world origin. The ball
+geom is now <em>inside</em> it, so it belongs to (and moves with) that body.</li>
+<li><code>&lt;freejoint/&gt;</code> gives the body six degrees of freedom: it can translate and rotate freely. Without a
+joint, a body is welded to its parent, which is still the static world here. (Joints are
+<a href="02-06-joints.html">lesson 2.6</a>.)</li>
+<li>A <code>plane</code> geom as the floor (directly in the world body, so static) and a <code>&lt;light&gt;</code>
+(<a href="02-09-lights.html">lesson 2.9</a>).</li>
+</ul>
+
+<p>Now a short program that drops the ball and prints its height. It loads the XML file that sits next to the script
+(<code>Path(__file__).parent</code> is "the folder this script is in", so it works no matter which folder you run it
+from):</p>
+
+<pre data-file="examples/ch02/drop_ball.py"><code class="language-python">"""Drop a ball on the floor and print its height (lesson 2.2)."""
+from pathlib import Path
+
+import mujoco
+
+xml_path = Path(__file__).parent / "hello_ball.xml"   # the XML file next to this script
+model = mujoco.MjModel.from_xml_path(str(xml_path))
+data = mujoco.MjData(model)
+
+while data.time &lt; 1.0:
+    mujoco.mj_step(model, data)
+    step = round(data.time / model.opt.timestep)
+    if step % 50 == 0:                                  # print every 50 steps = 0.1 s
+        print(f"t = {data.time:.1f} s   ball height z = {data.qpos[2]:.3f} m")</code></pre>
+
+<pre class="output">t = 0.1 s   ball height z = 0.450 m
+t = 0.2 s   ball height z = 0.302 m
+t = 0.3 s   ball height z = 0.080 m
+t = 0.4 s   ball height z = 0.099 m
+t = 0.5 s   ball height z = 0.100 m
+t = 0.6 s   ball height z = 0.100 m
+t = 0.7 s   ball height z = 0.100 m
+t = 0.8 s   ball height z = 0.100 m
+t = 0.9 s   ball height z = 0.100 m
+t = 1.0 s   ball height z = 0.100 m</pre>
+
+<p>The ball falls, hits the floor around t = 0.3 s and comes to rest at z = 0.100 m: exactly one radius above the floor,
+because the position we print is the centre of the ball. For a body with a free joint, <code>data.qpos</code> holds
+7 numbers, position x, y, z followed by an orientation quaternion, so <code>data.qpos[2]</code> is the height. (Chapter 3
+explains <code>qpos</code> properly, in <a href="03-03-generalized-coords.html">lesson 3.3</a>.)</p>
+
+<div class="callout note"><div class="callout-title">Note</div>
+<p>At t = 0.3 s the printed height is 0.080, <em>below</em> the resting height: the ball briefly sinks 2 cm into the
+floor on impact. MuJoCo contacts are slightly soft by design, and how soft is something you can tune. Chapter 6 explains
+it (<a href="06-04-solref-solimp.html">lesson 6.4</a>).</p></div>
+
+<h2>What did the compiler fill in?</h2>
+
+<p>Our ball geom only says <code>type</code>, <code>size</code> and <code>rgba</code>. Yet the simulation needed its
+mass, friction, collision settings, colour and more. Every attribute you leave out gets a <strong>default value</strong>.
+Here is a model with an even barer geom (no type, no colour) and the values MuJoCo chose:</p>
+
+<pre data-file="examples/ch02/defaults_tour.py"><code class="language-python">"""Which values did MuJoCo fill in that we never wrote? (lesson 2.2)"""
+import mujoco
+
+XML = """
+&lt;mujoco&gt;
+  &lt;worldbody&gt;
+    &lt;body&gt;
+      &lt;freejoint/&gt;
+      &lt;geom size="0.1"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;
+"""
+model = mujoco.MjModel.from_xml_string(XML)
+
+print("geom type:    ", mujoco.mjtGeom(model.geom_type[0]).name)
+print("geom size:    ", model.geom_size[0])
+print("geom rgba:    ", model.geom_rgba[0])
+print("geom friction:", model.geom_friction[0])
+print("body pos:     ", model.body_pos[1])
+print("body quat:    ", model.body_quat[1])
+print("body mass:    ", model.body_mass[1], "kg")</code></pre>
+
+<pre class="output">geom type:     mjGEOM_SPHERE
+geom size:     [0.1 0.  0. ]
+geom rgba:     [0.5 0.5 0.5 1. ]
+geom friction: [1.e+00 5.e-03 1.e-04]
+body pos:      [0. 0. 0.]
+body quat:     [1. 0. 0. 0.]
+body mass:     4.188790204786391 kg</pre>
+
+<table>
+<tr><th>Value</th><th>Default</th><th>Why it matters</th></tr>
+<tr><td>geom <code>type</code></td><td><code>sphere</code></td><td><code>&lt;geom size="0.1"/&gt;</code> is a ball</td></tr>
+<tr><td>geom <code>size</code></td><td>stored as 3 numbers</td><td>a sphere only uses the first (the radius); unused slots are 0</td></tr>
+<tr><td>geom <code>rgba</code></td><td><code>0.5 0.5 0.5 1</code></td><td>medium grey, opaque</td></tr>
+<tr><td>geom <code>friction</code></td><td><code>1 0.005 0.0001</code></td><td>sliding, torsional, rolling friction (<a href="06-03-friction.html">lesson 6.3</a>)</td></tr>
+<tr><td>body <code>pos</code> / <code>quat</code></td><td><code>0 0 0</code> / <code>1 0 0 0</code></td><td>at the parent's origin, not rotated</td></tr>
+<tr><td>body mass</td><td>computed from geom volume × density 1000 kg/m³</td><td>4/3·π·0.1³·1000 = 4.19 kg, a ball of water (<a href="02-07-mass-inertia.html">lesson 2.7</a>)</td></tr>
+</table>
+
+<div class="callout best-practice"><div class="callout-title">Best practice</div>
+<p>When a model behaves strangely, check which defaults it is relying on. The
+<a href="https://mujoco.readthedocs.io/en/latest/XMLreference.html">XML reference</a> lists the default of every
+attribute, and you can always print the compiled value from Python as above. For anything that affects the physics
+(mass, friction, time step), prefer writing the value explicitly.</p></div>
+
+<h2>Making a picture</h2>
+
+<p>The figures in this chapter were made with a small helper script, <code>examples/ch02/render_model.py</code>, which
+loads an XML file, places a camera and saves a PNG. You don't need to understand its code yet (cameras and offscreen
+rendering are lessons <a href="04-04-xml-cameras.html">4.4</a>–<a href="04-06-offscreen-renderer.html">4.6</a>), but you
+can already use it on your own models:</p>
+
+<pre><code class="language-powershell">.venv\Scripts\python.exe examples\ch02\render_model.py examples\ch02\hello_ball.xml hello_ball.png --azimuth 120 --elevation -20 --distance 2.4 --lookat 0 0 0.25</code></pre>
+
+<figure><img src="../img/ch02/hello_ball.png" alt="A red ball hovering above a grey square floor, with its shadow below it" width="640"><figcaption>hello_ball.xml at t = 0: the ball starts 0.5 m above the floor. The floor is a plane, which is infinite for collisions but drawn as a 2 m × 2 m square (its <code>size</code>, lesson 2.3).</figcaption></figure>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>A drone in MuJoCo starts exactly like this ball: one body with a <code>&lt;freejoint/&gt;</code>, because a flying
+vehicle is not attached to anything. The only difference is that we will later push it up with rotor forces instead of
+letting it fall. Over this chapter we'll build the drone's body piece by piece, starting in the next lesson.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>How many bodies does <code>&lt;mujoco/&gt;</code> have, and
+why is the answer not zero?</p>
+<details class="solution"><summary>Show Solution</summary><p>One: the world body (body 0), which always exists. It is the
+fixed root of every model.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>A student writes the model below and complains that the box
+"ignores gravity". What is wrong, and how do you fix it?</p>
+<pre><code class="language-xml">&lt;mujoco&gt;
+  &lt;worldbody&gt;
+    &lt;geom type="plane" size="1 1 0.1"/&gt;
+    &lt;geom type="box" size="0.1 0.1 0.1" pos="0 0 1"/&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;</code></pre>
+<details class="solution"><summary>Show Solution</summary><p>The box geom sits directly in <code>&lt;worldbody&gt;</code>,
+so it belongs to the static world body. Put it in a body with a free joint:</p>
+<pre><code class="language-xml">&lt;body pos="0 0 1"&gt;
+  &lt;freejoint/&gt;
+  &lt;geom type="box" size="0.1 0.1 0.1"/&gt;
+&lt;/body&gt;</code></pre>
+<p>Note that <code>pos</code> moved from the geom to the body: the body is placed at height 1 m, and the geom sits at the
+body's origin.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>Without running anything: what is the mass of the ball body
+in <code>hello_ball.xml</code>? What would it be if the radius were 0.05 m?</p>
+<details class="solution"><summary>Show Solution</summary><p>Volume × default density 1000 kg/m³:
+4/3·π·0.1³·1000 ≈ 4.19 kg. Halving the radius divides the volume by 8: about 0.52 kg.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

@@ -1,0 +1,267 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="4.x">
+<article class="lesson">
+
+<p>This chapter was about seeing your simulation: watching it live, controlling the view, and turning it into images,
+videos, depth maps and annotated pictures that programs can use. Here is a recap, a glossary and a quiz.</p>
+
+<h2>Chapter recap</h2>
+
+<ul>
+<li><a href="04-01-interactive-viewer.html">4.1 The interactive viewer and MuJoCo Studio</a> —
+<code>mujoco.viewer.launch_from_path(path)</code>, <code>launch(model, data)</code> and
+<code>python -m mujoco.viewer --mjcf=file.xml</code> open a blocking window that runs the physics itself. Mouse: left
+drag orbits, right drag pans, scroll zooms, double-click selects, <kbd>Ctrl</kbd>+drag perturbs. Keys: <kbd>Space</kbd>
+pause, <kbd>←</kbd>/<kbd>→</kbd> step through history, <kbd>Backspace</kbd> reset, <kbd>Ctrl</kbd>+<kbd>L</kbd> reload,
+<kbd>[</kbd>/<kbd>]</kbd> cameras, <kbd>Ctrl</kbd>+<kbd>C</kbd> copy state as a <code>&lt;key&gt;</code>, letters toggle
+visualizations. Panel edits change the model in memory only. MuJoCo Studio (<code>mujoco-studio</code>, new in 4.x) is the
+next-generation viewer, with a browser mode (<code>--gfx=web</code>) and hot reload; the course scripts use the classic
+viewer.</li>
+<li><a href="04-02-passive-viewer.html">4.2 Passive viewer</a> — <code>with mujoco.viewer.launch_passive(model, data) as
+viewer:</code> returns immediately; your loop calls <code>mj_step</code> and <code>viewer.sync()</code> while
+<code>viewer.is_running()</code>. <code>key_callback</code> receives GLFW key codes on the viewer's thread: set flags
+there, act in the loop. Hold <code>viewer.lock()</code> when changing model/data/camera/options outside the step–sync
+rhythm. macOS needs <code>mjpython</code>.</li>
+<li><a href="04-03-real-time.html">4.3 Running in real time</a> — simulated time (<code>data.time</code>) and wall-clock
+time (<code>time.perf_counter()</code>) are different clocks. Step several times per frame (physics 500&nbsp;Hz, frames
+~60&nbsp;Hz), sleep until an absolute target time, use a speed factor for slow motion / fast forward, and re-sync when
+far behind. Running slower than real time never changes the physics.</li>
+<li><a href="04-04-xml-cameras.html">4.4 Cameras in XML</a> — cameras look along their −Z axis, +X right, +Y up;
+<code>xyaxes</code> is the clearest orientation; no <code>lookat</code> attribute. Cameras in bodies move with them.
+Modes: <code>fixed</code>, <code>track</code>, <code>trackcom</code>, <code>targetbody</code>, <code>targetbodycom</code>
+(the last two need <code>target</code>). <code>fovy</code> is vertical, in degrees — or metres for
+<code>projection="orthographic"</code>. <code>fisheye</code> is new in 4.1 but ignored by the classic renderer.</li>
+<li><a href="04-05-viewer-camera-code.html">4.5 Controlling the viewer camera from code</a> — an <code>MjvCamera</code>
+is a viewpoint: <code>mjCAMERA_FREE</code> (lookat, distance, azimuth, elevation), <code>mjCAMERA_TRACKING</code>
+(trackbodyid), <code>mjCAMERA_FIXED</code> (fixedcamid). Set <code>viewer.cam</code> under the lock, or pass an
+<code>MjvCamera</code> to <code>renderer.update_scene</code>. Chase cam: tracking camera with azimuth = heading.</li>
+<li><a href="04-06-offscreen-renderer.html">4.6 Offscreen rendering</a> — <code>mujoco.Renderer(model, height,
+width)</code> (height first!), <code>update_scene(data, camera)</code>, <code>render()</code> → uint8 array (H, W, 3).
+Size limited by <code>&lt;visual&gt;&lt;global offwidth offheight&gt;</code> (default 640×480, ValueError above). Call
+<code>mj_forward</code> before rendering a hand-set state. Use <code>with</code> to close it. Headless Linux:
+<code>MUJOCO_GL=egl</code> or <code>osmesa</code>.</li>
+<li><a href="04-07-videos.html">4.7 Recording videos</a> — render a frame whenever <code>len(frames) &lt; data.time *
+fps</code>, then <code>mediapy.write_video(path, frames, fps=fps)</code> (needs ffmpeg; point it at
+<code>imageio_ffmpeg.get_ffmpeg_exe()</code>) or <code>imageio.v3.imwrite</code>. MP4 is tens of times smaller than
+GIF.</li>
+<li><a href="04-08-depth-segmentation.html">4.8 Depth and segmentation</a> — <code>enable_depth_rendering()</code>:
+float32 (H, W) in metres, measured from the camera plane, clipped between <code>znear × extent</code> and <code>zfar ×
+extent</code>. <code>enable_segmentation_rendering()</code>: int32 (H, W, 2) = (object id, object type), −1 for
+background. Masks with NumPy comparisons; use <code>offsamples="0"</code> for clean edges. Depth + intrinsics → point
+cloud.</li>
+<li><a href="04-09-vis-options-markers.html">4.9 Visualization options and markers</a> — <code>MjvOption</code>
+(<code>flags[mjVIS_…]</code>, <code>frame</code>, <code>label</code>, <code>geomgroup</code>) via
+<code>scene_option=</code> or <code>viewer.opt</code>; rendering effects in <code>scene.flags[mjRND_…]</code>; sizes and
+colours in <code>&lt;visual&gt;</code> / <code>model.vis</code>. Custom markers: <code>mjv_initGeom</code> +
+<code>mjv_connector</code> into <code>renderer.scene</code> after <code>update_scene</code>, or into
+<code>viewer.user_scn</code>.</li>
+</ul>
+
+<h2>Glossary</h2>
+
+<table>
+<tr><th>Term</th><th>Meaning</th></tr>
+<tr><td>Interactive (managed) viewer</td><td>A window opened with <code>launch</code>/<code>launch_from_path</code> that runs
+the physics loop itself and blocks your script.</td></tr>
+<tr><td>Passive viewer</td><td>A window opened with <code>launch_passive</code> that only displays; your code steps the
+physics and calls <code>sync()</code>.</td></tr>
+<tr><td>MuJoCo Studio</td><td>The new viewer and SDK shipped with MuJoCo 4 (<code>mujoco-studio</code>), with native and
+web modes and Python plugins.</td></tr>
+<tr><td>Context manager</td><td>An object used with <code>with … as x:</code> that is cleaned up automatically when the
+block ends (viewer handle, renderer, lock).</td></tr>
+<tr><td>Thread / lock</td><td>A thread is a part of the program running at the same time as others; a lock
+(<code>viewer.lock()</code>) stops two threads from using the same data at once.</td></tr>
+<tr><td>Key callback</td><td>A function the viewer calls with a key code whenever a key is pressed.</td></tr>
+<tr><td>Wall-clock time</td><td>Real time in the room, measured with <code>time.perf_counter()</code>.</td></tr>
+<tr><td>Real-time factor</td><td>Simulated seconds per wall-clock second; 1 = real time.</td></tr>
+<tr><td>Frame rate (fps)</td><td>Pictures per second shown or recorded; independent of the physics rate.</td></tr>
+<tr><td>Model camera</td><td>A <code>&lt;camera&gt;</code> element: part of the model, attached to a body.</td></tr>
+<tr><td>Camera mode</td><td>How a model camera follows its body: fixed, track, trackcom, targetbody, targetbodycom.</td></tr>
+<tr><td>fovy</td><td>Vertical field of view: degrees (perspective) or metres (orthographic).</td></tr>
+<tr><td>MjvCamera</td><td>A viewpoint used for drawing: free, tracking, or looking through a model camera.</td></tr>
+<tr><td>Azimuth / elevation</td><td>Horizontal direction and up/down tilt (negative = down) of a free or tracking camera,
+in degrees.</td></tr>
+<tr><td>Offscreen rendering</td><td>Drawing into an invisible buffer and reading the pixels back, without a
+window.</td></tr>
+<tr><td>Offscreen buffer</td><td>The invisible image the renderer draws into; size set by <code>offwidth</code>/<code>offheight</code>.</td></tr>
+<tr><td>Depth image</td><td>Per-pixel distance (metres) from the camera plane.</td></tr>
+<tr><td>Clipping planes</td><td>Nearest and farthest distances a camera can see (<code>znear</code>, <code>zfar</code>, relative
+to the model extent).</td></tr>
+<tr><td>Segmentation image</td><td>Per-pixel object id and object type.</td></tr>
+<tr><td>Mask</td><td>Boolean image marking the pixels that satisfy a condition (e.g. "is the ball").</td></tr>
+<tr><td>Point cloud</td><td>A set of 3D points, e.g. reconstructed from a depth image.</td></tr>
+<tr><td>MjvOption</td><td>Visualization switches: flags, frames, labels, visible groups.</td></tr>
+<tr><td>MjvScene / visual geom</td><td>The list of things to draw; you can append your own visual geoms (markers).</td></tr>
+<tr><td>Mocap body</td><td>A body moved by your code through <code>data.mocap_pos</code>/<code>mocap_quat</code>, not by
+physics.</td></tr>
+</table>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+
+<div class="question"><p><strong>Question #1</strong></p><p>Match each task with the right tool:
+(a) quickly check that an XML file you just edited looks right,
+(b) watch your own PD controller drive a robot,
+(c) produce a figure for a report,
+(d) show the simulation in a browser on another computer.</p>
+<details class="solution"><summary>Show Solution</summary><p>(a) <code>python -m mujoco.viewer --mjcf=file.xml</code>
+(reload with <kbd>Ctrl</kbd>+<kbd>L</kbd> after each edit), or <code>mujoco-studio file.xml --hot_reload=model</code>.
+(b) <code>launch_passive</code> with your own loop. (c) <code>mujoco.Renderer</code> with a named XML camera, saved as
+PNG. (d) <code>mujoco-studio --gfx=web</code> (without <code>--private</code>, and only on a network you
+trust).</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>What does this print, and what will the saved image show?</p>
+<pre data-label="snippet"><code class="language-python">model = mujoco.MjModel.from_xml_path("examples/ch04/demo_scene.xml")
+data = mujoco.MjData(model)
+with mujoco.Renderer(model, 480, 640) as r:
+    r.update_scene(data, camera="top")
+    img = r.render()
+print(img.shape, img.dtype)
+Image.fromarray(img).save("top.png")</code></pre>
+<details class="solution"><summary>Show Solution</summary><p>It prints <code>(480, 640, 3) uint8</code>, but the image is
+wrong: no <code>mj_forward</code> was called, so the camera and all geoms are still at the origin with zero
+orientation. You get a meaningless picture (for this scene, essentially only background). Add
+<code>mujoco.mj_forward(model, data)</code> before <code>update_scene</code>.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>What's wrong with this model, for a camera that should
+follow a rolling ball from behind without spinning?</p>
+<pre data-label="snippet"><code class="language-xml">&lt;body name="ball" pos="0 0 0.2"&gt;
+  &lt;freejoint/&gt;
+  &lt;geom type="sphere" size="0.2"/&gt;
+  &lt;camera name="chase" pos="-1.5 0 0.5" xyaxes="0 -1 0 0.3 0 1"/&gt;
+&lt;/body&gt;</code></pre>
+<details class="solution"><summary>Show Solution</summary><p>The camera has the default <code>mode="fixed"</code>, so it
+rotates with the ball and the picture spins (see the "glued" camera in lesson 4.4). Add
+<code>mode="track"</code>.</p></details></div>
+
+<div class="question"><p><strong>Question #4</strong></p><p>Your passive-viewer loop does one <code>mj_step</code>
+(timestep 0.001) and one <code>viewer.sync()</code> per iteration, then <code>time.sleep(0.001)</code>. The motion looks
+slower than real time and the CPU is busy. Explain both, and describe a better loop.</p>
+<details class="solution"><summary>Show Solution</summary><p>Each iteration takes the step time + sync time + 1&nbsp;ms of
+sleep, so every simulated millisecond takes more than a real millisecond (slow motion), and syncing 1000 times per second
+is wasted work since the screen shows ~60 frames per second. Better: do ~16 steps per frame
+(<code>round((1/60)/0.001)</code>), sync once per frame, and sleep until the absolute target time
+<code>wall_start + (data.time - sim_start) / speed</code>, re-syncing if more than ~0.1&nbsp;s behind (lesson
+4.3).</p></details></div>
+
+<div class="question"><p><strong>Question #5</strong></p><p>A depth image from a camera in a large arena
+(<code>model.stat.extent</code> = 40&nbsp;m) never shows anything closer than 0.4&nbsp;m, even when an object touches the
+lens. Why, and how do you fix it?</p>
+<details class="solution"><summary>Show Solution</summary><p>The near clipping plane is <code>znear × extent</code> =
+0.01 × 40 = 0.4&nbsp;m; anything closer is clipped. Lower <code>znear</code> in
+<code>&lt;visual&gt;&lt;map znear="0.0025"/&gt;&lt;/visual&gt;</code> (0.0025 × 40 = 0.1&nbsp;m).</p></details></div>
+
+<div class="question"><p><strong>Question #6</strong></p><p>Given a segmentation image <code>seg</code> from the demo
+scene, write one line that makes a boolean mask of <em>all</em> pixels belonging to the drone body (all of its
+geoms).</p>
+<details class="solution"><summary>Show Solution</summary>
+<pre data-label="snippet"><code class="language-python">drone_geoms = np.nonzero(model.geom_bodyid == model.body("drone").id)[0]
+mask = (seg[:, :, 1] == mujoco.mjtObj.mjOBJ_GEOM) &amp; np.isin(seg[:, :, 0], drone_geoms)</code></pre>
+<p>(Two lines for readability.) <code>model.geom_bodyid</code> gives each geom's body, so the first line finds the ids of the
+drone's six geoms; <code>np.isin</code> tests every pixel against that list.</p></details></div>
+
+<div class="question"><p><strong>Question #7 (programming)</strong></p><p>Write a program that renders the demo scene
+at t = 1.2&nbsp;s through three cameras — <code>overview</code>, <code>side</code> and <code>ball_chase</code> — and
+saves them side by side in one PNG "contact sheet", each tile labelled with the camera name and the time, with a thin
+white gap between tiles.</p>
+<details class="solution"><summary>Show Solution</summary>
+<pre data-file="examples/ch04/exercise_contact_sheet.py"><code class="language-python">"""Chapter 4 quiz solution: a labelled 3-camera contact sheet of the demo scene."""
+from pathlib import Path
+
+import mujoco
+import numpy as np
+from PIL import Image, ImageDraw
+
+HERE = Path(__file__).parent
+OUT = HERE.parents[1] / "site" / "img" / "ch04" / "exercise_contact_sheet.png"
+CAMERAS = ["overview", "side", "ball_chase"]
+H, W = 240, 320
+
+model = mujoco.MjModel.from_xml_path(str(HERE / "demo_scene.xml"))
+data = mujoco.MjData(model)
+while data.time &lt; 1.2:
+    mujoco.mj_step(model, data)
+
+tiles = []
+with mujoco.Renderer(model, height=H, width=W) as renderer:
+    for name in CAMERAS:
+        renderer.update_scene(data, camera=name)
+        tile = Image.fromarray(renderer.render())
+        draw = ImageDraw.Draw(tile)
+        draw.rectangle((0, H - 18, W, H), fill=(0, 0, 0))
+        draw.text((6, H - 15), f"{name}   t = {data.time:.2f} s", fill=(255, 255, 255))
+        tiles.append(np.asarray(tile))
+
+gap = np.full((H, 4, 3), 255, dtype=np.uint8)            # white separator
+sheet = np.hstack([tiles[0], gap, tiles[1], gap, tiles[2]])
+Image.fromarray(sheet).save(OUT)
+print("contact sheet:", sheet.shape, "-&gt;", OUT.name)</code></pre>
+<pre class="output">contact sheet: (240, 968, 3) -&gt; exercise_contact_sheet.png</pre>
+<figure><img src="../img/ch04/exercise_contact_sheet.png" alt="Three labelled views side by side: overview, side and ball_chase at t = 1.20 s" width="720">
+<figcaption>The contact sheet: three cameras, the same instant.</figcaption></figure>
+<p>One renderer is reused for all three cameras. The label bar is drawn with Pillow's <code>ImageDraw</code>; the white
+gap is just a (240, 4, 3) array of 255s placed between tiles by <code>np.hstack</code>. Because all three tiles come
+from the same <code>data</code>, they show exactly the same instant.</p></details></div>
+
+<div class="question"><p><strong>Question #8 (programming)</strong></p><p>Make a 3-second, 30&nbsp;fps chase-camera
+video of the ball rolling down the ramp: a tracking <code>MjvCamera</code> 1.5&nbsp;m from the ball, azimuth 60°,
+elevation −20°, 480 × 270 pixels, saved as MP4 plus a poster frame. It must work even if <code>ffmpeg</code> is not on
+your <code>PATH</code>.</p>
+<details class="solution"><summary>Show Solution</summary>
+<pre data-file="examples/ch04/exercise_chase_video.py"><code class="language-python">"""Chapter 4 quiz solution: a chase-camera video of the ball rolling down the ramp."""
+import shutil
+from pathlib import Path
+
+import imageio_ffmpeg
+import mediapy
+import mujoco
+
+HERE = Path(__file__).parent
+IMG_DIR = HERE.parents[1] / "site" / "img" / "ch04"
+FPS, DURATION = 30, 3.0
+
+if shutil.which("ffmpeg") is None:
+    mediapy.set_ffmpeg(imageio_ffmpeg.get_ffmpeg_exe())
+
+model = mujoco.MjModel.from_xml_path(str(HERE / "demo_scene.xml"))
+data = mujoco.MjData(model)
+
+cam = mujoco.MjvCamera()
+cam.type = mujoco.mjtCamera.mjCAMERA_TRACKING
+cam.trackbodyid = model.body("ball").id
+cam.distance, cam.azimuth, cam.elevation = 1.5, 60, -20
+
+frames = []
+with mujoco.Renderer(model, height=270, width=480) as renderer:
+    while data.time &lt; DURATION:
+        mujoco.mj_step(model, data)
+        if len(frames) &lt; data.time * FPS:
+            renderer.update_scene(data, camera=cam)
+            frames.append(renderer.render())
+
+mediapy.write_video(IMG_DIR / "exercise_chase.mp4", frames, fps=FPS)
+mediapy.write_image(IMG_DIR / "exercise_chase_poster.png", frames[40])
+size_kib = (IMG_DIR / "exercise_chase.mp4").stat().st_size // 1024
+print(f"{len(frames)} frames, {len(frames) / FPS:.1f} s of video, {size_kib} KiB")</code></pre>
+<pre class="output">91 frames, 3.0 s of video, 206 KiB</pre>
+<video controls src="../img/ch04/exercise_chase.mp4" poster="../img/ch04/exercise_chase_poster.png" width="480"></video>
+<p>The key lines: the camera type is <code>mjCAMERA_TRACKING</code> with <code>trackbodyid</code> set (lesson 4.5),
+frames are taken only when due (<code>len(frames) &lt; data.time * FPS</code>, lesson 4.7), and
+<code>mediapy.set_ffmpeg</code> falls back to the ffmpeg bundled with <code>imageio-ffmpeg</code>.</p></details></div>
+</div>
+
+<p>Next, in chapter 5, things start moving on purpose: actuators, sensors and your first controllers — and you'll watch
+every one of them with the tools from this chapter.</p>
+
+</article>
+</body>
+</html>

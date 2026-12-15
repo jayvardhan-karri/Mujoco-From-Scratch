@@ -1,0 +1,424 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="8.1">
+<article class="lesson">
+
+<p>Spheres, capsules and boxes take you surprisingly far, but real parts are not boxes: a propeller, a gripper finger, a
+car body, a robot link exported from CAD. For those, MuJoCo uses <strong>meshes</strong> — shapes made of many small
+triangles. In this lesson you create mesh files yourself (no downloads), load them in XML and in code, and learn the
+two facts that surprise every beginner: MuJoCo <em>re-centres</em> your mesh, and it <em>collides with its convex hull</em>.</p>
+
+<h2>What a mesh file contains</h2>
+
+<p>A triangle mesh is two lists: <strong>vertices</strong> (3-D points) and <strong>faces</strong> (triangles, each
+given by three vertex numbers). MuJoCo reads three file formats:</p>
+
+<table>
+<tr><th>Format</th><th>What it is</th><th>Typical source</th></tr>
+<tr><td><code>.stl</code></td><td>Just triangles (binary or text). No colours, no units.</td><td>CAD programs, 3-D printing; most robot packages (ROS) ship STL</td></tr>
+<tr><td><code>.obj</code></td><td>Text format: <code>v</code> lines are vertices, <code>f</code> lines are faces. Can also carry texture coordinates and normals.</td><td>Blender and most 3-D tools; Menagerie uses OBJ a lot</td></tr>
+<tr><td><code>.msh</code></td><td>MuJoCo's own legacy binary format</td><td>Older MuJoCo models</td></tr>
+</table>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p>Mesh files have <strong>no units</strong>. MuJoCo reads the numbers as metres. CAD tools often export millimetres, and
+then your 30 cm robot link becomes a 300 m skyscraper (with a mass to match). If a model looks enormous or flies away,
+check the mesh scale first and fix it with <code>scale="0.001 0.001 0.001"</code>.</p></div>
+
+<h2>Making mesh files yourself</h2>
+
+<p>You don't need a CAD program for simple shapes. The script below writes three mesh files into
+<code>examples/ch08/assets/</code>: a wedge (a ramp) typed by hand as OBJ text, and a propeller and a cup built with the
+<strong>trimesh</strong> library (a popular Python package for triangle meshes, already installed in the course
+environment):</p>
+
+<pre data-file="examples/ch08/make_meshes.py"><code class="language-python">"""Create the mesh files used in chapter 8 (no downloads needed).
+
+wedge.obj     - written by hand as text (a ramp: 8 numbers per line is all an OBJ needs)
+propeller.stl - a hub and two pitched blades, built with trimesh
+cup.stl       - an open cup (a concave shape), built with trimesh
+"""
+from pathlib import Path
+
+import numpy as np
+import trimesh
+
+ASSETS = Path(__file__).parent / "assets"
+ASSETS.mkdir(exist_ok=True)
+
+# 1. A wedge (ramp) 0.4 m long, 0.3 m wide, 0.15 m high, written as OBJ text
+wedge = """# wedge: v = vertex (x y z), f = face (1-based vertex indices, counter-clockwise from outside)
+v 0.0 -0.15 0.0
+v 0.4 -0.15 0.0
+v 0.4 -0.15 0.15
+v 0.0  0.15 0.0
+v 0.4  0.15 0.0
+v 0.4  0.15 0.15
+f 1 2 3
+f 4 6 5
+f 1 4 5 2
+f 2 5 6 3
+f 1 3 6 4
+"""
+(ASSETS / "wedge.obj").write_text(wedge)
+
+# 2. A propeller: a hub cylinder plus two thin blades twisted by +-15 degrees
+hub = trimesh.creation.cylinder(radius=0.012, height=0.012)
+blades = []
+for side in [+1, -1]:
+    blade = trimesh.creation.box(extents=[0.11, 0.022, 0.002])
+    blade.apply_transform(trimesh.transformations.rotation_matrix(np.radians(15 * side), [1, 0, 0]))
+    blade.apply_translation([side * 0.06, 0, 0])
+    blades.append(blade)
+propeller = trimesh.util.concatenate([hub] + blades)
+propeller.export(ASSETS / "propeller.stl")
+
+# 3. A cup: concave on purpose. We spin a 2-D profile (radius, height) around the z-axis.
+profile = [[0, 0], [0.08, 0], [0.08, 0.12], [0.07, 0.12], [0.07, 0.01], [0, 0.01]]
+cup = trimesh.creation.revolve(np.array(profile), sections=32)
+cup.export(ASSETS / "cup.stl")
+
+for name in ["wedge.obj", "propeller.stl", "cup.stl"]:
+    mesh = trimesh.load(ASSETS / name)
+    print(f"{name:14s} {len(mesh.vertices):4d} vertices {len(mesh.faces):4d} triangles"
+          f"  size {np.round(mesh.extents, 3)}  watertight={mesh.is_watertight}")</code></pre>
+<pre class="output">wedge.obj         6 vertices    8 triangles  size [0.4  0.3  0.15]  watertight=True
+propeller.stl    82 vertices  152 triangles  size [0.23  0.024 0.012]  watertight=True
+cup.stl         130 vertices  256 triangles  size [0.16 0.16 0.12]  watertight=True</pre>
+
+<p>The OBJ file is worth reading line by line: six <code>v</code> lines give the six corners of the wedge, and five
+<code>f</code> lines give its faces — two triangles (the sides) and three quadrilaterals (bottom, back, slope; MuJoCo
+splits them into triangles, hence 8). Vertex numbers start at 1 in OBJ. The vertex order of a face matters: listed
+<strong>counter-clockwise when seen from outside</strong>, so MuJoCo knows which side is out.</p>
+
+<p>trimesh builds the propeller from a cylinder and two thin twisted boxes, and the cup by spinning a 2-D outline (a
+"profile" of radius and height pairs) around the z-axis. "Watertight" means the surface is closed, with no holes — keep
+that word in mind for the inertia section.</p>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>The propeller is exactly what you'd use to make a drone <em>look</em> like a drone. Its physics is a different story:
+MuJoCo doesn't simulate air flowing over blades. Drone models (including Menagerie's Skydio X2 and Crazyflie) produce
+thrust with actuators at sites and use propeller meshes only for looks — chapter 11 explains the full modelling
+approach (<a href="11-01-quadrotor-modelling.html">lesson 11.1</a>).</p></div>
+
+<h2>Loading meshes in MJCF</h2>
+
+<p>Meshes are <em>assets</em>: you declare them once in <code>&lt;asset&gt;</code> and then use them from any number of
+geoms with <code>type="mesh" mesh="name"</code>:</p>
+
+<pre data-file="examples/ch08/mesh_scene.xml"><code class="language-xml">&lt;mujoco model="mesh scene"&gt;
+  &lt;compiler meshdir="assets"/&gt;
+
+  &lt;asset&gt;
+    &lt;mesh file="wedge.obj"/&gt;                          &lt;!-- name defaults to "wedge" --&gt;
+    &lt;mesh name="propeller" file="propeller.stl" scale="2 2 2"/&gt;
+    &lt;mesh name="cup" file="cup.stl" inertia="exact"/&gt;  &lt;!-- concave + watertight --&gt;
+    &lt;texture name="grid" type="2d" builtin="checker" rgb1=".85 .85 .85" rgb2=".75 .75 .75"
+             width="256" height="256"/&gt;
+    &lt;material name="floor" texture="grid" texrepeat="8 8"/&gt;
+  &lt;/asset&gt;
+
+  &lt;worldbody&gt;
+    &lt;light pos="0 -1 3" dir="0 0.3 -1"/&gt;
+    &lt;geom name="floor" type="plane" size="2 2 0.1" material="floor"/&gt;
+
+    &lt;body name="ramp" pos="-0.5 0 0"&gt;
+      &lt;freejoint/&gt;
+      &lt;geom type="mesh" mesh="wedge" rgba="0.3 0.6 0.9 1"/&gt;
+    &lt;/body&gt;
+
+    &lt;body name="rotor_post" pos="0.1 -0.4 0"&gt;
+      &lt;geom type="cylinder" size="0.015 0.15" pos="0 0 0.15" rgba="0.3 0.3 0.3 1"/&gt;
+      &lt;body name="rotor" pos="0 0 0.32"&gt;
+        &lt;joint name="spin" axis="0 0 1" damping="0.0001"/&gt;
+        &lt;geom type="mesh" mesh="propeller" rgba="0.9 0.5 0.1 1"/&gt;
+      &lt;/body&gt;
+    &lt;/body&gt;
+
+    &lt;body name="cup" pos="0.4 0.2 0"&gt;
+      &lt;freejoint/&gt;
+      &lt;geom type="mesh" mesh="cup" rgba="0.9 0.9 0.95 1"/&gt;
+    &lt;/body&gt;
+    &lt;body name="ball" pos="0.4 0.2 0.4"&gt;
+      &lt;freejoint/&gt;
+      &lt;geom type="sphere" size="0.03" rgba="0.9 0.2 0.2 1"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+
+  &lt;actuator&gt;
+    &lt;velocity name="spin" joint="spin" kv="0.01"/&gt;
+  &lt;/actuator&gt;
+&lt;/mujoco&gt;</code></pre>
+
+<ul>
+<li><code>&lt;compiler meshdir="assets"/&gt;</code> says where mesh files live, <strong>relative to the XML file</strong>
+(not to the folder you run Python from). <code>assetdir</code> sets the folder for meshes and textures at once.</li>
+<li>In XML a mesh without a <code>name</code> is named after its file: <code>wedge.obj</code> → <code>"wedge"</code>.</li>
+<li><code>scale="2 2 2"</code> scales the vertices (the propeller is drawn twice as big). Negative values mirror the mesh —
+handy for making a left part from a right part.</li>
+<li><code>inertia="exact"</code> on the cup is explained below.</li>
+</ul>
+
+<pre data-file="examples/ch08/load_meshes.py"><code class="language-python">"""Load a scene with three mesh files, inspect the meshes, and simulate it."""
+from pathlib import Path
+
+import mujoco
+from snapshot import snapshot, IMG_DIR
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "mesh_scene.xml"))
+data = mujoco.MjData(model)
+
+for i in range(model.nmesh):
+    print(f"mesh {model.mesh(i).name:10s} {model.mesh_vertnum[i]:4d} vertices "
+          f"{model.mesh_facenum[i]:4d} faces")
+for body in ["ramp", "rotor", "cup", "ball"]:
+    print(f"body {body:6s} mass {model.body(body).mass[0]:.4f} kg")
+
+data.ctrl[model.actuator("spin").id] = 50.0        # spin the propeller at 50 rad/s
+while data.time &lt; 1.5:
+    mujoco.mj_step(model, data)
+print(f"propeller speed: {data.joint('spin').qvel[0]:.1f} rad/s")
+print(f"ball height: {data.body('ball').xpos[2]:.3f} m  (cup rim at 0.12 m, cup floor at 0.01 m)")
+snapshot(model, data, IMG_DIR / "ch08" / "mesh_scene.png", lookat=[0, 0, 0.1], distance=1.4,
+         azimuth=140, elevation=-25)</code></pre>
+<pre class="output">mesh wedge         6 vertices    8 faces
+mesh propeller    82 vertices  152 faces
+mesh cup         130 vertices  256 faces
+body ramp   mass 9.0000 kg
+body rotor  mass 0.1229 kg
+body cup    mass 0.7148 kg
+body ball   mass 0.1131 kg
+propeller speed: 49.5 rad/s
+ball height: 0.149 m  (cup rim at 0.12 m, cup floor at 0.01 m)</pre>
+
+<figure><img src="../img/ch08/mesh_scene.png" alt="A blue wedge, an orange two-blade propeller on a post, and a white cup with a red ball sitting on top of its rim" width="640">
+<figcaption>Three home-made meshes. Look closely at the cup: the red ball rests <em>on top</em> of it instead of falling inside.</figcaption></figure>
+
+<h2>Mass and inertia from a mesh</h2>
+
+<p>Just like a primitive geom, a mesh geom gives its body mass and inertia (<a href="02-07-mass-inertia.html">lesson 2.7</a>):
+MuJoCo computes the volume enclosed by the triangles and multiplies by the density (default 1000 kg/m³). Check the
+ramp: 0.4 × 0.3 × 0.15 / 2 = 0.009 m³, so 9 kg — exactly what was printed. The propeller has 8 times the volume of
+the file because of the scale.</p>
+
+<p>For a <em>concave</em> mesh such as the cup, "the volume" depends on how you compute it. The <code>&lt;mesh
+inertia="..."&gt;</code> attribute picks the method:</p>
+
+<pre data-file="examples/ch08/mesh_inertia_modes.py"><code class="language-python">"""How a mesh's mass is computed: the four &lt;mesh inertia="..."&gt; modes on a concave cup."""
+from pathlib import Path
+
+import mujoco
+
+ASSETS = Path(__file__).parent / "assets"
+
+for mode in ["legacy", "convex", "exact", "shell"]:
+    xml = f"""
+    &lt;mujoco&gt;
+      &lt;compiler meshdir="{ASSETS.as_posix()}"/&gt;
+      &lt;asset&gt;&lt;mesh name="cup" file="cup.stl" inertia="{mode}"/&gt;&lt;/asset&gt;
+      &lt;worldbody&gt;
+        &lt;body name="cup"&gt;&lt;freejoint/&gt;&lt;geom type="mesh" mesh="cup"/&gt;&lt;/body&gt;
+      &lt;/worldbody&gt;
+    &lt;/mujoco&gt;"""
+    model = mujoco.MjModel.from_xml_string(xml)
+    print(f"{mode:7s} mass = {model.body('cup').mass[0]:8.4f} kg   "
+          f"centre of mass z = {model.body('cup').ipos[2]:.4f} m")</code></pre>
+<pre class="output">legacy  mass =   3.4018 kg   centre of mass z = 0.0535 m
+convex  mass =   2.3973 kg   centre of mass z = 0.0600 m
+exact   mass =   0.7148 kg   centre of mass z = 0.0482 m
+shell   mass = 148.4791 kg   centre of mass z = 0.0503 m</pre>
+
+<table>
+<tr><th>Mode</th><th>What it does</th><th>Use when</th></tr>
+<tr><td><code>legacy</code> (default)</td><td>The old algorithm, kept for backward compatibility. Can over-count volume for non-convex meshes.</td><td>Convex meshes, or old models you don't want to change</td></tr>
+<tr><td><code>convex</code></td><td>Uses the convex hull (the shape "shrink-wrapped"), uniform density</td><td>You want the mass of the filled-in shape</td></tr>
+<tr><td><code>exact</code></td><td>Exact volume and inertia of the real (non-convex) shape. Needs a watertight, consistently oriented mesh.</td><td>Concave parts like this cup</td></tr>
+<tr><td><code>shell</code></td><td>All mass on the surface; density then means kg per m² of surface</td><td>Thin-walled objects (set <code>mass</code> explicitly)</td></tr>
+</table>
+
+<p>The real cup holds about 0.715 litres of material (trimesh agrees: 0.000715 m³), so <code>exact</code> is right and
+the default <code>legacy</code> is wrong by a factor of almost 5. For a robot, a wrong link mass means wrong gravity
+torques and a controller that never quite works.</p>
+
+<div class="callout best-practice"><div class="callout-title">Best practice</div>
+<p>For meshes you didn't design, don't trust mass from geometry at all. Real robot models (Menagerie's arms, for example) give each
+body an explicit <code>&lt;inertial mass=... diaginertia=.../&gt;</code> taken from the manufacturer's data, so the mesh
+shape doesn't matter for dynamics. For meshes you make yourself, use <code>inertia="exact"</code> with a watertight mesh,
+or set the geom's <code>mass</code>.</p></div>
+
+<h2>Surprise 1: MuJoCo re-centres your mesh</h2>
+
+<p>When the compiler loads a mesh it moves the vertices so that the mesh's centre of mass is at the origin and its
+principal axes of inertia line up with x, y and z — and then shifts and rotates the geom by the opposite amount, so the
+mesh still appears exactly where you put it. Our wedge file has its corner at the origin, yet in the compiled model:</p>
+
+<pre data-label="snippet"><code class="language-python">model.geom_pos[geom_id]   # -&gt; [0.267, 0, 0.05], the wedge's centre of mass
+model.geom_quat[geom_id]  # -&gt; a rotation to the wedge's principal axes</code></pre>
+
+<p>You normally never notice. You notice when you read <code>model.geom_pos</code> of a mesh geom and get numbers you never
+wrote, or when you compute positions from the raw file vertices. The original offset is stored in
+<code>model.mesh_pos</code> and <code>model.mesh_quat</code>. (The <code>refpos</code>/<code>refquat</code> mesh attributes
+let you pre-shift a mesh's coordinates, but you rarely need them.)</p>
+
+<h2>Surprise 2: collisions use the convex hull</h2>
+
+<p>Look at the cup in the picture again: the red ball, dropped from above, stopped at 0.149 m — on an invisible lid at
+the rim (0.12 m) plus its radius (0.03 m). It never reached the bottom (0.01 m).</p>
+
+<p>That's because MuJoCo's collision detection treats every mesh as its <strong>convex hull</strong>: the shape you'd
+get by stretching cling film around it. Convex shapes make collision detection fast and robust, which is a large part
+of why MuJoCo is fast. For a wedge or a propeller the hull is (almost) the shape itself. For a cup, a bowl, a U-shaped
+gripper finger or a doorway, the hull fills in the hollow.</p>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div>
+<p>A mesh is drawn exactly as its triangles, but it <em>collides</em> as its convex hull. If a concave object must
+hold or surround other objects, build its collision shape from several convex pieces (several geoms in the same body):
+primitives, or convex meshes cut from the original by a convex-decomposition tool such as CoACD or V-HACD.
+The next lesson shows the standard way to combine a detailed visual mesh with simple collision geoms.</p></div>
+
+<div class="callout tip"><div class="callout-title">Tip</div>
+<p>A mesh with thousands of vertices has a hull with thousands of vertices too, which slows collision checking.
+<code>&lt;mesh maxhullvert="64"/&gt;</code> limits the number of hull vertices.</p></div>
+
+<h2>Meshes in MjSpec</h2>
+
+<p>Meshes in code work like every other asset (<a href="07-02-mjspec-basics.html">lesson 7.2</a>), with one rule that
+trips up people coming from XML:</p>
+
+<pre data-file="examples/ch08/mesh_mjspec.py"><code class="language-python">"""Meshes with MjSpec: from a file, and from a list of vertices. Assets must be named."""
+from pathlib import Path
+
+import mujoco
+
+spec = mujoco.MjSpec()
+spec.compiler.meshdir = str(Path(__file__).parent / "assets")
+
+# 1. From a file. The name is NOT taken from the file name in code: you must give one.
+spec.add_mesh(name="ramp", file="wedge.obj", scale=[2, 2, 2])
+
+# 2. From raw data: a tetrahedron (4 corners, 4 triangles)
+spec.add_mesh(name="tetra",
+              uservert=[0, 0, 0,  0.2, 0, 0,  0, 0.2, 0,  0, 0, 0.2],
+              userface=[0, 2, 1,  0, 1, 3,  0, 3, 2,  1, 2, 3])
+
+for i, mesh_name in enumerate(["ramp", "tetra"]):
+    body = spec.worldbody.add_body(name=f"body_{mesh_name}", pos=[i, 0, 0.5])
+    body.add_freejoint()
+    body.add_geom(type=mujoco.mjtGeom.mjGEOM_MESH, meshname=mesh_name)
+
+model = spec.compile()
+for name in ["body_ramp", "body_tetra"]:
+    print(f"{name:10s} mass {model.body(name).mass[0]:.3f} kg")
+
+# The 3.16+ rule: an unnamed mesh is a compile error
+spec.add_mesh(file="wedge.obj")
+try:
+    spec.compile()
+except ValueError as err:
+    print("unnamed mesh -&gt;", str(err).splitlines()[0])</code></pre>
+<pre class="output">body_ramp  mass 72.000 kg
+body_tetra mass 1.333 kg
+unnamed mesh -&gt; Error: mesh with file 'wedge.obj' has no name: an asset is named after its file only by the XML parser, set its name explicitly</pre>
+
+<ul>
+<li><code>spec.add_mesh(name=..., file=..., scale=...)</code> declares a mesh; a geom uses it with
+<code>type=mjGEOM_MESH</code> and <code>meshname=...</code> (in XML the attribute was just <code>mesh</code>).</li>
+<li>You can skip files entirely: <code>uservert</code> is a flat list of x, y, z coordinates and <code>userface</code> a
+flat list of vertex indices (starting at <strong>0</strong> here, unlike OBJ). The tetrahedron's volume is
+0.2³/6 m³, so 1.333 kg.</li>
+<li>Setting <code>spec.compiler.meshdir</code> to an absolute path makes the script work no matter where you run it from.</li>
+</ul>
+
+<div class="callout mj4"><div class="callout-title">MuJoCo 4 note</div>
+<p>Since MuJoCo 3.16, <strong>assets added through MjSpec must have a name</strong> — meshes, textures and heightfields.
+Naming an asset after its file is a convenience of the XML parser only, as the error message above says. Older code
+that wrote <code>spec.add_mesh(file="link.stl")</code> now fails to compile; add <code>name="link"</code>.</p></div>
+
+<h2>Meshes that never touch the disk: MjVfs</h2>
+
+<p>Sometimes the mesh data is generated by your program — a procedurally shaped rock, a mesh received over the network.
+Instead of writing temporary files, put the bytes into a <strong>virtual file system</strong>, <code>mujoco.MjVfs</code>.
+It behaves like a dictionary from file names to bytes, and every loader accepts it with <code>vfs=</code>:</p>
+
+<pre data-file="examples/ch08/mesh_vfs.py"><code class="language-python">"""Load a mesh that exists only in memory, using a virtual file system (MjVfs)."""
+import mujoco
+
+# A square pyramid as OBJ text, generated in Python (it never touches the disk)
+obj_text = """v -0.1 -0.1 0
+v 0.1 -0.1 0
+v 0.1 0.1 0
+v -0.1 0.1 0
+v 0 0 0.15
+f 1 4 3 2
+f 1 2 5
+f 2 3 5
+f 3 4 5
+f 4 1 5
+"""
+
+XML = """
+&lt;mujoco&gt;
+  &lt;asset&gt;&lt;mesh name="pyramid" file="pyramid.obj"/&gt;&lt;/asset&gt;
+  &lt;worldbody&gt;
+    &lt;body name="pyramid" pos="0 0 1"&gt;&lt;freejoint/&gt;&lt;geom type="mesh" mesh="pyramid"/&gt;&lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;
+"""
+
+with mujoco.MjVfs() as vfs:                     # a dict-like store of "files"
+    vfs["pyramid.obj"] = obj_text.encode()      # values must be bytes
+    print("in vfs:", "pyramid.obj" in vfs)
+    model = mujoco.MjModel.from_xml_string(XML, vfs=vfs)
+
+    spec = mujoco.MjSpec.from_string(XML, vfs=vfs)   # the same works for specs ...
+    spec.body("pyramid").pos = [0, 0, 2]
+    model2 = spec.compile(vfs=vfs)                    # ... and when compiling them
+
+print("vertices:", model.mesh_vertnum[0], " mass:", round(model.body("pyramid").mass[0], 3), "kg")
+print("spec version starts at z =", model2.body("pyramid").pos[2])</code></pre>
+<pre class="output">in vfs: True
+vertices: 5  mass: 2.0 kg
+spec version starts at z = 2.0</pre>
+
+<p>The <code>with</code> statement (a <em>context manager</em>, like <code>with open(...)</code> for files) closes the VFS and
+frees its memory at the end of the block. The compiled models keep their own copy of the mesh, so you can use them
+after the block. A pyramid with a 0.2 m square base and 0.15 m height has a volume of 0.002 m³: 2 kg.</p>
+
+<div class="callout mj4"><div class="callout-title">MuJoCo 4 note</div>
+<p>Older code passes assets as a plain dictionary: <code>MjModel.from_xml_string(xml, {"pyramid.obj": data})</code>.
+That form is deprecated in favour of <code>MjVfs</code> (it still works in 4.1, but don't write new code with it, and
+don't combine the two in one call).</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>You import a gripper finger from CAD as
+<code>finger.stl</code>. In the viewer it is gigantic and the simulation is unstable. What is the most likely cause and
+fix?</p>
+<details class="solution"><summary>Show Solution</summary><p>The STL was exported in millimetres, and MuJoCo reads metres.
+Use <code>&lt;mesh file="finger.stl" scale="0.001 0.001 0.001"/&gt;</code> (or re-export in metres).</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>You model a bowl as a single mesh geom and drop marbles into
+it. What will you see, and why?</p>
+<details class="solution"><summary>Show Solution</summary><p>The marbles rest on an invisible flat lid at the rim, because
+collisions use the bowl's convex hull. Build the bowl's collision shape from several convex pieces (and keep the mesh
+for looks only — next lesson).</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>What's wrong with this code?</p>
+<pre><code class="language-python">spec.add_mesh(file="rock.obj")
+spec.worldbody.add_geom(type=mujoco.mjtGeom.mjGEOM_MESH, meshname="rock")</code></pre>
+<details class="solution"><summary>Show Solution</summary><p>The mesh has no name. In MjSpec, assets must be named
+explicitly; compiling fails with "has no name: an asset is named after its file only by the XML parser". Write
+<code>spec.add_mesh(name="rock", file="rock.obj")</code>.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

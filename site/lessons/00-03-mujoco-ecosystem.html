@@ -1,0 +1,214 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="0.3">
+<article class="lesson">
+
+<p>Search the web for "MuJoCo" and you'll quickly meet a confusing pile of names: mujoco, mujoco-py, MJCF, MJX,
+MuJoCo Warp, Playground, Menagerie, dm_control, Gymnasium, Studio, MjSpec… Some are parts of MuJoCo itself, some are
+libraries built on top of it, and at least one is dead. This lesson gives you a map, so that when a later lesson (or a
+random GitHub repo) mentions one of these names you know where it fits.</p>
+
+<h2>MuJoCo in one sentence</h2>
+
+<p><strong>MuJoCo</strong> (<strong>Mu</strong>lti-<strong>Jo</strong>int dynamics with <strong>Co</strong>ntact) is a
+physics engine: a library that takes a description of bodies, joints, actuators and contacts and steps it forward in
+time, quickly and accurately. It is especially good at the things robotics needs: articulated bodies (arms, legs,
+hands), many simultaneous contacts, and speed — which is why it is a standard tool in robot learning research.</p>
+
+<h2>A short history</h2>
+
+<ul>
+<li><strong>2012</strong> — Emo Todorov, Tom Erez and Yuval Tassa present MuJoCo at IROS ("MuJoCo: A physics engine for
+model-based control"), from Todorov's lab at the University of Washington. Todorov's company <strong>Roboti LLC</strong>
+sells it as closed-source commercial software, with free student licences.</li>
+<li><strong>2016 onwards</strong> — OpenAI Gym's robot benchmarks (HalfCheetah, Hopper, Ant, Humanoid…) use MuJoCo via
+OpenAI's <code>mujoco-py</code> wrapper. MuJoCo becomes the default simulator for reinforcement-learning papers.</li>
+<li><strong>October 2021</strong> — <strong>DeepMind acquires MuJoCo</strong> and makes it free for everyone
+(version 2.1.0).</li>
+<li><strong>March 2022</strong> — official Python bindings appear: <code>pip install mujoco</code>, <code>import
+mujoco</code> (2.1.2).</li>
+<li><strong>May 2022</strong> — MuJoCo is <strong>open-sourced</strong> under the Apache 2.0 licence on GitHub
+(2.2.0). Development now happens in public at
+<a href="https://github.com/google-deepmind/mujoco">github.com/google-deepmind/mujoco</a>.</li>
+<li><strong>October 2023</strong> — MuJoCo 3.0 adds <strong>MJX</strong>, a JAX re-implementation that runs on GPUs and
+TPUs.</li>
+<li><strong>July 2024</strong> — MuJoCo 3.2 introduces <strong>MjSpec</strong>, for building and editing models from code.</li>
+<li><strong>February 2026</strong> — <strong>MuJoCo Warp</strong>, a GPU implementation built with NVIDIA Warp, is
+officially released (3.5.0).</li>
+<li><strong>November 2026</strong> — <strong>MuJoCo 4.0</strong>: the Python package is split into
+<code>mujoco-core</code> and <code>mujoco-studio</code>, and <strong>MuJoCo Studio</strong> becomes a documented,
+first-class viewer. <strong>4.1</strong> (December 2026), the version this course uses, makes CPU stepping roughly 1.4×
+faster.</li>
+</ul>
+
+<p>The full story, version by version, is in <a href="15-01-version-history.html">lesson 15.1</a>.</p>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p><code>mujoco-py</code> (<code>import mujoco_py</code>) is the old, unofficial OpenAI wrapper for MuJoCo 2.1 and
+earlier. It is no longer maintained and does not work with modern MuJoCo. If a tutorial starts with <code>import
+mujoco_py</code>, it is from before 2022. Use the official <code>mujoco</code> package; lesson
+<a href="15-04-older-tutorials.html">15.4</a> shows how to translate old code.</p></div>
+
+<h2>The map</h2>
+
+<p>Here is how the pieces relate. Read it top to bottom: you <em>describe</em> a world, the <em>core</em> compiles and
+simulates it, you <em>use</em> it from Python, and bigger tools are <em>built on top</em>.</p>
+
+<figure>
+<svg viewBox="0 0 680 430" width="680" role="img" aria-label="Diagram of the MuJoCo ecosystem in four layers: model descriptions, the C core, the Python package, and tools built on top" style="max-width:100%;height:auto;font-family:inherit;color:var(--text)">
+<style>
+.eb{fill:var(--bg-elev);stroke:var(--border);stroke-width:1.5}
+.ec{fill:var(--accent-soft);stroke:var(--accent);stroke-width:2}
+.et{fill:currentColor;font-size:14px;font-weight:600}
+.es{fill:var(--text-soft);font-size:11.5px}
+.el{fill:var(--text-soft);font-size:12px;font-style:italic}
+.ea{stroke:var(--text-soft);stroke-width:1.5;fill:none;marker-end:url(#arr)}
+</style>
+<defs><marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--text-soft)"/></marker></defs>
+<text class="el" x="15" y="16">1. Describe a world</text>
+<rect class="eb" x="15" y="24" width="155" height="56" rx="8"/><text class="et" x="27" y="46">MJCF (XML)</text><text class="es" x="27" y="66">ch. 2, 8</text>
+<rect class="eb" x="180" y="24" width="155" height="56" rx="8"/><text class="et" x="192" y="46">URDF import</text><text class="es" x="192" y="66">the ROS format · 8.5</text>
+<rect class="eb" x="345" y="24" width="155" height="56" rx="8"/><text class="et" x="357" y="46">MjSpec</text><text class="es" x="357" y="66">models in code · ch. 7</text>
+<rect class="eb" x="510" y="24" width="155" height="56" rx="8"/><text class="et" x="522" y="46">Menagerie</text><text class="es" x="522" y="66">real robot models · ch. 9</text>
+<path class="ea" d="M340 84 L340 110"/>
+<text class="el" x="15" y="118">2. The core (C library)</text>
+<rect class="ec" x="15" y="126" width="650" height="60" rx="8"/><text class="et" x="27" y="150">MuJoCo engine: compiler → MjModel + MjData → mj_step</text><text class="es" x="27" y="172">collision detection, contact solver, integrators, rendering helpers · ch. 3, 6</text>
+<path class="ea" d="M340 190 L340 216"/>
+<text class="el" x="15" y="224">3. From Python: pip install mujoco</text>
+<rect class="eb" x="15" y="232" width="210" height="56" rx="8"/><text class="et" x="27" y="254">mujoco (bindings)</text><text class="es" x="27" y="274">import mujoco · ch. 3, 5</text>
+<rect class="eb" x="235" y="232" width="210" height="56" rx="8"/><text class="et" x="247" y="254">viewer + MuJoCo Studio</text><text class="es" x="247" y="274">interactive windows · 0.8, ch. 4</text>
+<rect class="eb" x="455" y="232" width="210" height="56" rx="8"/><text class="et" x="467" y="254">Renderer</text><text class="es" x="467" y="274">images and videos · ch. 4</text>
+<path class="ea" d="M340 292 L340 318"/>
+<text class="el" x="15" y="326">4. Built on top</text>
+<rect class="eb" x="15" y="334" width="155" height="76" rx="8"/><text class="et" x="27" y="356">Gymnasium</text><text class="es" x="27" y="376">RL environments</text><text class="es" x="27" y="394">13.2–13.4</text>
+<rect class="eb" x="180" y="334" width="155" height="76" rx="8"/><text class="et" x="192" y="356">dm_control</text><text class="es" x="192" y="376">DeepMind RL suite</text><text class="es" x="192" y="394">15.4</text>
+<rect class="eb" x="345" y="334" width="155" height="76" rx="8"/><text class="et" x="357" y="356">MJX · Warp</text><text class="es" x="357" y="376">GPU sim + Playground</text><text class="es" x="357" y="394">13.5</text>
+<rect class="eb" x="510" y="334" width="155" height="76" rx="8"/><text class="et" x="522" y="356">ROS 2</text><text class="es" x="522" y="376">mujoco_ros2_control</text><text class="es" x="522" y="394">ch. 14</text>
+</svg>
+<figcaption>The MuJoCo ecosystem, with the chapters of this course that cover each piece.</figcaption></figure>
+
+<h2>The pieces, one by one</h2>
+
+<h3>The core C library</h3>
+<p>The engine itself is written in C (with some C++) and compiled into a shared library (<code>mujoco.dll</code> on
+Windows, <code>libmujoco.so</code> on Linux). It contains the XML parser and <em>compiler</em> (which turns a model
+description into an efficient <code>MjModel</code>), the physics pipeline (<code>mj_step</code> and friends), and
+low-level drawing helpers. You will never compile it yourself in this course — the Python package ships it pre-built.</p>
+
+<h3>The official Python bindings: <code>mujoco</code></h3>
+<p>Installed with <code>pip install mujoco</code> and used with <code>import mujoco</code>. They give you almost the
+whole C API from Python, with the model and simulation state exposed as NumPy arrays. The function names match the C
+names (<code>mujoco.mj_step</code> is C's <code>mj_step</code>), so the official C documentation applies directly.
+This is what you'll use in every lesson.</p>
+
+<div class="callout mj4"><div class="callout-title">MuJoCo 4 note</div>
+<p>Since 4.0, <code>mujoco</code> on PyPI is a <em>metapackage</em>: installing it pulls in <code>mujoco-core</code>
+(the C library and bindings, needing only NumPy) and <code>mujoco-studio</code> (the new Studio viewer and its renderer),
+plus the OpenGL helpers for the classic viewer. <code>import mujoco</code> is unchanged. Lesson
+<a href="00-05-venv-and-install.html">0.5</a> shows what this means for installing.</p></div>
+
+<h3>MJCF: the model format</h3>
+<p>MJCF is MuJoCo's XML format for describing a world: bodies, geoms (shapes), joints, actuators, sensors, lights,
+cameras. You'll write it by hand all through chapter 2 (<a href="02-01-mjcf-xml-primer.html">lesson 2.1</a> starts with
+an XML primer). MuJoCo can also load <strong>URDF</strong>, the robot format used by ROS
+(<a href="08-05-urdf.html">lesson 8.5</a>).</p>
+
+<h3>MjSpec: models from code</h3>
+<p>Writing XML by hand is fine for small models. For procedural worlds — a grid of obstacles, a random forest for a
+drone to fly through, a robot assembled from parts — you want to build the model in Python. <code>MjSpec</code> is the
+official API for that: create, edit, attach and compile models programmatically (chapter 7).</p>
+
+<h3>The viewer and MuJoCo Studio</h3>
+<p><code>mujoco.viewer</code> is the classic interactive window (the Python version of MuJoCo's <code>simulate</code>
+program): rotate the camera, pause, drag objects around. <strong>MuJoCo Studio</strong> is its successor, introduced in
+4.0 as its own package: a modern renderer, dockable panels, Python plugins, and the ability to show a simulation in a web
+browser. Both appear in <a href="00-08-first-viewer.html">lesson 0.8</a>; chapter 4 goes deep on viewing and rendering.</p>
+
+<h3>MuJoCo Menagerie</h3>
+<p>A curated collection of high-quality models of real robots maintained by DeepMind: Franka and UR arms, Unitree
+quadrupeds and humanoids, Shadow hand, and drones such as the Skydio X2 and Crazyflie 2
+(<a href="https://github.com/google-deepmind/mujoco_menagerie">github.com/google-deepmind/mujoco_menagerie</a>).
+Chapter 9 explores it, and chapter 11 flies its drones.</p>
+
+<h3>dm_control</h3>
+<p>DeepMind's older Python stack on top of MuJoCo (the "DeepMind Control Suite" of RL tasks, plus a model-composition
+library). It still exists and is used in research code, but for new projects the plain <code>mujoco</code> bindings
+plus MjSpec cover what most people need. You'll learn to read dm_control code in
+<a href="15-04-older-tutorials.html">lesson 15.4</a>.</p>
+
+<h3>Gymnasium</h3>
+<p>The standard Python API for reinforcement-learning environments (<code>reset()</code>, <code>step(action)</code>),
+maintained by the Farama Foundation as the successor of OpenAI Gym. Its classic MuJoCo environments — Hopper, Ant,
+HalfCheetah, Humanoid — use the official bindings. You'll use Gymnasium in chapter 13, and write your own drone
+environment in <a href="13-03-custom-env.html">lesson 13.3</a>.</p>
+
+<h3>MJX, MuJoCo Warp and Playground: GPU simulation</h3>
+<ul>
+<li><strong>MJX</strong> (<code>mujoco-mjx</code>) re-implements MuJoCo in JAX so thousands of simulations run in
+parallel on a GPU/TPU, and it is differentiable.</li>
+<li><strong>MuJoCo Warp</strong> (<code>mujoco-warp</code>) is a GPU implementation written with NVIDIA Warp,
+developed with NVIDIA, aimed at very fast batched simulation on NVIDIA GPUs.</li>
+<li><strong>MuJoCo Playground</strong> is a library of ready-made GPU training environments (locomotion, manipulation,
+…) built on these.</li>
+</ul>
+<p>All three matter mostly for reinforcement learning at scale; <a href="13-05-gpu-sim.html">lesson 13.5</a> introduces
+them once you know the CPU version well.</p>
+
+<h3>mujoco_ros2_control</h3>
+<p>The ros2_control integration for MuJoCo: it lets ROS 2 controllers drive a MuJoCo simulation as if it were the real
+robot hardware. Chapter 14 shows where it fits, along with simpler hand-written bridges.</p>
+
+<div class="callout ros2"><div class="callout-title">Looking ahead to ROS 2</div>
+<p>In ROS 2 you will see two kinds of MuJoCo use: a ros2_control-based setup (MuJoCo replaces the robot hardware), and
+small custom Python nodes that run <code>mj_step</code> and publish topics. Both use the same core library you're
+learning now. Note that the ROS packages bundle their own copy of the MuJoCo C library, separate from the pip package —
+<a href="14-01-big-picture.html">lesson 14.1</a> explains why that matters.</p></div>
+
+<h2>Where to find official information</h2>
+<ul>
+<li><a href="https://mujoco.readthedocs.io/">mujoco.readthedocs.io</a> — the documentation. The
+<a href="https://mujoco.readthedocs.io/en/latest/XMLreference.html">XML Reference</a> and
+<a href="https://mujoco.readthedocs.io/en/latest/python.html">Python</a> pages will become your most-visited bookmarks.</li>
+<li><a href="https://github.com/google-deepmind/mujoco">github.com/google-deepmind/mujoco</a> — source code, issues,
+discussions and <a href="https://github.com/google-deepmind/mujoco/releases">releases</a>.</li>
+<li><a href="https://mujoco.readthedocs.io/en/latest/changelog.html">Changelog</a> — what changed in each version.</li>
+</ul>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>For a drone project the pieces you'll use most are: MJCF (or MjSpec) to describe the drone and its arena, the core
+plus Python bindings to simulate and control it, the viewer and Renderer to watch it and to fake an onboard camera,
+Menagerie for ready-made Skydio X2 and Crazyflie models, Gymnasium for RL training, and later
+MJX/Warp to train much faster on a GPU.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>A tutorial begins with <code>import mujoco_py</code>. What
+does that tell you, and what should you do?</p>
+<details class="solution"><summary>Show Solution</summary><p>It's written for the old, unmaintained OpenAI wrapper
+(MuJoCo ≤ 2.1, before 2022). The ideas may still be useful, but the code won't run with current MuJoCo. Use the official
+<code>mujoco</code> package and translate the calls (lesson 15.4).</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>Match each need to a tool: (a) a ready-made model of a
+Franka Panda arm, (b) generating 50 random obstacles from Python, (c) training on 4096 parallel simulations on an NVIDIA
+GPU, (d) a standard <code>reset()</code>/<code>step()</code> interface for an RL library.</p>
+<details class="solution"><summary>Show Solution</summary><p>(a) MuJoCo Menagerie. (b) MjSpec. (c) MuJoCo Warp (or MJX,
+often through Playground). (d) Gymnasium.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>Since MuJoCo 4.0, what does <code>pip install mujoco</code>
+actually install?</p>
+<details class="solution"><summary>Show Solution</summary><p>A metapackage that depends on <code>mujoco-core</code> (C
+library + Python bindings, needs only NumPy) and <code>mujoco-studio</code> (MuJoCo Studio and its renderer), plus
+<code>glfw</code>, <code>pyopengl</code> and <code>numpy</code>. Your code still says <code>import mujoco</code>.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

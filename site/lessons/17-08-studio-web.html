@@ -1,0 +1,310 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="17.8">
+<article class="lesson">
+
+<p>Sooner or later your simulation will run on a machine without a screen: a lab server, the Ubuntu box that runs
+ROS&nbsp;2, the computer on the drone itself, WSL2. The classic viewer needs a window there. Studio doesn't: with
+<code>gfx="web"</code> it runs as a small web server, and the viewer appears in a browser tab on <em>your</em> laptop.
+The best part for us: the plugins of lessons 17.6 and 17.7 work unchanged.</p>
+
+<h2>How the browser viewer works</h2>
+
+<p>The web viewer is not a video stream. From <code>doc/studio/web_viewers.rst</code>:</p>
+<ul>
+<li>The <strong>host</strong> (your Python process) runs the simulation, all plugins and Dear ImGui, but in a headless
+ImGui context. It needs no GPU, no window system, and doesn't render 3D at all.</li>
+<li>It sends the browser the compiled model once (<code>/model</code>), then about 60 times per second the state, the
+camera, the visual options and your <code>extra_geoms</code> (<code>/state</code>), and the GUI as compact 2D draw lists
+(<code>/ui</code>, only the parts that changed).</li>
+<li>The <strong>browser</strong> runs a WebAssembly build of MuJoCo: it calls <code>mj_forward</code> on the state it
+receives and draws with Filament on WebGL 2. Mouse and keyboard go back over <code>/ui</code>.</li>
+</ul>
+
+<p>Everything goes through one HTTP/WebSocket port, which is what makes the SSH trick below so simple.</p>
+
+<h2>The panels in a browser</h2>
+
+<p>Compared with <code>studio_panels.py</code>, two things change: <code>ViewerConfig(gfx="web", private=True)</code>
+and <code>launch_web.launch</code> instead of <code>launch_native.launch</code>. The plugin is imported, not
+copied:</p>
+
+<pre data-file="examples/ch17/studio_web.py"><code class="language-python"># check_site: skip   (starts a web server; open the printed URL, or run it with --seconds 30)
+"""Lesson 17.8: the panels of lesson 17.7, served to a web browser instead of a window.
+
+Nothing here needs a display or a GPU on this machine, except the onboard camera
+(mujoco.Renderer); switch that off with --no-camera on a headless server.
+    .venv\\Scripts\\python.exe examples\\ch17\\studio_web.py --seconds 60
+"""
+import argparse
+import time
+
+import mujoco
+from mujoco.studio import launch_web, viewer_protocol
+
+import studio_mission as sm
+import studio_overlay as so
+from studio_panels import DronePanels
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--seconds", type=float, default=0, help="stop after N seconds (0: Ctrl+C)")
+ap.add_argument("--port", type=int, default=0, help="0: first free port from 8080")
+ap.add_argument("--no-camera", action="store_true", help="no onboard camera (no OpenGL needed)")
+args = ap.parse_args()
+
+model, data = sm.load_quadrotor()
+mission, trail, slot, pacer = sm.Mission(model, data), so.Trail(), so.SharedSlot(), sm.Pacer()
+camera = None if args.no_camera else mujoco.Renderer(model, height=180, width=320)
+image, image_id, next_image = None, 0, 0.0
+config = viewer_protocol.ViewerConfig(title="Drone dashboard", gfx="web", private=True,
+                                      http_port=args.port)
+start = time.perf_counter()
+try:
+    with launch_web.launch(config, plugins=[DronePanels(slot)]) as handle:
+        while handle.is_running():
+            if args.seconds and time.perf_counter() - start &gt; args.seconds:
+                break
+            mission.advance(1 / 60)
+            trail.add(data.qpos[:3])
+            if camera is not None and data.time &gt;= next_image:
+                camera.update_scene(data, camera="fpv")
+                image, image_id, next_image = camera.render(), image_id + 1, data.time + 0.1
+            slot.put(so.make_frame(mission, trail, image, image_id))
+            pacer.wait(data.time)
+            model, data = handle.sync(model, data)
+except KeyboardInterrupt:
+    pass                                   # Ctrl+C is the normal way to stop a server
+print(f"stopped after {time.perf_counter() - start:.1f} s, {mission.lap} laps flown")</code></pre>
+<pre><code class="language-powershell">.venv\Scripts\python.exe examples\ch17\studio_web.py --seconds 75</code></pre>
+<pre class="output">+---------------------------------------------------------------------+
+| MuJoCo Web Viewer running at:                                       |
+|                                                                     |
+|   Local:  http://localhost:8081/                                    |
+|                                                                     |
+| Ctrl+C to quit                                                      |
+|                                                                     |
+| Warning: No authentication or encryption. Anyone who can reach this |
+|          port can connect and see your logs and file paths.         |
++---------------------------------------------------------------------+
+Model changed: the browser page reloads automatically.
+I1211 08:38:22.004744 headless_ui_session.cc:211] UI session 1 started
+I1211 08:38:22.005038 web_server.py:1004] [StateWS] Browser connected (1 total)
+...
+I1211 08:39:03.997889 web_server.py:1125] [StateWS] Browser disconnected (0 total)
+stopped after 75.0 s, 10 laps flown</pre>
+
+<p><code>launch_web.launch</code> starts the server and prints the box with the URL (port 8081 here because 8080 was
+already taken on my PC; <code>--port</code> picks one). Open the URL in Edge, Chrome or Firefox. The
+<code>I1211 ...</code> lines are the server's log: a browser connected, a UI session started.</p>
+
+<figure><img src="../img/ch17/studio_web.jpg" alt="The drone HUD from lesson 17.7 in a browser page, with a status bar at the bottom reading Controlling, 0 of 8 spectators, 4786 KiB/s, 60 FPS" width="1000">
+<figcaption>The same plugin, drawn by the browser. Captured from headless Edge with
+<code>examples/ch17/studio_web_screenshot.py</code>, which drives the browser through its DevTools protocol in real
+time.</figcaption></figure>
+
+<p>The status bar at the bottom belongs to the web client. "Controlling" means this tab is the
+<strong>controller</strong>: it gets the GUI and its mouse and keys go to the host. More tabs (up to 8 by default) join
+as <strong>spectators</strong>. They see the 3D scene and can move their own camera, but get no panels, and can ask for
+control. The data rate (here 4786 KiB/s) and the browser's frame rate follow.</p>
+
+<div class="callout ros2"><div class="callout-title">Looking ahead to ROS 2</div><p>On the Ubuntu machine, run the
+script inside your node (lesson <a href="14-03-bridge-node.html">14.3</a>) or next to it, with
+<code>--no-camera</code> unless the machine can render offscreen (<code>MUJOCO_GL=egl</code> on a GPU, as lesson
+<a href="17-01-choosing-a-viewer.html">17.1</a> lists). The viewer thread costs the node very little, because it
+renders nothing.</p></div>
+
+<h2>Headless Ubuntu over SSH</h2>
+
+<p>The robot or server runs the simulation; your Windows laptop runs the browser. On the remote machine:</p>
+<pre><code class="language-bash">cd ~/mujoco-from-scratch && source .venv/bin/activate
+python3 examples/ch17/studio_web.py --no-camera --port 8080</code></pre>
+
+<p>On the laptop, in PowerShell (Windows 11 has <code>ssh</code> built in):</p>
+<pre><code class="language-powershell">ssh -N -L 8080:localhost:8080 you@robot.local</code></pre>
+
+<p>Then open <code>http://localhost:8080/</code> on the laptop. <code>-L 8080:localhost:8080</code> means "connections
+to port 8080 on this laptop are carried through the encrypted SSH connection, and on the far side go to
+<code>localhost:8080</code>" (that is, to the robot itself); <code>-N</code> runs no remote command. The viewer stays
+<code>private</code> (it only listens on the robot's own 127.0.0.1) and still reaches you, through SSH's login and
+encryption.</p>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div><p>The tunnel is not only the safe way, it is
+the only plain-HTTP way that works. The browser client uses WebAssembly threads, and browsers allow those only on a
+"secure context": <code>https://</code>, or <code>http://localhost</code>. Opening
+<code>http://192.168.1.20:8080</code> directly gets you a page whose client cannot start (docs, "Browser
+Sandboxing"). Through the tunnel the address is <code>localhost</code>, so it works.</p></div>
+
+<p>(The SSH commands are standard OpenSSH. I ran the viewer and the browser on one Windows PC, not across two
+machines.)</p>
+
+<h2>What works, and what is different</h2>
+
+<p>Checked with the scripts of this chapter, or (marked "docs") taken from the documentation:</p>
+
+<table>
+<tr><th></th><th>Native window</th><th>Browser</th></tr>
+<tr><td>Our ViewerPlugins (camera, <code>extra_geoms</code>, panels, <code>upload_image</code>)</td><td>yes</td>
+<td>yes, unchanged</td></tr>
+<tr><td>Keys (<kbd>F</kbd>, <kbd>H</kbd>)</td><td>yes</td><td>yes: <kbd>H</kbd> sent by the headless browser hid the
+panels</td></tr>
+<tr><td>Who moves the camera</td><td>the plugin, with <code>handle_mouse_events</code></td><td>the browser itself;
+the plugin passes <code>move_camera=False</code></td></tr>
+<tr><td>Window size, title</td><td><code>width</code>, <code>height</code>, <code>title</code></td><td>the browser's
+size; <code>title</code> becomes the page title</td></tr>
+<tr><td>GPU / display on the host</td><td>needed</td><td>not needed (except for our <code>mujoco.Renderer</code>
+camera)</td></tr>
+<tr><td>Theme</td><td>Studio's</td><td>the controlling browser can pick one (docs: web viewer code)</td></tr>
+<tr><td>Several viewers at once</td><td>no</td><td>one controller, up to 8 spectators by default (docs)</td></tr>
+<tr><td>Hidden or minimised tab</td><td>n/a</td><td>stops drawing; the simulation on the host keeps running (docs)</td></tr>
+<tr><td>Dropped model files</td><td>loaded from disk</td><td>uploaded to a temporary folder on the host (docs)</td></tr>
+<tr><td>Slow viewer thread</td><td>fewer frames</td><td>"disconnected" banner when the heartbeats stall (docs)</td></tr>
+</table>
+
+<p>The camera row deserves a closer look. In the browser, the controller's tab moves its camera itself and reports it
+to the host. When a plugin changes the camera, the host starts a new "camera generation" and the browser adopts the
+plugin's camera (<code>web/client_camera.py</code>). Our follow camera changes it every frame, so while it is on, it
+wins over mouse drags in the browser. Press <kbd>F</kbd> to switch it off, then orbit freely; that's why
+<code>DroneView</code> made <kbd>F</kbd> a toggle.</p>
+
+<h3>Bandwidth</h3>
+
+<p>The status bar shows what the host sends. On localhost nobody notices; over Wi-Fi or a mobile link to a drone you
+will. Measured with the scripts of this lesson, one browser, 60 FPS:</p>
+
+<table>
+<tr><th>Setup</th><th>Data rate</th></tr>
+<tr><td><code>studio_web.py --no-camera</code> (panels, markers, trail)</td><td>449 KiB/s</td></tr>
+<tr><td><code>studio_web.py</code> (camera feed 320×180 at 10 Hz)</td><td>4699-4786 KiB/s</td></tr>
+<tr><td>same, panels hidden with <kbd>H</kbd></td><td>4729 KiB/s</td></tr>
+</table>
+
+<p>So the camera feed costs ten times more than everything else together, even while it isn't shown: uploading the
+texture is what costs. (The exercise measures smaller and slower feeds.) The rate also grows with every spectator.</p>
+
+<h2>Security: localhost only</h2>
+
+<p>The web viewer serves plain HTTP and WebSockets, with <strong>no authentication and no encryption</strong>. The
+banner warns about logs and file paths; the docs add that anyone who can reach the port can take control, upload
+files and see your exceptions. Two settings decide who can reach it:</p>
+
+<ul>
+<li><code>private=True</code> (or <code>--private</code>) binds to <code>127.0.0.1</code>: only programs on the same
+machine can connect. With <code>studio_web.py</code> running, <code>netstat -ano</code> showed
+<code>TCP 127.0.0.1:8081 ... LISTENING</code>.</li>
+<li>Without it, the viewer listens on <em>all</em> network interfaces (<code>'::'</code> in
+<code>web_viewer.py</code>): everybody on the same network, and on a robot with a public address, everybody on the
+internet.</li>
+</ul>
+
+<div class="callout warning"><div class="callout-title">Warning</div><p>Never expose the web viewer to a network you don't
+trust: no port forwarding on your router, no cloud firewall rule opening 8080, no <code>private=False</code> on a robot
+that's on a shared Wi-Fi. To watch from another machine, keep it private and use <code>ssh -L</code>, or put it behind
+an HTTPS reverse proxy <em>with</em> authentication (and the COOP/COEP headers the docs list). The docs say it plainly:
+the web viewer is a development tool and "will not come with security guarantees".</p></div>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div><p>The same pattern is how many real drones are
+monitored: the vehicle (or its simulator) sends compact state, and the ground station draws it. Studio sends
+<code>mjData</code> state instead of MAVLink messages, but the trade-offs you just measured (state is cheap, video is
+expensive, latency hurts) are the same ones a telemetry link has.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>A colleague starts <code>studio_web.py</code> on the lab
+server and opens <code>http://lab-server:8080</code> from her laptop. Nothing works. Give two reasons, and the
+fix.</p>
+<details class="solution"><summary>Show Solution</summary><p>The script uses <code>private=True</code>, so the server
+only listens on 127.0.0.1 and refuses connections from other machines. And even with <code>private=False</code>, a
+plain <code>http://lab-server:8080</code> address is not a secure context, so the browser blocks the WebAssembly
+threads the client needs. Fix: keep it private, run <code>ssh -N -L 8080:localhost:8080 her@lab-server</code> on the
+laptop and open <code>http://localhost:8080</code>.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>In the browser, you drag with the mouse, but the view
+keeps snapping back behind the drone. Why, and what do you do?</p>
+<details class="solution"><summary>Show Solution</summary><p>The follow camera is on. It moves the camera every
+frame, which starts a new camera generation on the host, and the browser drops its own drag and adopts the plugin's
+camera. Press <kbd>F</kbd> to switch the follow camera off; after that the browser's drags stick.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>Which parts of <code>studio_web.py</code> still need
+OpenGL on the host, and how do you run it on a server without a GPU?</p>
+<details class="solution"><summary>Show Solution</summary><p>Only the onboard camera, <code>mujoco.Renderer</code>. The
+web viewer itself renders nothing on the host. Use <code>--no-camera</code>, or give the Renderer a software OpenGL
+with <code>MUJOCO_GL=osmesa</code> (slow) or a GPU with <code>MUJOCO_GL=egl</code>.</p></details></div>
+
+<div class="question"><p><strong>Question #4 (exercise)</strong></p><p>Give <code>studio_web.py</code> the options
+<code>--camera-hz</code> and <code>--camera-width</code> (height 9/16 of the width) and measure the data rate in the
+status bar for 320 px at 10 Hz, 160 px at 4 Hz and 160 px at 1 Hz. What do you conclude for a slow link?</p>
+<details class="solution"><summary>Show Solution</summary>
+<pre data-file="examples/ch17/studio_ex_web_lowband.py"><code class="language-python"># check_site: skip   (starts a web server; open the printed URL, or run it with --seconds 30)
+"""Lesson 17.8 exercise: studio_web.py with a cheaper camera feed for slow links.
+
+    .venv\\Scripts\\python.exe examples\\ch17\\studio_ex_web_lowband.py --camera-hz 4 --camera-width 160
+"""
+import argparse
+import time
+
+import mujoco
+from mujoco.studio import launch_web, viewer_protocol
+
+import studio_mission as sm
+import studio_overlay as so
+from studio_panels import DronePanels
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--seconds", type=float, default=0, help="stop after N seconds (0: Ctrl+C)")
+ap.add_argument("--port", type=int, default=0, help="0: first free port from 8080")
+ap.add_argument("--no-camera", action="store_true", help="no onboard camera (no OpenGL needed)")
+ap.add_argument("--camera-hz", type=float, default=10.0, help="camera images per second")
+ap.add_argument("--camera-width", type=int, default=320, help="image width; height = 9/16 of it")
+args = ap.parse_args()
+
+model, data = sm.load_quadrotor()
+mission, trail, slot, pacer = sm.Mission(model, data), so.Trail(), so.SharedSlot(), sm.Pacer()
+w, h = args.camera_width, args.camera_width * 9 // 16
+camera = None if args.no_camera else mujoco.Renderer(model, height=h, width=w)
+image, image_id, next_image = None, 0, 0.0
+config = viewer_protocol.ViewerConfig(title="Drone dashboard", gfx="web", private=True,
+                                      http_port=args.port)
+start = time.perf_counter()
+try:
+    with launch_web.launch(config, plugins=[DronePanels(slot)]) as handle:
+        while handle.is_running():
+            if args.seconds and time.perf_counter() - start &gt; args.seconds:
+                break
+            mission.advance(1 / 60)
+            trail.add(data.qpos[:3])
+            if camera is not None and data.time &gt;= next_image:
+                camera.update_scene(data, camera="fpv")
+                image, image_id = camera.render(), image_id + 1
+                next_image = data.time + 1 / args.camera_hz
+            slot.put(so.make_frame(mission, trail, image, image_id))
+            pacer.wait(data.time)
+            model, data = handle.sync(model, data)
+except KeyboardInterrupt:
+    pass                                   # Ctrl+C is the normal way to stop a server
+print(f"stopped after {time.perf_counter() - start:.1f} s, {mission.lap} laps flown")</code></pre>
+<p>Measured on my PC with headless Edge (about 10 s after connecting):</p>
+<table>
+<tr><th>Camera feed</th><th>Data rate</th></tr>
+<tr><td>none (<code>--no-camera</code>)</td><td>449 KiB/s</td></tr>
+<tr><td>320×180, 10 Hz</td><td>4699 KiB/s</td></tr>
+<tr><td>160×90, 4 Hz</td><td>2763 KiB/s</td></tr>
+<tr><td>160×90, 1 Hz</td><td>2587 KiB/s</td></tr>
+</table>
+<p>A smaller image helps, but much less than expected, and the update rate hardly matters: in this version a
+texture in the web viewer costs megabytes per second almost regardless of how often you replace it. For a slow link,
+leave the feed out (<code>--no-camera</code>) and look at camera images another way, for example saved to disk or
+sent as a separate, compressed stream. Measure before you optimise: the "obvious" knob (the rate) was the wrong
+one.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

@@ -1,0 +1,379 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="3.8">
+<article class="lesson">
+
+<p>Printing a few numbers is fine for checking that a program runs, but to understand what a simulation did you need to
+<em>see</em> it: the height of a ball over time, the angle of a joint, the energy of a system. The workflow is always the
+same: <strong>record</strong> the quantities you care about into NumPy arrays while you simulate, then
+<strong>plot</strong> them with Matplotlib (lesson <a href="01-07-plotting.html">1.7</a>). This lesson shows the right way
+to record, the views-vs-copies trap that ruins many first attempts, and three plots you'll draw again and again: a time
+series, an energy plot and a phase portrait. We'll finish with a first, brief look at integrators.</p>
+
+<h2>Recording into pre-allocated arrays</h2>
+
+<p>When you know how many steps you'll take (and you usually do — lesson <a href="03-02-mj-step.html">3.2</a>), the
+cleanest way to log is to <strong>pre-allocate</strong>: create arrays full of zeros of the right length before the loop,
+then fill in one entry per step.</p>
+
+<pre data-file="examples/ch03/log_box_height.py"><code class="language-python">from pathlib import Path
+
+import matplotlib.pyplot as plt
+import mujoco
+import numpy as np
+
+HERE = Path(__file__).parent
+IMG = HERE.parents[1] / "site" / "img" / "ch03"
+
+model = mujoco.MjModel.from_xml_path(str(HERE / "falling_box.xml"))
+data = mujoco.MjData(model)
+
+duration = 1.5
+n_steps = round(duration / model.opt.timestep)     # 750 steps
+
+# 1) Pre-allocate: one row per step, filled with zeros
+times = np.zeros(n_steps)
+heights = np.zeros(n_steps)
+velocities = np.zeros(n_steps)
+
+# 2) Fill the rows inside the loop
+for i in range(n_steps):
+    mujoco.mj_step(model, data)
+    times[i] = data.time
+    heights[i] = data.qpos[2]          # a single number is always a copy
+    velocities[i] = data.qvel[2]
+
+print("logged", heights.shape, "values; lowest height", heights.min().round(4), "m")
+print("time of first contact ~", times[np.argmax(heights &lt; 0.1001)].round(3), "s")
+
+# 3) Plot
+fig, ax = plt.subplots(figsize=(6, 3.4))
+ax.plot(times, heights, color="#257de0", linewidth=2)
+ax.set_xlabel("time [s]")
+ax.set_ylabel("box centre height z [m]")
+ax.set_title("Falling box: height over time")
+ax.grid(alpha=0.3)
+fig.tight_layout()
+fig.savefig(IMG / "box_height.png", dpi=110)
+print("saved box_height.png")</code></pre>
+<pre class="output">logged (750,) values; lowest height 0.0738 m
+time of first contact ~ 0.428 s
+saved box_height.png</pre>
+
+<figure><img src="../img/ch03/box_height.png" alt="Line plot of the box centre height falling from 1.0 m along a parabola, hitting the floor near 0.43 s with a small dip below 0.1 m, then staying flat at 0.1 m" width="600">
+<figcaption>Height of the falling box's centre. The parabola of free fall, a small dip at impact, then resting on the
+floor with its centre 0.1 m up (half the box size).</figcaption></figure>
+
+<p>How it works:</p>
+<ul>
+<li><code>np.zeros(n_steps)</code> makes an array of 750 zeros. Writing <code>heights[i] = ...</code> fills slot
+<code>i</code>; nothing has to grow or be copied around during the loop.</li>
+<li>Reading a single element such as <code>data.qpos[2]</code> gives you a plain number — a copy of the value at that
+moment — so it's always safe to store.</li>
+<li><code>np.argmax(heights &lt; 0.1001)</code> finds the first index where the condition is true: the first step at which
+the box's centre is (almost) at resting height, i.e. it has hit the floor.</li>
+<li>The lowest height, 0.074 m, is <em>below</em> the 0.1 m resting height: during the impact the box sinks a couple of
+centimetres into the floor before bouncing back up. MuJoCo's contacts are slightly soft on purpose; chapter
+<a href="06-01-contact-model.html">6</a> explains why and how to tune them. The plot shows the dip clearly — this is
+exactly the kind of thing you'd never notice from printed numbers.</li>
+</ul>
+
+<h2>The trap: a list full of the same array</h2>
+
+<p>If you don't know the number of steps in advance, appending to a Python list and converting at the end is fine. But
+appending a whole MuJoCo array, like <code>data.qpos</code>, does something you might not expect:</p>
+
+<pre data-file="examples/ch03/list_of_views_bug.py"><code class="language-python">from pathlib import Path
+
+import mujoco
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "pendulum.xml"))
+data = mujoco.MjData(model)
+data.qpos[0] = 1.0
+
+wrong, right = [], []
+for _ in range(3):
+    mujoco.mj_step(model, data, 100)
+    wrong.append(data.qpos)            # BUG: appends a VIEW of data's memory
+    right.append(data.qpos.copy())     # appends a snapshot
+
+print("wrong:", wrong)
+print("right:", right)</code></pre>
+<pre class="output">wrong: [array([-0.20911841]), array([-0.20911841]), array([-0.20911841])]
+right: [array([0.83422404]), array([0.38291552]), array([-0.20911841])]</pre>
+
+<p>All three entries of <code>wrong</code> show the <em>final</em> angle. As you saw in lessons
+<a href="01-03-views-vs-copies.html">1.3</a> and <a href="03-01-mjmodel-mjdata.html">3.1</a>, <code>data.qpos</code> is a
+<strong>view</strong> of MuJoCo's memory. Appending it to a list stores a window onto that memory, not the numbers that are
+in it right now. Every later step changes the memory, so every window shows the latest values. <code>.copy()</code> takes
+a snapshot of the numbers instead.</p>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p>When you store <code>data.qpos</code>, <code>data.qvel</code>, <code>data.xpos[i]</code>, <code>data.sensordata</code>
+or any other MuJoCo array for later, store a copy: <code>data.qpos.copy()</code>. The same applies to "remembering" a state
+to compare with later: <code>start = data.qpos</code> doesn't remember anything — <code>start</code> will always equal the
+current <code>qpos</code>. Write <code>start = data.qpos.copy()</code>.</p></div>
+
+<p>Writing into a row of a pre-allocated 2-D array is safe without <code>.copy()</code>: in
+<code>log[i] = data.qpos</code>, NumPy copies the <em>values</em> into the existing row. That's one more reason to prefer
+pre-allocation.</p>
+
+<h2>Plotting energy</h2>
+
+<p>Energy is a great sanity check for a simulation: without friction or damping, a pendulum's total energy (potential +
+kinetic) should stay constant. MuJoCo can compute it into <code>data.energy</code>, a 2-element array
+<code>[potential, kinetic]</code> in joules — but only if you ask, because it costs a little time. The pendulum model
+enables it with a flag (lesson <a href="02-10-option-compiler.html">2.10</a>):</p>
+
+<pre data-label="snippet"><code class="language-xml">&lt;option timestep="0.002"&gt;
+  &lt;flag energy="enable"/&gt;
+&lt;/option&gt;</code></pre>
+
+<p>Without the flag, <code>data.energy</code> just stays <code>[0. 0.]</code>; you can also switch it on from Python with
+<code>model.opt.enableflags |= mujoco.mjtEnableBit.mjENBL_ENERGY</code>. Here we log time, potential and kinetic energy as
+three columns of one 2-D array:</p>
+
+<pre data-file="examples/ch03/pendulum_energy.py"><code class="language-python">from pathlib import Path
+
+import matplotlib.pyplot as plt
+import mujoco
+import numpy as np
+
+HERE = Path(__file__).parent
+IMG = HERE.parents[1] / "site" / "img" / "ch03"
+
+model = mujoco.MjModel.from_xml_path(str(HERE / "pendulum.xml"))  # has &lt;flag energy="enable"/&gt;
+data = mujoco.MjData(model)
+data.qpos[0] = 1.0                                   # start 1 rad (57 degrees) from vertical
+
+n_steps = round(4.0 / model.opt.timestep)
+log = np.zeros((n_steps, 3))                         # columns: time, potential, kinetic
+
+for i in range(n_steps):
+    mujoco.mj_step(model, data)
+    log[i] = [data.time, data.energy[0], data.energy[1]]
+
+t, potential, kinetic = log[:, 0], log[:, 1], log[:, 2]
+total = potential + kinetic
+print(f"total energy: start {total[0]:.4f} J, end {total[-1]:.4f} J, "
+      f"max-min {total.max() - total.min():.4f} J")
+
+fig, ax = plt.subplots(figsize=(6, 3.4))
+ax.plot(t, potential, color="#257de0", linewidth=2, label="potential")
+ax.plot(t, kinetic, color="#f47230", linewidth=2, label="kinetic")
+ax.plot(t, total, color="#191919", linewidth=2, label="total")
+ax.set_xlabel("time [s]")
+ax.set_ylabel("energy [J]")
+ax.set_title("Pendulum energy (data.energy)")
+ax.set_ylim(-0.5, 13.5)
+ax.legend(loc="upper center", ncol=3)
+ax.grid(alpha=0.3)
+fig.tight_layout()
+fig.savefig(IMG / "pendulum_energy.png", dpi=110)
+print("saved pendulum_energy.png")</code></pre>
+<pre class="output">total energy: start 10.6211 J, end 10.6349 J, max-min 0.0281 J
+saved pendulum_energy.png</pre>
+
+<figure><img src="../img/ch03/pendulum_energy.png" alt="Potential energy oscillating between about 10.6 and 5.9 joules, kinetic energy oscillating between 0 and about 4.7 joules in opposite phase, and their total as a nearly flat line at about 10.6 joules" width="600">
+<figcaption>Potential and kinetic energy trade places twice per swing; their sum stays (almost) flat.</figcaption></figure>
+
+<ul>
+<li><code>log[i] = [...]</code> fills row <code>i</code>; <code>log[:, 1]</code> then selects column 1 (all rows) — the
+potential energy. Lesson <a href="01-02-numpy-arrays.html">1.2</a> covers this slicing.</li>
+<li>Potential energy is measured from height z = 0 (the floor), so it's never zero here; only changes in it matter.</li>
+<li>The total isn't <em>perfectly</em> constant: it wobbles by about 0.03 J out of 10.6 J (0.3 %). That's the error of the
+default Euler integrator with a 2 ms step. A smaller timestep makes the wobble smaller.</li>
+</ul>
+
+<div class="callout note"><div class="callout-title">Note</div>
+<p>Like <code>xpos</code> (lesson <a href="03-05-global-quantities.html">3.5</a>), <code>data.energy</code> is computed at
+the start of each step, from the state before integration. So strictly, each energy value in this log belongs to the time
+one step <em>before</em> the <code>data.time</code> stored next to it. With a 2 ms step that's invisible in a plot; if you
+need exact pairs, record <code>data.time</code> before calling <code>mj_step</code>.</p></div>
+
+<h2>A phase portrait</h2>
+
+<p>A time series shows how one quantity changes. A <strong>phase portrait</strong> plots two state variables against each
+other — for a joint, its velocity (<code>qvel</code>) against its position (<code>qpos</code>) — and shows the
+<em>character</em> of the motion at a glance. Here are three pendulums started from rest at different angles:</p>
+
+<pre data-file="examples/ch03/phase_portrait.py"><code class="language-python">from pathlib import Path
+
+import matplotlib.pyplot as plt
+import mujoco
+import numpy as np
+
+HERE = Path(__file__).parent
+IMG = HERE.parents[1] / "site" / "img" / "ch03"
+
+model = mujoco.MjModel.from_xml_path(str(HERE / "pendulum.xml"))
+data = mujoco.MjData(model)
+n_steps = round(6.0 / model.opt.timestep)
+
+fig, ax = plt.subplots(figsize=(5, 4))
+colors = ["#257de0", "#f47230", "#00b894"]
+for start_angle, color in zip([0.5, 1.5, 2.8], colors):
+    mujoco.mj_resetData(model, data)
+    data.qpos[0] = start_angle
+    angle = np.zeros(n_steps)
+    speed = np.zeros(n_steps)
+    for i in range(n_steps):
+        mujoco.mj_step(model, data)
+        angle[i] = data.qpos[0]
+        speed[i] = data.qvel[0]
+    print(f"start {start_angle} rad: max speed {np.abs(speed).max():.2f} rad/s")
+    ax.plot(angle, speed, color=color, linewidth=2, label=f"start at {start_angle} rad")
+
+ax.set_xlabel("angle qpos [rad]")
+ax.set_ylabel("angular velocity qvel [rad/s]")
+ax.set_title("Pendulum phase portrait")
+ax.set_ylim(-7.5, 9.5)
+ax.legend(loc="upper center", ncol=3, fontsize=8)
+ax.grid(alpha=0.3)
+fig.tight_layout()
+fig.savefig(IMG / "pendulum_phase.png", dpi=110)
+print("saved pendulum_phase.png")</code></pre>
+<pre class="output">start 0.5 rad: max speed 1.56 rad/s
+start 1.5 rad: max speed 4.30 rad/s
+start 2.8 rad: max speed 6.21 rad/s
+saved pendulum_phase.png</pre>
+
+<figure><img src="../img/ch03/pendulum_phase.png" alt="Three closed curves centred on the origin: a small circle for 0.5 rad, a larger rounded loop for 1.5 rad, and a wide eye-shaped loop with pointed ends for 2.8 rad" width="500">
+<figcaption>Each start angle traces a closed loop: the pendulum returns to the same state every period.</figcaption></figure>
+
+<p>How to read it:</p>
+<ul>
+<li>Every point on a curve is one state (angle, angular velocity). Time runs along the curve (clockwise here).</li>
+<li><strong>Closed loops</strong> mean periodic motion with no energy loss: after one period, the pendulum is back exactly
+where it started.</li>
+<li>The small swing (0.5 rad) is almost a perfect ellipse — this is the "simple harmonic motion" of textbooks. The
+large swing (2.8 rad, almost upside down) has pointed ends: it lingers near the top, where gravity barely turns it, and
+then whips through the bottom. That's the nonlinearity of a real pendulum, which small-angle formulas ignore.</li>
+<li>If you added damping (<code>&lt;joint damping="0.1"/&gt;</code>), each curve would spiral inwards to the origin — a
+picture of energy being lost. Try it!</li>
+</ul>
+
+<h2>A first look at integrators</h2>
+
+<p>The integrator is the method that turns accelerations into new velocities and positions (the second half of
+<code>mj_step</code>). MuJoCo offers several, selected with <code>&lt;option integrator="..."/&gt;</code> or
+<code>model.opt.integrator</code>. Energy plots are a quick way to compare them. To exaggerate the differences, this
+program uses a coarse 10 ms timestep:</p>
+
+<pre data-file="examples/ch03/compare_integrators.py"><code class="language-python">from pathlib import Path
+
+import matplotlib.pyplot as plt
+import mujoco
+import numpy as np
+
+HERE = Path(__file__).parent
+IMG = HERE.parents[1] / "site" / "img" / "ch03"
+
+model = mujoco.MjModel.from_xml_path(str(HERE / "pendulum.xml"))
+model.opt.timestep = 0.01                  # a coarse step makes the differences visible
+data = mujoco.MjData(model)
+n_steps = round(20.0 / model.opt.timestep)
+
+integrators = {
+    "Euler": mujoco.mjtIntegrator.mjINT_EULER,
+    "implicitfast": mujoco.mjtIntegrator.mjINT_IMPLICITFAST,
+    "RK4": mujoco.mjtIntegrator.mjINT_RK4,
+}
+styles = [("#257de0", "-"), ("#f47230", "--"), ("#00b894", "-")]   # implicitfast dashed
+
+fig, ax = plt.subplots(figsize=(6, 3.4))
+for (name, integrator), (color, dash) in zip(integrators.items(), styles):
+    model.opt.integrator = integrator
+    mujoco.mj_resetData(model, data)
+    data.qpos[0] = 1.0
+    t = np.zeros(n_steps)
+    energy = np.zeros(n_steps)
+    for i in range(n_steps):
+        mujoco.mj_step(model, data)
+        t[i] = data.time
+        energy[i] = data.energy[0] + data.energy[1]
+    drift = energy[-1] - energy[0]
+    print(f"{name:13s} energy change over 20 s: {drift:+.4f} J")
+    ax.plot(t, energy - energy[0], color=color, linewidth=2, linestyle=dash, label=name)
+
+ax.set_xlabel("time [s]")
+ax.set_ylabel("total energy - initial [J]")
+ax.set_title("Energy error, dt = 0.01 s (no damping)")
+ax.set_ylim(-0.09, 0.12)
+ax.legend(loc="upper center", ncol=3)
+ax.grid(alpha=0.3)
+fig.tight_layout()
+fig.savefig(IMG / "integrators_energy.png", dpi=110)
+print("saved integrators_energy.png")</code></pre>
+<pre class="output">Euler         energy change over 20 s: +0.0615 J
+implicitfast  energy change over 20 s: +0.0615 J
+RK4           energy change over 20 s: -0.0000 J
+saved integrators_energy.png</pre>
+
+<figure><img src="../img/ch03/integrators_energy.png" alt="Energy error over 20 seconds: Euler and implicitfast lines lie exactly on top of each other, oscillating between about minus 0.07 and plus 0.07 joules; RK4 is a flat line at zero" width="600">
+<figcaption>Energy error with a 10 ms step. Euler and implicitfast overlap exactly (implicitfast is dashed); RK4 is flat.</figcaption></figure>
+
+<ul>
+<li><strong>Euler</strong> (the default; strictly "semi-implicit Euler") lets the energy oscillate by about ±0.07 J, but
+it doesn't drift away over time. That's a good property for long simulations.</li>
+<li><strong>implicitfast</strong> gives <em>identical</em> results here. It differs from Euler only in how it treats
+velocity-dependent forces such as joint damping and actuator damping — and this pendulum has none. With strong damping,
+implicitfast stays stable where Euler can blow up, which is why many robot models (including dozens in Menagerie) use
+it.</li>
+<li><strong>RK4</strong> (4th-order Runge–Kutta) is far more accurate for smooth motion like this, at roughly four times
+the cost per step. It's less useful once contacts dominate.</li>
+</ul>
+
+<p>That's enough to know they exist and that you can compare them with a plot. Lesson
+<a href="06-06-integrators-stability.html">6.6</a> explains how to choose an integrator and timestep, and why simulations
+explode.</p>
+
+<div class="callout tip"><div class="callout-title">Tip</div>
+<p>To keep a log for later (to compare runs, or plot in another program), save the arrays:
+<code>np.savez("run.npz", t=times, z=heights)</code> writes a compressed NumPy file you can read back with
+<code>np.load("run.npz")["z"]</code>; <code>np.savetxt("run.csv", np.column_stack([times, heights]), delimiter=",",
+header="t,z")</code> writes a CSV file that opens in a spreadsheet.</p></div>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>Logging is how you'll tune every drone controller in chapter 11: record the altitude <code>qpos[2]</code>, the
+setpoint, the tilt angle and the four motor commands each step, then plot them. Overshoot, oscillation and steady-state
+error are obvious in a plot and nearly invisible in a viewer. Pre-allocate a 2-D array with one column per quantity, and
+remember <code>.copy()</code> whenever you store a whole array such as <code>data.ctrl</code> in a list.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>What does this print (pendulum model, started at 1.0 rad)?
+Why?</p>
+<pre data-label="snippet"><code class="language-python">start = data.qpos
+mujoco.mj_step(model, data, 500)
+print(start[0] == data.qpos[0])</code></pre>
+<details class="solution"><summary>Show Solution</summary><p><code>True</code>. <code>start</code> is a view of the same
+memory as <code>data.qpos</code>, not a saved copy, so it always shows the current angle. Use
+<code>start = data.qpos.copy()</code> to remember the initial value.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>A student enables nothing in the XML and logs
+<code>data.energy.sum()</code> every step. The plot is a flat line at 0. What's going on?</p>
+<details class="solution"><summary>Show Solution</summary><p>Energy is only computed when the energy flag is enabled:
+<code>&lt;option&gt;&lt;flag energy="enable"/&gt;&lt;/option&gt;</code> in the XML, or
+<code>model.opt.enableflags |= mujoco.mjtEnableBit.mjENBL_ENERGY</code> in Python. Otherwise
+<code>data.energy</code> stays zero.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>Modify <code>phase_portrait.py</code> so the pendulum has
+joint damping of 0.2 (without editing the XML), and describe the plot you expect.</p>
+<details class="solution"><summary>Show Solution</summary><p>Damping is a per-DoF model parameter, so after loading the
+model add <code>model.dof_damping[0] = 0.2</code> (or <code>model.joint("hinge").damping = 0.2</code>). Instead of closed
+loops, each curve now spirals inwards towards (0, 0): every swing is smaller and slower than the last, because damping
+removes energy.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

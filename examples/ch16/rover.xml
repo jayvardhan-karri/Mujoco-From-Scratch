@@ -1,0 +1,72 @@
+<!-- rover.xml: a small four-wheeled rover, written the way you would write it for the CPU (lesson 16.4).
+     Everything collides: a rounded mesh chassis (554 vertices), cylinder wheels, a mast and a camera head.
+     It runs fine in plain MuJoCo; lesson 16.4 turns it into rover_gpu.xml.
+     ctrl = wheel torque [N m]: left_front, left_rear, right_front, right_rear. -->
+<mujoco model="rover">
+  <compiler autolimits="true"/>
+  <option timestep="0.002" integrator="implicitfast"/>
+
+  <visual>
+    <global azimuth="-150" elevation="-25"/>
+    <headlight ambient="0.35 0.35 0.35" diffuse="0.6 0.6 0.6" specular="0 0 0"/>
+  </visual>
+
+  <default>
+    <default class="wheel">
+      <geom type="cylinder" size="0.08 0.025" zaxis="0 1 0" mass="0.3" friction="1.0" rgba="0.15 0.15 0.15 1"/>
+      <joint type="hinge" axis="0 1 0" damping="0.02"/>
+    </default>
+    <default class="rock">
+      <geom type="box" rgba="0.55 0.45 0.35 1"/>
+    </default>
+    <motor ctrlrange="-1.5 1.5"/>
+  </default>
+
+  <asset>
+    <mesh name="shell" builtin="supersphere" params="24 0.3 0.3" scale="0.25 0.15 0.05"/>
+    <texture type="2d" name="grid" builtin="checker" mark="edge" rgb1="0.75 0.6 0.45" rgb2="0.7 0.55 0.4"
+             markrgb="0.9 0.85 0.8" width="300" height="300"/>
+    <material name="sand" texture="grid" texuniform="true" texrepeat="2 2"/>
+    <material name="body" rgba="0.9 0.9 0.92 1"/>
+  </asset>
+
+  <worldbody>
+    <light pos="0 0 5" dir="0 0 -1" directional="true" castshadow="true"/>
+    <geom name="floor" type="plane" size="0 0 0.05" material="sand"/>
+    <!-- a field of rocks to drive into -->
+    <geom name="rock1" class="rock" pos="0.7 0.19 0.015" size="0.06 0.08 0.015" euler="0 0 20"/>
+    <geom name="rock2" class="rock" pos="1.1 -0.19 0.02" size="0.05 0.06 0.02" euler="0 0 45"/>
+    <geom name="rock3" class="rock" pos="1.5 0.17 0.015" size="0.08 0.05 0.015" euler="0 0 -30"/>
+    <geom name="rock4" class="rock" pos="1.9 -0.2 0.02" size="0.06 0.07 0.02" euler="0 0 10"/>
+    <geom name="rock5" class="rock" pos="2.3 0.2 0.015" size="0.09 0.05 0.015" euler="0 0 60"/>
+    <geom name="rock6" class="rock" pos="2.7 -0.16 0.02" size="0.06 0.06 0.02" euler="0 0 -15"/>
+
+    <body name="chassis" pos="0 0 0.12">
+      <freejoint name="root"/>
+      <geom name="shell" type="mesh" mesh="shell" mass="4" material="body"/>
+      <geom name="mast" type="capsule" fromto="-0.12 0 0.04 -0.12 0 0.25" size="0.012" mass="0.1" rgba="0.3 0.3 0.3 1"/>
+      <geom name="head" type="box" pos="-0.12 0 0.27" size="0.03 0.06 0.025" mass="0.1" rgba="0.2 0.3 0.6 1"/>
+      <site name="imu"/>
+      <body name="wheel_lf" pos="0.18 0.19 -0.03"><joint name="lf" class="wheel"/><geom class="wheel"/></body>
+      <body name="wheel_lr" pos="-0.18 0.19 -0.03"><joint name="lr" class="wheel"/><geom class="wheel"/></body>
+      <body name="wheel_rf" pos="0.18 -0.19 -0.03"><joint name="rf" class="wheel"/><geom class="wheel"/></body>
+      <body name="wheel_rr" pos="-0.18 -0.19 -0.03"><joint name="rr" class="wheel"/><geom class="wheel"/></body>
+    </body>
+  </worldbody>
+
+  <actuator>
+    <motor name="lf" joint="lf"/>
+    <motor name="lr" joint="lr"/>
+    <motor name="rf" joint="rf"/>
+    <motor name="rr" joint="rr"/>
+  </actuator>
+
+  <sensor>
+    <framepos name="pos" objtype="site" objname="imu"/>
+    <framequat name="quat" objtype="site" objname="imu"/>
+  </sensor>
+
+  <keyframe>
+    <key name="drive" qpos="0 0 0.12 1 0 0 0 0 0 0 0" ctrl="1 1 1 1"/>
+  </keyframe>
+</mujoco>

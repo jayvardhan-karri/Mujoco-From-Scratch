@@ -1,0 +1,522 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="17.9">
+<article class="lesson">
+
+<p>You now have two good viewers and two ways of drawing an overlay on them: the classic viewer's
+<code>user_scn</code>, <code>set_texts</code> and <code>set_images</code> (lesson
+<a href="17-02-custom-classic-viewer.html">17.2</a>), and Studio plugins with Dear ImGui (lessons 17.6–17.7). Which one
+should a drone project use? This project's answer: don't choose. Write the simulation loop once, against a small
+interface, and let a command-line flag pick the viewer:</p>
+
+<pre><code class="language-powershell">.venv\Scripts\python.exe examples\ch17\dashboard.py --viewer classic
+.venv\Scripts\python.exe examples\ch17\dashboard.py --viewer studio
+.venv\Scripts\python.exe examples\ch17\dashboard.py --viewer studio-web</code></pre>
+
+<p>All three show the same dashboard for the chapter-11 quadrotor flying its waypoint loop in real time: a follow camera,
+waypoint markers and a trail, the onboard camera, and a status panel with altitude, speed, battery and waypoint. Reasons
+to want both viewers: the classic viewer runs wherever <code>mujoco-core[rendering]</code> runs and has an API that
+hasn't changed in years; Studio looks better, has real widgets, and can serve a browser.</p>
+
+<h2>The design</h2>
+
+<figure>
+<svg viewBox="0 0 660 250" width="660" role="img" aria-label="The simulation loop talks to four interchangeable backends through four methods" style="max-width:100%;height:auto;font-family:inherit;color:var(--text)">
+<style>
+.s9b{fill:var(--bg-elev);stroke:var(--border);stroke-width:1.5}
+.s9c{fill:var(--accent-soft);stroke:var(--accent);stroke-width:1.5}
+.s9t{fill:currentColor;font-size:15px;font-weight:600}
+.s9x{fill:currentColor;font-size:13px}
+.s9s{fill:var(--text-soft);font-size:12px}
+.s9l{stroke:var(--text-soft);stroke-width:1.5;fill:none}
+.s9d{stroke:var(--accent);stroke-width:2;stroke-dasharray:5 4;fill:none}
+</style>
+<rect class="s9c" x="10" y="80" width="200" height="90" rx="10"/>
+<text class="s9t" x="110" y="112" text-anchor="middle">dashboard.run()</text>
+<text class="s9s" x="110" y="136" text-anchor="middle">mission, pacing,</text>
+<text class="s9s" x="110" y="154" text-anchor="middle">camera, OverlayFrame</text>
+<text class="s9s" x="300" y="58" text-anchor="middle">alive()</text>
+<text class="s9s" x="300" y="76" text-anchor="middle">show(frame)</text>
+<text class="s9s" x="300" y="94" text-anchor="middle">sync(model, data)</text>
+<text class="s9s" x="300" y="112" text-anchor="middle">close()</text>
+<line class="s9d" x1="215" y1="125" x2="385" y2="125"/>
+<rect class="s9b" x="400" y="10" width="250" height="48" rx="8"/>
+<text class="s9x" x="525" y="39" text-anchor="middle">ClassicDashboard</text>
+<rect class="s9b" x="400" y="68" width="250" height="48" rx="8"/>
+<text class="s9x" x="525" y="97" text-anchor="middle">StudioDashboard (window)</text>
+<rect class="s9b" x="400" y="126" width="250" height="48" rx="8"/>
+<text class="s9x" x="525" y="155" text-anchor="middle">StudioDashboard (web)</text>
+<rect class="s9b" x="400" y="184" width="250" height="48" rx="8" style="stroke-dasharray:4 3"/>
+<text class="s9x" x="525" y="213" text-anchor="middle">RecordingDashboard (test)</text>
+<line class="s9l" x1="385" y1="125" x2="400" y2="34"/>
+<line class="s9l" x1="385" y1="125" x2="400" y2="92"/>
+<line class="s9l" x1="385" y1="125" x2="400" y2="150"/>
+<line class="s9l" x1="385" y1="125" x2="400" y2="208"/>
+</svg>
+<figcaption>One loop, four methods, interchangeable backends. The loop never imports a viewer.</figcaption></figure>
+
+<p>Three decisions make it work:</p>
+<ol>
+<li><strong>The simulation side owns everything that is not drawing</strong>: physics, autopilot, battery, trail,
+real-time pacing and rendering the onboard camera. Every frame it packs what the overlay needs into one immutable
+<code>OverlayFrame</code> (lesson 17.6) and calls <code>view.show(frame)</code>.</li>
+<li><strong>A backend only draws a frame</strong>, with whatever its viewer offers, and knows nothing about drones
+or missions.</li>
+<li><strong>The interface is tiny</strong>: four methods. Small enough that a backend fits on a page, and that a fake
+one for tests takes ten lines.</li>
+</ol>
+
+<h2>The interface and the factory</h2>
+
+<pre data-file="examples/ch17/dashboard_backends.py"><code class="language-python">"""dashboard_backends.py - lesson 17.9: the one small interface every viewer backend has.
+
+A backend shows the simulation plus our overlay (follow camera, markers, status
+panel, onboard camera). The simulation loop only ever calls these four methods:
+
+    view.alive()                     -&gt; False once the user closed the viewer
+    view.show(frame)                 the newest studio_overlay.OverlayFrame
+    model, data = view.sync(model, data)   push the state to the screen; rebind
+    view.close()
+"""
+from typing import Protocol
+
+import mujoco
+
+
+class Dashboard(Protocol):
+    def alive(self) -&gt; bool: ...
+    def show(self, frame) -&gt; None: ...
+    def sync(self, model: mujoco.MjModel, data: mujoco.MjData) -&gt; tuple: ...
+    def close(self) -&gt; None: ...
+
+
+KINDS = ("classic", "studio", "studio-web")
+
+
+def make_backend(kind, model, data, title="Drone dashboard") -&gt; Dashboard:
+    """Factory. Imports only what the chosen backend needs."""
+    if kind == "classic":
+        from dashboard_classic import ClassicDashboard
+        return ClassicDashboard(model, data, title)
+    if kind in ("studio", "studio-web"):
+        from dashboard_studio import StudioDashboard
+        return StudioDashboard(model, data, title, web=kind == "studio-web")
+    raise ValueError(f"unknown viewer {kind!r}, expected one of {KINDS}")</code></pre>
+
+<p><code>typing.Protocol</code> describes the interface without forcing anyone to inherit from it: any class with these
+four methods <em>is</em> a <code>Dashboard</code> (Python's "duck typing", now written down so that editors and type
+checkers know). <code>sync</code> returns <code>(model, data)</code> for everyone, because Studio may swap them
+(lesson 17.5); the classic backend just hands them back. The factory imports a backend only when it is chosen. A
+machine with just <code>mujoco-core[rendering]</code>, without Studio, can still run
+<code>--viewer classic</code>.</p>
+
+<h2>The simulation loop</h2>
+
+<pre data-file="examples/ch17/dashboard.py"><code class="language-python"># check_site: skip   (opens a viewer window; run it with --seconds 20)
+"""Lesson 17.9 project: one drone dashboard, three viewers.
+
+    .venv\\Scripts\\python.exe examples\\ch17\\dashboard.py --viewer classic
+    .venv\\Scripts\\python.exe examples\\ch17\\dashboard.py --viewer studio
+    .venv\\Scripts\\python.exe examples\\ch17\\dashboard.py --viewer studio-web
+
+The chapter-11 quadrotor flies its waypoint loop (studio_mission.py) in real
+time; the overlay data travels to the viewer as studio_overlay.OverlayFrame.
+"""
+import argparse
+import time
+
+import mujoco
+
+import studio_mission as sm
+import studio_overlay as so
+from dashboard_backends import KINDS, make_backend
+
+
+def run(view, model, data, seconds=0.0, speed=1.0, camera_hz=10.0, mission_class=sm.Mission):
+    """The simulation loop. Knows nothing about the viewer except the 4 methods."""
+    mission, trail, pacer = mission_class(model, data), so.Trail(), sm.Pacer(speed)
+    camera = mujoco.Renderer(model, height=180, width=320)
+    image, image_id, next_image = None, 0, 0.0
+    start = time.perf_counter()
+    while view.alive() and not (seconds and time.perf_counter() - start &gt; seconds):
+        for message in mission.advance(1 / 60):               # physics + controller
+            print(message)
+        trail.add(data.qpos[:3])
+        if data.time &gt;= next_image:                           # onboard camera at camera_hz
+            camera.update_scene(data, camera="fpv")
+            image, image_id, next_image = camera.render(), image_id + 1, data.time + 1 / camera_hz
+        view.show(so.make_frame(mission, trail, image, image_id))
+        pacer.wait(data.time)                                 # real time (times speed)
+        model, data = view.sync(model, data)
+    camera.close()
+    return mission
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--viewer", choices=KINDS, default="studio")
+    ap.add_argument("--seconds", type=float, default=0, help="stop after N s (0: when closed)")
+    ap.add_argument("--speed", type=float, default=1.0, help="1 = real time")
+    args = ap.parse_args(argv)
+    model, data = sm.load_quadrotor()
+    view = make_backend(args.viewer, model, data, title=f"Drone dashboard ({args.viewer})")
+    try:
+        mission = run(view, model, data, args.seconds, args.speed)
+    except KeyboardInterrupt:
+        mission = None                                        # Ctrl+C stops studio-web
+    finally:
+        view.close()
+    if mission is not None:
+        print(f"done: {mission.data.time:.1f} s flown, {mission.lap} laps, "
+              f"battery {mission.battery:.0f} %")
+
+
+if __name__ == "__main__":
+    main()</code></pre>
+
+<p>This is the loop of lessons 17.6 and 17.7, now in a function that receives its viewer from outside. Each turn: fly
+one display frame (1/60 s of simulated time), add to the trail, render the onboard camera if 0.1 s have passed, hand
+over a new frame, pace to the wall clock (<code>--speed 2</code> flies twice as fast), sync. The pacing lives here,
+on the simulation side, so every backend gets it, and the backends never sleep. <code>mission_class</code> is there for
+the chapter summary's exercise.</p>
+
+<h2>The Studio backend</h2>
+
+<pre data-file="examples/ch17/dashboard_studio.py"><code class="language-python">"""dashboard_studio.py - lesson 17.9: the Studio backend (native window or browser).
+
+All the drawing lives in the DronePanels plugin of lesson 17.7; this class only
+starts Studio and passes frames to the plugin through a SharedSlot.
+"""
+from mujoco.studio import launch_native, launch_web, viewer_protocol
+
+import studio_overlay as so
+from studio_panels import DronePanels
+
+
+class StudioDashboard:
+    def __init__(self, model, data, title, web=False):
+        self.slot = so.SharedSlot()
+        config = viewer_protocol.ViewerConfig(
+            title=title, width=1280, height=720, private=True,      # private: web on localhost only
+            gfx="web" if web else "opengl_headless")                # see lesson 17.5
+        launcher = launch_web if web else launch_native
+        self.handle = launcher.launch(config, plugins=[DronePanels(self.slot)])
+
+    def alive(self):
+        return self.handle.is_running()
+
+    def show(self, frame):
+        self.slot.put(frame)                   # the viewer thread picks it up at its next frame
+
+    def sync(self, model, data):
+        return self.handle.sync(model, data)   # may return new objects: the caller rebinds
+
+    def close(self):
+        self.handle.close()</code></pre>
+
+<p>Short, because the work was done in lesson 17.7: <code>DronePanels</code> already draws everything from frames in a
+<code>SharedSlot</code>. <code>show</code> puts the frame into the slot, <code>sync</code> is
+<code>handle.sync</code>. The only difference between window and browser is the launcher and <code>gfx</code>.</p>
+
+<h2>The classic backend</h2>
+
+<p>The classic viewer has no plugins: everything happens in <code>sync()</code> on the simulation thread, under the
+viewer's lock (lesson <a href="04-02-passive-viewer.html">4.2</a>). Each overlay piece maps to a classic tool:</p>
+
+<table>
+<tr><th>Overlay</th><th>Studio (DronePanels)</th><th>Classic (ClassicDashboard)</th></tr>
+<tr><td>Markers, trail</td><td><code>viewer.extra_geoms</code></td><td><code>so.copy_to_scene(..., v.user_scn)</code></td></tr>
+<tr><td>Follow camera</td><td><code>viewer.camera</code> in <code>UpdateEvent</code></td><td><code>v.cam</code> under
+<code>v.lock()</code></td></tr>
+<tr><td>Status panel</td><td>ImGui table and progress bars</td><td><code>set_texts</code>, two columns, text "bars"</td></tr>
+<tr><td>Onboard camera</td><td><code>upload_image</code> + <code>imgui.Image</code></td><td><code>set_images</code> with an
+<code>MjrRect</code></td></tr>
+<tr><td>Keys F, H</td><td><code>imgui.IsKeyPressed</code></td><td><code>key_callback</code></td></tr>
+<tr><td>User takes the camera</td><td>pose differs from the one we set</td><td>the same test</td></tr>
+</table>
+
+<pre data-file="examples/ch17/dashboard_classic.py"><code class="language-python">"""dashboard_classic.py - lesson 17.9: the classic-viewer backend (mujoco.viewer).
+
+The same overlay as the Studio backend, built from the classic viewer's tools:
+user_scn for the markers, set_texts for the status panel, set_images for the
+onboard camera, and both side panels hidden. F follow camera, H hide overlay.
+Run it directly for a short flight:  python examples/ch17/dashboard_classic.py
+"""
+import mujoco
+import mujoco.viewer
+import numpy as np
+
+import studio_overlay as so
+
+
+def bar(fraction, width=12):
+    filled = round(np.clip(fraction, 0, 1) * width)
+    return "[" + "#" * filled + "-" * (width - filled) + "]"
+
+
+class ClassicDashboard:
+    def __init__(self, model, data, title=""):
+        self.title, self.frame = title, None
+        self.follow, self.overlay, self.pose_set = True, True, None
+        self.chase = so.FollowCamera()
+        self.v = mujoco.viewer.launch_passive(model, data, key_callback=self.key,
+                                              show_left_ui=False, show_right_ui=False)
+
+    def key(self, keycode):                    # called on the viewer thread; the viewer also
+        if keycode == ord("F"):                # uses F (contact forces) and H (convex hulls)
+            self.follow = not self.follow      # itself, which changes nothing for this drone
+        elif keycode == ord("H"):
+            self.overlay = not self.overlay
+
+    def alive(self):
+        return self.v.is_running()
+
+    def show(self, frame):
+        self.frame = frame
+
+    def sync(self, model, data):
+        f = self.frame
+        with self.v.lock():                    # the viewer thread reads cam and user_scn
+            cam = self.v.cam
+            if self.follow and self.pose_set is not None and so.camera_pose(cam) != self.pose_set:
+                self.follow = False            # the user dragged the view
+            if self.follow and f is not None:
+                self.chase.update(cam, f.pos, f.yaw)
+            self.pose_set = so.camera_pose(cam)
+            markers = so.marker_geoms(f) if f is not None and self.overlay else []
+            so.copy_to_scene(markers, self.v.user_scn)
+        if f is not None and self.overlay:
+            self.overlays(f)
+        else:
+            self.v.clear_texts()
+            self.v.clear_images()
+        self.v.sync()
+        return model, data                     # the classic viewer never swaps them
+
+    def overlays(self, f):
+        rows = [("battery", f"{bar(f.battery / 100)} {f.battery:.0f} %"),
+                ("mission", bar(f.index / len(f.waypoints)))] + so.status_rows(f)
+        rows.append(("keys", f"F follow camera ({'on' if self.follow else 'off'})  H hide"))
+        labels, values = "\n".join(r[0] for r in rows), "\n".join(r[1] for r in rows)
+        self.v.set_texts((mujoco.mjtFontScale.mjFONTSCALE_150, mujoco.mjtGridPos.mjGRID_TOPLEFT,
+                          f"{self.title}\n{labels}", f"\n{values}"))
+        vp = self.v.viewport
+        if f.image is not None and vp is not None and vp.width &gt; 2 * f.image.shape[1]:
+            h, w = f.image.shape[:2]                 # MjrRect: left, bottom, width, height
+            rect = mujoco.MjrRect(vp.width - w - 10, vp.height - h - 10, w, h)
+            self.v.set_images((rect, f.image))
+
+    def close(self):
+        self.v.close()
+
+
+if __name__ == "__main__":
+    import dashboard
+    dashboard.main(["--viewer", "classic", "--seconds", "20"])</code></pre>
+<pre class="output">&gt; python examples\ch17\dashboard.py --viewer classic --seconds 14
+t =  0.39 s  reached waypoint 0 [0.  0.  1.5]
+t =  2.06 s  reached waypoint 1 [4.  0.  1.5]
+t =  3.71 s  reached waypoint 2 [4.  4.  2.5]
+t =  5.37 s  reached waypoint 3 [0.  4.  2.5]
+t =  7.06 s  reached waypoint 4 [0. 0. 1.]
+t =  7.46 s  reached waypoint 0 [0.  0.  1.5]
+t =  9.10 s  reached waypoint 1 [4.  0.  1.5]
+t = 10.77 s  reached waypoint 2 [4.  4.  2.5]
+t = 12.44 s  reached waypoint 3 [0.  4.  2.5]
+done: 14.0 s flown, 1 laps, battery 82 %</pre>
+
+<figure><img src="../img/ch17/dashboard_classic.jpg" alt="Classic MuJoCo viewer without side panels: status text at the top left with ASCII bars, the onboard camera at the top right, the drone with a cyan trail" width="1000">
+<figcaption><code>--viewer classic</code>: the same frame data drawn with <code>set_texts</code>,
+<code>set_images</code> and <code>user_scn</code>. The yellow line is the rangefinder, which the classic renderer
+draws in yellow.</figcaption></figure>
+
+<figure><img src="../img/ch17/dashboard_studio.jpg" alt="The same dashboard in MuJoCo Studio: ImGui status panel at the top left, onboard camera at the top right" width="1000">
+<figcaption><code>--viewer studio</code>: Studio's Filament renderer and Dear ImGui panels. (The panels are small
+because this window was 2560 pixels wide on a 200 % screen; lesson 17.7's tip explains why.)
+<code>--viewer studio-web</code> looks like the picture in lesson 17.8.</figcaption></figure>
+
+<p>Details worth noticing:</p>
+<ul>
+<li><code>key_callback</code> runs on the <em>viewer's</em> thread, so it only flips two booleans. Reading a
+boolean that another thread sets is safe in Python.</li>
+<li><code>set_images</code> wants an <code>MjrRect(left, bottom, width, height)</code> in pixels with the origin at the
+<em>bottom</em> left (OpenGL's convention), hence <code>vp.height - h - 10</code> for "10 pixels below the top".
+<code>v.viewport</code> is <code>None</code> until the window has drawn once, and we skip the image when the window is
+too narrow. Lesson 17.2 found that on 4.1.0 the 3D scene can be drawn <em>over</em> such a picture. Here the inset sits
+in the top-right corner, which the follow camera fills with sky, and it showed up fine (zoomed in on the screenshot:
+all 320 × 180 pixels of the onboard image). If geometry ever covers it, use 17.2's workaround: a side panel area.</li>
+<li>The text "bars" (<code>[#########---]</code>) stand in for progress bars. The classic overlay font is plain ASCII,
+and <code>set_texts</code> has no widgets.</li>
+<li><code>if __name__ == "__main__"</code> makes the module runnable on its own, which is useful for the test
+below.</li>
+</ul>
+
+<h2>Testing without a window</h2>
+
+<p>The small interface pays off immediately: a backend that only records what it is given runs the real simulation loop
+in a test, at 20× real time, without any viewer:</p>
+
+<pre data-file="examples/ch17/dashboard_selftest.py"><code class="language-python">"""Lesson 17.9: test the dashboard's simulation loop without any window.
+
+A fourth backend that only records what it is given: thanks to the small
+interface, dashboard.run() cannot tell it from a real viewer.
+"""
+import dashboard
+import studio_mission as sm
+
+
+class RecordingDashboard:
+    def __init__(self, max_syncs):
+        self.frames, self.syncs, self.max_syncs = [], 0, max_syncs
+
+    def alive(self):
+        return self.syncs &lt; self.max_syncs
+
+    def show(self, frame):
+        self.frames.append(frame)
+
+    def sync(self, model, data):
+        self.syncs += 1
+        return model, data
+
+    def close(self):
+        pass
+
+
+model, data = sm.load_quadrotor()
+view = RecordingDashboard(max_syncs=600)               # 600 frames = 10 s of flight
+mission = dashboard.run(view, model, data, speed=20.0)  # 20x real time: about half a second
+last = view.frames[-1]
+print(f"{len(view.frames)} frames, last at t = {last.t:.2f} s")
+print(f"{last.image_id} camera images of shape {last.image.shape}, trail of {len(last.trail)} points")
+print(f"battery {last.battery:.1f} %, waypoint {last.index}, lap {last.lap}")
+assert all(a.t &lt; b.t for a, b in zip(view.frames, view.frames[1:])), "time must increase"
+print("OK")</code></pre>
+<pre class="output">t =  0.39 s  reached waypoint 0 [0.  0.  1.5]
+t =  2.06 s  reached waypoint 1 [4.  0.  1.5]
+t =  3.71 s  reached waypoint 2 [4.  4.  2.5]
+t =  5.37 s  reached waypoint 3 [0.  4.  2.5]
+t =  7.06 s  reached waypoint 4 [0. 0. 1.]
+t =  7.46 s  reached waypoint 0 [0.  0.  1.5]
+t =  9.10 s  reached waypoint 1 [4.  0.  1.5]
+600 frames, last at t = 10.00 s
+92 camera images of shape (180, 320, 3), trail of 150 points
+battery 86.8 %, waypoint 2, lap 1
+OK</pre>
+
+<p>Ten simulated seconds, the same waypoint times as everywhere else, 92 camera images (one every 0.1 s, rounded up to
+the next display frame) and a full 150-point trail. The classic backend can be checked without a window too, with the
+fake viewer of lesson <a href="00-08-first-viewer.html">0.8</a>:</p>
+<pre><code class="language-powershell">.venv\Scripts\python.exe tools\headless_check.py examples\ch17\dashboard_classic.py</code></pre>
+<pre class="output">[headless] launch_passive(nq=7, nu=4) -&gt; fake handle, 300 syncs
+t =  0.39 s  reached waypoint 0 [0.  0.  1.5]
+t =  2.06 s  reached waypoint 1 [4.  0.  1.5]
+t =  3.71 s  reached waypoint 2 [4.  4.  2.5]
+done: 5.0 s flown, 0 laps, battery 94 %
+[headless] finished OK</pre>
+<p>(The fake handle stops after 300 syncs, 5 s of flight, and ignores <code>set_texts</code>/<code>set_images</code>;
+<code>user_scn</code> and the camera are real objects.) The Studio backend has no such fake; it was checked by running
+it, as were the other two: 12 s in a window, 30 s in headless Edge.</p>
+
+<div class="callout best-practice"><div class="callout-title">Best practice</div><p>Keep the viewer out of your
+robot's code. The autopilot, the battery model, the mission logic: none of them should import
+<code>mujoco.viewer</code> or <code>mujoco.studio</code>. Then the same code runs in a test, in a training job with no
+viewer at all, in a ROS 2 node, and behind whichever viewer you like this week.</p></div>
+
+<div class="callout ros2"><div class="callout-title">Looking ahead to ROS 2</div><p>In ROS 2 terms, the
+<code>OverlayFrame</code> is a message and <code>show()</code> is a publish. A natural next step is a node that
+publishes the drone's state, and a separate viewer node (classic, Studio or RViz) that subscribes: the same separation,
+across processes.</p></div>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div><p>Swap the source of the frames and you have a
+ground station for a real drone: fill an <code>OverlayFrame</code> from telemetry (position, battery, current mission
+item) instead of from <code>studio_mission</code>, and put the vehicle's pose into <code>data.qpos</code> so the 3D
+view shows it. None of the backends would notice.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>Why does <code>sync</code> return <code>(model, data)</code>
+even in the classic backend, where they never change?</p>
+<details class="solution"><summary>Show Solution</summary><p>So the loop can treat every backend alike. With Studio
+the objects can be replaced (Reload, a dropped file, <code>set_model</code>), and the loop must rebind. A uniform
+<code>model, data = view.sync(model, data)</code> is correct for all backends; a classic-only shortcut would break the
+first time you switch.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>A teammate wants the classic backend to render the onboard
+camera itself, in <code>sync()</code>, "so the loop doesn't need a Renderer". Good idea?</p>
+<details class="solution"><summary>Show Solution</summary><p>No. The camera image would then exist only for the classic
+backend; Studio would need its own copy of that code, and the test backend would see no images. Producing data is the
+simulation side's job; backends only draw. (Moving it would also make the classic viewer's frame time depend on
+rendering.)</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>Where would you add a "pause" key that works the same in
+every backend?</p>
+<details class="solution"><summary>Show Solution</summary><p>The pausing itself belongs to the loop: when paused, skip
+<code>mission.advance</code> (and the pacing) but keep calling <code>show</code> and <code>sync</code> so the window stays
+alive. Each backend only reports the key: add a method or attribute to the interface, e.g.
+<code>view.paused()</code>, set from <code>key_callback</code> in the classic backend and from
+<code>imgui.IsKeyPressed</code> in the plugin. Pick a key both viewers leave alone; <kbd>Space</kbd> is the classic
+viewer's own pause.</p></details></div>
+
+<div class="question"><p><strong>Question #4 (exercise)</strong></p><p>Write a fifth backend,
+<code>PrintDashboard</code>, that prints the first four status rows once per simulated second and stops after a given
+simulated time. Use it with <code>dashboard.run</code> at 50× real time, without changing any existing file.</p>
+<details class="solution"><summary>Show Solution</summary>
+<pre data-file="examples/ch17/dashboard_ex_print.py"><code class="language-python">"""Lesson 17.9 exercise: a fourth backend that prints the status panel once per simulated second.
+
+Useful on a server, in a test or over a slow SSH link. dashboard.run() is unchanged.
+"""
+import dashboard
+import studio_mission as sm
+import studio_overlay as so
+
+
+class PrintDashboard:
+    def __init__(self, seconds):
+        self.seconds, self.next_print, self.frame = seconds, 0.0, None
+
+    def alive(self):
+        return self.frame is None or self.frame.t &lt; self.seconds
+
+    def show(self, frame):
+        self.frame = frame
+        if frame.t &gt;= self.next_print:
+            print("  ".join(f"{label} {value}" for label, value in so.status_rows(frame)[:4]))
+            self.next_print += 1.0
+
+    def sync(self, model, data):
+        return model, data
+
+    def close(self):
+        print("closed")
+
+
+model, data = sm.load_quadrotor()
+view = PrintDashboard(seconds=4.0)
+dashboard.run(view, model, data, speed=50.0)       # 50x real time
+view.close()</code></pre>
+<pre class="output">altitude 1.00 m  speed 0.03 m/s  battery 100 %  waypoint 0 -&gt; (0, 0, 1.5)
+t =  0.39 s  reached waypoint 0 [0.  0.  1.5]
+altitude 1.49 m  speed 2.71 m/s  battery 99 %  waypoint 1 -&gt; (4, 0, 1.5)
+altitude 1.51 m  speed 1.65 m/s  battery 98 %  waypoint 1 -&gt; (4, 0, 1.5)
+t =  2.06 s  reached waypoint 1 [4.  0.  1.5]
+altitude 2.37 m  speed 3.30 m/s  battery 96 %  waypoint 2 -&gt; (4, 4, 2.5)
+t =  3.71 s  reached waypoint 2 [4.  4.  2.5]
+altitude 2.51 m  speed 1.49 m/s  battery 95 %  waypoint 3 -&gt; (0, 4, 2.5)
+closed</pre>
+<p><code>alive()</code> ends the run, <code>show()</code> does the printing, <code>sync()</code> and
+<code>close()</code> are trivial. The waypoint messages come from <code>dashboard.run</code> itself. On a server or
+over a slow SSH link this is a perfectly useful viewer, and it needs nothing but a terminal.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

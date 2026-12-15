@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="A.1">
+<article class="lesson">
+
+<p>A one-page reference for the MJCF elements and attributes used in this course, with their default values in
+MuJoCo 4.1. Defaults were checked by compiling a minimal model and reading the compiled fields (program at the
+bottom) or, where marked "docs", taken from the <a href="https://mujoco.readthedocs.io/en/latest/XMLreference.html">XML
+reference</a>, which remains the complete source. Chapter <a href="02-01-mjcf-xml-primer.html">2</a> teaches all of this
+step by step.</p>
+
+<h2>Skeleton of a model</h2>
+<p>A complete, compiling template with every section in its usual order. Copy it and delete what you don't need:</p>
+<pre data-file="examples/chA/mjcf_skeleton.xml"><code class="language-xml">&lt;mujoco model="skeleton"&gt;
+  &lt;!-- Global settings --&gt;
+  &lt;compiler angle="degree" autolimits="true"/&gt;
+  &lt;option timestep="0.002" gravity="0 0 -9.81" integrator="implicitfast"/&gt;
+  &lt;visual&gt;&lt;global offwidth="1280" offheight="720"/&gt;&lt;/visual&gt;
+
+  &lt;!-- Reusable attribute sets --&gt;
+  &lt;default&gt;
+    &lt;joint damping="0.1" armature="0.01"/&gt;
+    &lt;geom friction="1 0.005 0.0001" rgba="0.7 0.7 0.7 1"/&gt;
+    &lt;default class="visual"&gt;&lt;geom contype="0" conaffinity="0" group="2"/&gt;&lt;/default&gt;
+  &lt;/default&gt;
+
+  &lt;!-- Things referenced by name: textures, materials, meshes, heightfields --&gt;
+  &lt;asset&gt;
+    &lt;texture name="grid" type="2d" builtin="checker" rgb1=".2 .3 .4" rgb2=".1 .2 .3" width="512" height="512"/&gt;
+    &lt;material name="grid" texture="grid" texrepeat="4 4" reflectance="0.1"/&gt;
+  &lt;/asset&gt;
+
+  &lt;!-- The kinematic tree --&gt;
+  &lt;worldbody&gt;
+    &lt;light pos="0 0 3" dir="0 0 -1" directional="true"/&gt;
+    &lt;geom name="floor" type="plane" size="0 0 0.05" material="grid"/&gt;
+    &lt;camera name="overview" pos="1.5 -1.5 1.2" xyaxes="1 1 0 -0.3 0.3 0.9"/&gt;
+    &lt;body name="link1" pos="0 0 0.5"&gt;
+      &lt;joint name="hinge1" type="hinge" axis="0 1 0" range="-90 90"/&gt;
+      &lt;geom name="link1" type="capsule" fromto="0 0 0 0.3 0 0" size="0.03"/&gt;
+      &lt;site name="tip" pos="0.3 0 0" size="0.01"/&gt;
+    &lt;/body&gt;
+    &lt;body name="ball" pos="0.5 0 1"&gt;
+      &lt;freejoint/&gt;
+      &lt;geom type="sphere" size="0.05" mass="0.2"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+
+  &lt;!-- Contact exceptions, constraints, tendons --&gt;
+  &lt;contact&gt;&lt;exclude body1="link1" body2="ball"/&gt;&lt;/contact&gt;
+
+  &lt;!-- What you can command --&gt;
+  &lt;actuator&gt;
+    &lt;position name="servo1" joint="hinge1" kp="20" dampratio="1" ctrlrange="-1.5 1.5"/&gt;
+  &lt;/actuator&gt;
+
+  &lt;!-- What you can measure --&gt;
+  &lt;sensor&gt;
+    &lt;jointpos name="q1" joint="hinge1"/&gt;
+    &lt;framepos name="tip_pos" objtype="site" objname="tip"/&gt;
+  &lt;/sensor&gt;
+
+  &lt;!-- Named states --&gt;
+  &lt;keyframe&gt;&lt;key name="home" qpos="0  0.5 0 1  1 0 0 0" ctrl="0"/&gt;&lt;/keyframe&gt;
+&lt;/mujoco&gt;</code></pre>
+<pre data-file="examples/chA/check_skeleton.py"><code class="language-python">"""Load the annotated MJCF skeleton from appendix A.1 and show what it compiled into."""
+from pathlib import Path
+
+import mujoco
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "mjcf_skeleton.xml"))
+data = mujoco.MjData(model)
+mujoco.mj_resetDataKeyframe(model, data, model.key("home").id)
+mujoco.mj_step(model, data, nstep=500)
+print(f"nbody={model.nbody} njnt={model.njnt} ngeom={model.ngeom} nu={model.nu} nsensor={model.nsensor}")
+print(f"nq={model.nq} = 1 (hinge) + 7 (free joint);  nv={model.nv} = 1 + 6")
+print("hinge range in radians:", model.jnt_range[0].round(4), "(XML said -90 90 degrees)")
+print("after 1 s: q1 =", data.sensor("q1").data.round(3), " ball z =", data.body("ball").xpos[2].round(3))</code></pre>
+<pre class="output">nbody=3 njnt=2 ngeom=3 nu=1 nsensor=2
+nq=8 = 1 (hinge) + 7 (free joint);  nv=7 = 1 + 6
+hinge range in radians: [-1.5708  1.5708] (XML said -90 90 degrees)
+after 1 s: q1 = [0.071]  ball z = 0.05</pre>
+
+<h2>Top-level sections</h2>
+<table>
+<tr><th>Element</th><th>Holds</th><th>Lesson</th></tr>
+<tr><td><code>&lt;compiler&gt;</code></td><td>how XML is interpreted: <code>angle</code>, <code>autolimits</code>, <code>meshdir</code>, <code>inertiafromgeom</code></td><td><a href="02-10-option-compiler.html">2.10</a></td></tr>
+<tr><td><code>&lt;option&gt;</code></td><td>physics: <code>timestep</code>, <code>gravity</code>, <code>integrator</code>, solver, <code>density</code>/<code>viscosity</code>/<code>wind</code>, <code>&lt;flag&gt;</code></td><td><a href="02-10-option-compiler.html">2.10</a>, <a href="06-06-integrators-stability.html">6.6</a></td></tr>
+<tr><td><code>&lt;visual&gt;</code></td><td>rendering: <code>&lt;global offwidth offheight fovy&gt;</code>, <code>&lt;headlight&gt;</code>, <code>&lt;quality&gt;</code>, <code>&lt;map&gt;</code></td><td><a href="04-06-offscreen-renderer.html">4.6</a></td></tr>
+<tr><td><code>&lt;default&gt;</code></td><td>default attribute values, nested classes</td><td><a href="02-11-defaults.html">2.11</a></td></tr>
+<tr><td><code>&lt;asset&gt;</code></td><td><code>texture</code>, <code>material</code>, <code>mesh</code>, <code>hfield</code></td><td><a href="02-08-materials-textures.html">2.8</a>, <a href="08-01-meshes.html">8.1</a></td></tr>
+<tr><td><code>&lt;worldbody&gt;</code></td><td>the tree: <code>body</code>, <code>geom</code>, <code>joint</code>, <code>site</code>, <code>camera</code>, <code>light</code>, <code>frame</code></td><td><a href="02-04-bodies-tree.html">2.4</a></td></tr>
+<tr><td><code>&lt;contact&gt;</code></td><td><code>&lt;pair&gt;</code>, <code>&lt;exclude&gt;</code></td><td><a href="06-02-collision-filtering.html">6.2</a></td></tr>
+<tr><td><code>&lt;equality&gt;</code></td><td><code>weld</code>, <code>connect</code>, <code>joint</code>, <code>tendon</code></td><td><a href="05-07-equality.html">5.7</a></td></tr>
+<tr><td><code>&lt;tendon&gt;</code></td><td><code>fixed</code>, <code>spatial</code></td><td><a href="05-06-tendons.html">5.6</a></td></tr>
+<tr><td><code>&lt;actuator&gt;</code></td><td><code>motor</code>, <code>position</code>, <code>velocity</code>, <code>general</code>, ...</td><td><a href="05-01-actuators.html">5.1</a></td></tr>
+<tr><td><code>&lt;sensor&gt;</code></td><td><code>jointpos</code>, <code>framepos</code>, <code>gyro</code>, <code>accelerometer</code>, ...</td><td><a href="05-04-sensors.html">5.4</a></td></tr>
+<tr><td><code>&lt;keyframe&gt;</code></td><td><code>&lt;key name qpos qvel ctrl&gt;</code></td><td><a href="03-07-keyframes.html">3.7</a></td></tr>
+<tr><td><code>&lt;include file=...&gt;</code></td><td>pulls in another XML file (only once per file in 4.x)</td><td><a href="08-04-include.html">8.4</a></td></tr>
+</table>
+
+<h2>Defaults, verified</h2>
+<pre data-file="examples/chA/mjcf_defaults.py"><code class="language-python">"""Print the default values MuJoCo 4.1 gives to attributes you did not write.
+
+Every value in the MJCF cheat sheet (appendix A.1) comes from this program.
+"""
+import mujoco
+import numpy as np
+
+XML = """
+&lt;mujoco&gt;
+  &lt;worldbody&gt;
+    &lt;light/&gt;
+    &lt;camera name="cam"/&gt;
+    &lt;body name="b"&gt;
+      &lt;joint name="j"/&gt;
+      &lt;geom name="g" size=".1"/&gt;
+      &lt;site name="s"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+  &lt;actuator&gt;&lt;motor name="a" joint="j"/&gt;&lt;/actuator&gt;
+&lt;/mujoco&gt;
+"""
+np.set_printoptions(precision=4, suppress=True)
+m = mujoco.MjModel.from_xml_string(XML)
+o = m.opt
+E = lambda enum, v: enum(int(v)).name  # enum value -&gt; name
+
+print("== option")
+print("timestep", o.timestep, "| gravity", o.gravity, "| integrator", E(mujoco.mjtIntegrator, o.integrator))
+print("solver", E(mujoco.mjtSolver, o.solver), "| iterations", o.iterations, "| cone", E(mujoco.mjtCone, o.cone),
+      "| impratio", o.impratio)
+print("density", o.density, "| viscosity", o.viscosity, "| wind", o.wind,
+      "| fricmix", E(mujoco.mjtFricMix, o.fricmix), "| solmix", E(mujoco.mjtSolMix, o.solmix))
+print("== geom")
+print("type", E(mujoco.mjtGeom, m.geom_type[0]), "| friction", m.geom_friction[0], "| condim", m.geom_condim[0],
+      "| contype/conaffinity", m.geom_contype[0], m.geom_conaffinity[0])
+print("solref", m.geom_solref[0], "| solimp", m.geom_solimp[0], "| margin", m.geom_margin[0],
+      "| rgba", m.geom_rgba[0], "| group", m.geom_group[0])
+print("mass of r=0.1 sphere", round(m.body_mass[1], 4), "(density 1000 * 4/3 pi r^3)")
+print("== joint")
+print("type", E(mujoco.mjtJoint, m.jnt_type[0]), "| axis", m.jnt_axis[0], "| limited", m.jnt_limited[0],
+      "| damping", m.dof_damping[0], "| stiffness", m.jnt_stiffness[0], "| armature", m.dof_armature[0],
+      "| frictionloss", m.dof_frictionloss[0])
+print("== actuator (motor)")
+print("gear", m.actuator_gear[0][:1], "| ctrllimited", m.actuator_ctrllimited[0], "| ctrlrange", m.actuator_ctrlrange[0])
+print("== site / camera / light")
+print("site size", m.site_size[0], "| site type", E(mujoco.mjtGeom, m.site_type[0]))
+print("camera fovy", m.cam_fovy[0], "| light diffuse", m.light_diffuse[0], "| light castshadow", m.light_castshadow[0])
+print("== visual")
+print("offwidth x offheight", m.vis.global_.offwidth, "x", m.vis.global_.offheight,
+      "| shadowsize", m.vis.quality.shadowsize)
+spec = mujoco.MjSpec()
+print("== compiler (MjSpec defaults)")
+print("degree", spec.compiler.degree, "| autolimits", spec.compiler.autolimits,
+      "| inertiafromgeom", spec.compiler.inertiafromgeom)</code></pre>
+<pre class="output">== option
+timestep 0.002 | gravity [ 0.    0.   -9.81] | integrator mjINT_EULER
+solver mjSOL_NEWTON | iterations 100 | cone mjCONE_PYRAMIDAL | impratio 1.0
+density 0.0 | viscosity 0.0 | wind [0. 0. 0.] | fricmix mjFRICMIX_MAX | solmix mjSOLMIX_AVERAGE
+== geom
+type mjGEOM_SPHERE | friction [1.     0.005  0.0001] | condim 3 | contype/conaffinity 1 1
+solref [0.02 1.  ] | solimp [0.9   0.95  0.001 0.5   2.   ] | margin 0.0 | rgba [0.5 0.5 0.5 1. ] | group 0
+mass of r=0.1 sphere 4.1888 (density 1000 * 4/3 pi r^3)
+== joint
+type mjJNT_HINGE | axis [0. 0. 1.] | limited False | damping 0.0 | stiffness 0.0 | armature 0.0 | frictionloss 0.0
+== actuator (motor)
+gear [1.] | ctrllimited False | ctrlrange [0. 0.]
+== site / camera / light
+site size [0.005 0.005 0.005] | site type mjGEOM_SPHERE
+camera fovy 45.0 | light diffuse [0.7 0.7 0.7] | light castshadow True
+== visual
+offwidth x offheight 640 x 480 | shadowsize 4096
+== compiler (MjSpec defaults)
+degree True | autolimits True | inertiafromgeom mjtInertiaFromGeom.mjINERTIAFROMGEOM_AUTO</pre>
+
+<h2>Bodies, geoms, joints, sites</h2>
+<table>
+<tr><th>Element / attribute</th><th>Default</th><th>Notes</th></tr>
+<tr><td><code>body pos</code> / <code>quat</code></td><td><code>0 0 0</code> / <code>1 0 0 0</code></td><td>relative to the parent body; also <code>euler</code>, <code>axisangle</code>, <code>xyaxes</code>, <code>zaxis</code> (lesson <a href="02-05-pos-orientation.html">2.5</a>)</td></tr>
+<tr><td><code>geom type</code></td><td><code>sphere</code></td><td><code>plane box sphere capsule ellipsoid cylinder mesh hfield sdf</code></td></tr>
+<tr><td><code>geom size</code></td><td>—</td><td>half-sizes! box <code>x y z</code>; sphere <code>r</code>; capsule/cylinder <code>r half-length</code> (or <code>fromto</code> + <code>r</code>); plane <code>x y spacing</code> (0 = infinite)</td></tr>
+<tr><td><code>geom friction</code></td><td><code>1 0.005 0.0001</code></td><td>sliding, torsional, rolling</td></tr>
+<tr><td><code>geom density</code> / <code>mass</code></td><td><code>1000</code> kg/m³ (docs) / —</td><td><code>mass</code> overrides density; a 0.1 m sphere weighs 4.19 kg by default</td></tr>
+<tr><td><code>geom condim</code></td><td><code>3</code></td><td>1 frictionless, 3 sliding, 4 +torsional, 6 +rolling</td></tr>
+<tr><td><code>geom contype</code> / <code>conaffinity</code></td><td><code>1</code> / <code>1</code></td><td>collide if <code>(c1 &amp; a2) || (c2 &amp; a1)</code>; 0/0 = visual only</td></tr>
+<tr><td><code>geom solref</code> / <code>solimp</code></td><td><code>0.02 1</code> / <code>0.9 0.95 0.001 0.5 2</code></td><td>contact softness (lesson <a href="06-04-solref-solimp.html">6.4</a>)</td></tr>
+<tr><td><code>geom margin</code>, <code>priority</code>, <code>group</code></td><td><code>0</code>, <code>0</code>, <code>0</code></td><td>viewer shows groups 0–2 by default</td></tr>
+<tr><td><code>geom rgba</code></td><td><code>0.5 0.5 0.5 1</code></td><td><code>material</code> overrides colour</td></tr>
+<tr><td><code>joint type</code></td><td><code>hinge</code></td><td><code>hinge slide ball free</code>; <code>&lt;freejoint/&gt;</code> = free</td></tr>
+<tr><td><code>joint axis</code></td><td><code>0 0 1</code></td><td>in the body frame</td></tr>
+<tr><td><code>joint range</code></td><td>none (unlimited)</td><td>with <code>autolimits</code> (default true) a range makes the joint limited; degrees for hinges unless <code>angle="radian"</code></td></tr>
+<tr><td><code>joint damping</code>, <code>stiffness</code>, <code>armature</code>, <code>frictionloss</code>, <code>ref</code></td><td>all <code>0</code></td><td>armature = reflected rotor inertia, helps stability</td></tr>
+<tr><td><code>site size</code> / <code>type</code></td><td><code>0.005 0.005 0.005</code> / <code>sphere</code></td><td>no mass, no collision: markers and sensor mounts</td></tr>
+<tr><td><code>camera fovy</code> / <code>mode</code></td><td><code>45</code> (degrees) / <code>fixed</code></td><td>looks along its −z, y up; <code>projection</code> <code>perspective|orthographic|fisheye</code></td></tr>
+<tr><td><code>light diffuse</code> / <code>castshadow</code> / <code>directional</code></td><td><code>0.7 0.7 0.7</code> / <code>true</code> / <code>false</code> (docs)</td><td>default <code>dir</code> points along −z</td></tr>
+</table>
+
+<h2>Actuators</h2>
+<table>
+<tr><th>Shortcut</th><th>Force</th><th>Key attributes (default)</th></tr>
+<tr><td><code>motor</code></td><td><code>gear · ctrl</code></td><td><code>gear</code> (1)</td></tr>
+<tr><td><code>position</code></td><td><code>kp·(ctrl − q) − kv·q̇</code></td><td><code>kp</code> (1, docs), <code>kv</code> or <code>dampratio</code></td></tr>
+<tr><td><code>velocity</code></td><td><code>kv·(ctrl − q̇)</code></td><td><code>kv</code> (1, docs)</td></tr>
+<tr><td><code>intvelocity</code>, <code>damper</code>, <code>cylinder</code>, <code>muscle</code>, <code>adhesion</code>, <code>dcmotor</code>, <code>pid</code></td><td>see docs</td><td><code>pid</code> since 3.12</td></tr>
+<tr><td><code>general</code></td><td>gain·ctrl + bias (affine)</td><td><code>gainprm</code>, <code>biastype</code>, <code>biasprm</code>, <code>dyntype</code></td></tr>
+</table>
+<p>Common to all: transmission <code>joint=</code> / <code>tendon=</code> / <code>site=</code> (with optional
+<code>refsite</code>); <code>ctrlrange</code> (limits <code>ctrl</code>; unlimited by default — <code>ctrllimited</code> is
+false until you give a range), <code>forcerange</code>, <code>gear</code> (6 numbers for sites: force and torque
+directions — how drone rotors are modelled in lesson <a href="11-01-quadrotor-modelling.html">11.1</a>).</p>
+
+<h2>Common sensors</h2>
+<table>
+<tr><th>Sensor</th><th>Attached to</th><th>Output (dim)</th></tr>
+<tr><td><code>jointpos</code>, <code>jointvel</code></td><td><code>joint=</code></td><td>scalar (1)</td></tr>
+<tr><td><code>actuatorfrc</code></td><td><code>actuator=</code></td><td>scalar (1)</td></tr>
+<tr><td><code>framepos</code>, <code>framequat</code>, <code>framelinvel</code>, <code>frameangvel</code></td><td><code>objtype=</code> + <code>objname=</code></td><td>3 / 4 (w x y z) / 3 / 3, world frame unless <code>reftype/refname</code></td></tr>
+<tr><td><code>gyro</code>, <code>accelerometer</code>, <code>velocimeter</code>, <code>magnetometer</code></td><td><code>site=</code></td><td>3, in the site frame (accelerometer reads +g at rest)</td></tr>
+<tr><td><code>force</code>, <code>torque</code></td><td><code>site=</code></td><td>3, interaction with the parent body</td></tr>
+<tr><td><code>touch</code></td><td><code>site=</code> (a volume)</td><td>1, total normal force inside the site</td></tr>
+<tr><td><code>rangefinder</code></td><td><code>site=</code></td><td>1, distance along the site's +z (−1 if nothing hit)</td></tr>
+</table>
+<p>Every sensor accepts <code>noise</code> (a standard deviation stored in the model; MuJoCo itself does not add it to
+<code>sensordata</code> — lesson <a href="05-05-noise-imu.html">5.5</a>) and <code>cutoff</code>.</p>
+
+<h2>Option, compiler, visual</h2>
+<table>
+<tr><th>Attribute</th><th>Default</th><th>Notes</th></tr>
+<tr><td><code>option timestep</code></td><td><code>0.002</code> s</td><td>the most important stability knob</td></tr>
+<tr><td><code>option gravity</code></td><td><code>0 0 -9.81</code></td><td>Z up</td></tr>
+<tr><td><code>option integrator</code></td><td><code>Euler</code></td><td><code>Euler RK4 implicit implicitfast discrete</code>; <code>implicitfast</code> is a robust choice for robots</td></tr>
+<tr><td><code>option solver</code> / <code>iterations</code> / <code>cone</code></td><td><code>Newton</code> / <code>100</code> / <code>pyramidal</code></td><td><code>elliptic</code> cones for grasping</td></tr>
+<tr><td><code>option density</code> / <code>viscosity</code> / <code>wind</code></td><td><code>0</code> / <code>0</code> / <code>0 0 0</code></td><td>non-zero enables the fluid model (lesson <a href="11-08-wind-drag.html">11.8</a>)</td></tr>
+<tr><td><code>option fricmix</code> / <code>solmix</code></td><td><code>max</code> / <code>average</code></td><td>new in 4.1</td></tr>
+<tr><td><code>&lt;flag speculative="enable"/&gt;</code></td><td>disabled</td><td>new in 4.0: anti-tunnelling</td></tr>
+<tr><td><code>compiler angle</code></td><td><code>degree</code> (MJCF), radian (URDF)</td><td>applies to XML only; the Python API is always radians</td></tr>
+<tr><td><code>compiler autolimits</code></td><td><code>true</code></td><td><code>range</code> implies <code>limited</code></td></tr>
+<tr><td><code>compiler inertiafromgeom</code></td><td><code>auto</code></td><td>bodies without <code>&lt;inertial&gt;</code> get inertia from their geoms</td></tr>
+<tr><td><code>visual global offwidth/offheight</code></td><td><code>640</code> × <code>480</code></td><td>maximum <code>mujoco.Renderer</code> size</td></tr>
+<tr><td><code>visual quality shadowsize</code></td><td><code>4096</code></td><td>shadow map resolution</td></tr>
+</table>
+
+<h2>Units and conventions</h2>
+<ul>
+<li>SI everywhere: metres, kilograms, seconds, newtons, radians (except XML angles in degrees by default).</li>
+<li>Z is up; gravity −Z. Quaternions <code>[w, x, y, z]</code>; ROS and SciPy use <code>x, y, z, w</code>.</li>
+<li>Sizes are <strong>half</strong>-sizes; <code>fromto</code> gives the full segment.</li>
+<li>Positions are relative to the parent body; <code>data.xpos</code> etc. are world coordinates.</li>
+</ul>
+
+<h2>Gotchas</h2>
+<ul>
+<li>Box <code>size="1 1 1"</code> is a <strong>2 m</strong> cube.</li>
+<li>A body with a joint needs mass: give it a geom (with density) or an <code>&lt;inertial&gt;</code>.</li>
+<li><code>&lt;freejoint/&gt;</code> only on bodies whose parent is the world (or use a <code>&lt;frame&gt;</code> to place them).</li>
+<li>Bodies attached to the world collide with world geoms (the parent-child filter does not apply to the world body) —
+the arm in lesson <a href="14-03-bridge-node.html">14.3</a> hit its pedestal until the pedestal was made visual-only.</li>
+<li>Default classes apply to children of the element using <code>childclass</code>; an explicit attribute always wins.</li>
+<li>MuJoCo 4 removed <code>composite</code>, per-geom <code>solmix</code>, camera <code>orthographic=</code> (see lesson
+<a href="15-03-porting.html">15.3</a>).</li>
+<li>Textures: PNG (or KTX) only.</li>
+</ul>
+
+</article>
+</body>
+</html>

@@ -1,0 +1,436 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="9.3">
+<article class="lesson">
+
+<p>Time to make a real robot move. The Franka Emika Panda is the most widely used research arm, and it is the robot of
+chapter 10. In this lesson you load it, start it from its home pose, send it joint targets, open and close its gripper,
+and — most importantly — learn to move it <em>smoothly</em>. Along the way you'll meet two effects that every
+position-controlled robot shows: sagging under gravity and lagging behind a moving target.</p>
+
+<h2>Loading the scene and the home keyframe</h2>
+
+<p>From lesson <a href="09-02-exploring-a-robot.html">9.2</a> you know the facts: 7 arm joints + 2 finger joints,
+8 position-style actuators (<code>ctrl</code> = target angle in radians for <code>actuator1</code>–<code>7</code>,
+0…255 for the gripper's <code>actuator8</code>), and one keyframe called <code>home</code>.</p>
+
+<pre data-file="examples/ch09/panda_home.py"><code class="language-python">"""Load the Franka Panda scene, reset to its 'home' keyframe and let it hold the pose."""
+from pathlib import Path
+
+import mujoco
+import numpy as np
+
+MENAGERIE = Path(__file__).resolve().parents[2] / "third_party" / "mujoco_menagerie"
+model = mujoco.MjModel.from_xml_path(str(MENAGERIE / "franka_emika_panda" / "scene.xml"))
+data = mujoco.MjData(model)
+
+key_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_KEY, "home")
+mujoco.mj_resetDataKeyframe(model, data, key_id)   # sets qpos AND ctrl from the keyframe
+mujoco.mj_forward(model, data)
+
+np.set_printoptions(precision=4, suppress=True)
+print("qpos :", data.qpos)
+print("ctrl :", data.ctrl)
+print("hand at", data.body("hand").xpos)
+
+for _ in range(int(2.0 / model.opt.timestep)):     # simulate 2 seconds
+    mujoco.mj_step(model, data)
+
+print(f"after {data.time:.1f} s:")
+print("qpos :", data.qpos)
+print("hand at", data.body("hand").xpos)</code></pre>
+<pre class="output">qpos : [ 0.      0.      0.     -1.5708  0.      1.5708 -0.7853  0.04    0.04  ]
+ctrl : [  0.       0.       0.      -1.5708   0.       1.5708  -0.7853 255.    ]
+hand at [ 0.5545 -0.      0.6245]
+after 2.0 s:
+qpos : [-0.      0.0066 -0.     -1.5771 -0.0003  1.5696 -0.7853  0.04    0.04  ]
+hand at [ 0.5561 -0.      0.6178]</pre>
+
+<p><code>mj_resetDataKeyframe</code> (<a href="03-07-keyframes.html">lesson 3.7</a>) copies <em>both</em> the keyframe's
+<code>qpos</code> and its <code>ctrl</code> into <code>data</code>. Menagerie's <code>home</code> key stores
+<code>ctrl</code> equal to the joint angles (and 255 = open for the gripper), so the servos start out asking for exactly
+the pose the arm is in. We look the key up by name with <code>mj_name2id</code> rather than assuming it is key 0;
+<code>model.key("home").id</code> does the same thing more briefly, and later examples use that.</p>
+
+<p>Now look at the second block of output. After 2 s of "holding still", <code>joint2</code> sits at 0.0066 rad instead
+of 0, <code>joint4</code> at −1.5771 instead of −1.5708, and the hand is 6.7 mm lower. The arm <em>sagged</em>.</p>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div>
+<p>A position servo produces force only from error: force = kp·(target − q) − kv·q̇. To hold the arm up against
+gravity it needs a torque τ<sub>g</sub>, so at rest it settles where kp·error = τ<sub>g</sub>, i.e.
+error = τ<sub>g</sub>/kp. Here joint2 must hold about 30 N·m with kp = 4500 N·m/rad: 30/4500 ≈ 0.0066 rad. Real
+robots solve this with <em>gravity compensation</em>, a feed-forward torque that cancels gravity — you'll add it in
+<a href="10-04-gravity-compensation.html">lesson 10.4</a>.</p></div>
+
+<h2>The classic mistake: forgetting that ctrl is a target</h2>
+
+<p>Suppose you set the joint angles directly and start simulating, but forget <code>ctrl</code>:</p>
+
+<pre data-file="examples/ch09/panda_forgot_ctrl.py"><code class="language-python">"""Common mistake: set the joint angles but forget that ctrl is a *target position*."""
+from pathlib import Path
+
+import mujoco
+import numpy as np
+
+MENAGERIE = Path(__file__).resolve().parents[2] / "third_party" / "mujoco_menagerie"
+model = mujoco.MjModel.from_xml_path(str(MENAGERIE / "franka_emika_panda" / "scene.xml"))
+data = mujoco.MjData(model)
+
+home = model.key("home").qpos           # the keyframe's joint angles
+data.qpos[:] = home                     # BUG: ctrl is still all zeros
+mujoco.mj_forward(model, data)
+print("start  hand z = %.3f  fingers = %.3f" % (data.body("hand").xpos[2], data.qpos[7]))
+
+for _ in range(1000):                   # 2 seconds
+    mujoco.mj_step(model, data)
+np.set_printoptions(precision=3, suppress=True)
+print("after 2 s qpos =", data.qpos)
+print("        hand z = %.3f  fingers = %.3f" % (data.body("hand").xpos[2], data.qpos[7]))</code></pre>
+<pre class="output">start  hand z = 0.625  fingers = 0.040
+after 2 s qpos = [ 0.     0.001 -0.    -0.07  -0.     0.193  0.001 -0.     0.   ]
+        hand z = 0.942  fingers = -0.000</pre>
+
+<p>The fresh <code>MjData</code> has <code>ctrl</code> full of zeros, so the servos dutifully drag every joint toward
+0 rad: the arm swings up to point at the ceiling (the hand rises from 0.62 m to 0.94 m) and the gripper closes. Two
+details are worth understanding:</p>
+
+<ul>
+<li><code>joint4</code> stops at −0.070, not 0: its <code>ctrlrange</code> is [−3.0718, −0.0698], so MuJoCo clamped the
+command.</li>
+<li><code>joint6</code> stops at 0.193 even though it was asked for 0. If you list the contacts at that moment you find
+<code>link5</code> touching <code>hand</code>: the robot has run into itself. Menagerie arms keep self-collision between
+non-adjacent links switched on, just like the real robot's safety limits would stop it.</li>
+</ul>
+
+<div class="callout best-practice"><div class="callout-title">Best practice</div>
+<p>Whenever you set <code>qpos</code> of a position-controlled robot by hand, set <code>ctrl</code> to match
+(<code>data.ctrl[:7] = data.qpos[:7]</code> for the Panda) — or, better, reset from a keyframe that stores both.</p></div>
+
+<h2>Why you never jump straight to the goal</h2>
+
+<p>The simplest way to move to a new pose is to write the goal into <code>ctrl</code> in one go. With kp = 4500,
+a 1 rad step means a demanded torque of 4500 N·m on the first step — far beyond the 87 N·m limit, so the actuator
+saturates and the joint accelerates as hard as it can, far faster than the real robot is allowed to move. Real arms would trip their safety controller. The fix
+is a <strong>trajectory</strong>: a function <em>q</em><sub>des</sub>(t) that moves gradually from start to goal, and a
+loop that feeds <em>q</em><sub>des</sub>(t) into <code>ctrl</code> at every step.</p>
+
+<p>The obvious trajectory is a straight line in joint space:
+<em>q</em><sub>des</sub>(t) = <em>q</em><sub>0</sub> + (<em>q</em><sub>1</sub> − <em>q</em><sub>0</sub>) · s, with
+s = t/T going from 0 to 1. Its velocity is constant — and therefore jumps from 0 to full speed at t = 0 and back to 0 at
+t = T. Those jumps need (in theory) infinite acceleration.</p>
+
+<p>The standard fix in robotics is the <strong>minimum-jerk</strong> profile (jerk = rate of change of acceleration).
+Replace s by</p>
+
+<p style="text-align:center">s<sub>mj</sub>(s) = 10 s³ − 15 s⁴ + 6 s⁵</p>
+
+<p>This polynomial goes from 0 to 1 like s does, but its first <em>and</em> second derivatives are zero at both ends:
+the motion starts and stops with zero velocity and zero acceleration, and it is the smoothest such curve (it minimises
+the integral of squared jerk; Flash &amp; Hogan showed in 1985 that human reaching movements follow it). Same start, same
+goal, same duration — only the timing inside the move changes:</p>
+
+<pre data-file="examples/ch09/panda_linear_vs_minjerk.py"><code class="language-python">"""Same move, two interpolations: straight-line (linear) vs minimum-jerk. Compare peak torques."""
+from pathlib import Path
+
+import mujoco
+import numpy as np
+
+MENAGERIE = Path(__file__).resolve().parents[2] / "third_party" / "mujoco_menagerie"
+model = mujoco.MjModel.from_xml_path(str(MENAGERIE / "franka_emika_panda" / "scene.xml"))
+HOME = model.key("home").qpos[:7].copy()
+GOAL = np.array([0.8, 0.4, 0.0, -1.8, 0.0, 2.2, 0.0])
+T = 1.0                                          # one-second move
+
+
+def linear(s):
+    return s                                     # constant speed, sudden start/stop
+
+
+def min_jerk(s):
+    return 10 * s**3 - 15 * s**4 + 6 * s**5      # smooth start/stop
+
+
+for name, blend in [("linear", linear), ("min-jerk", min_jerk)]:
+    data = mujoco.MjData(model)
+    mujoco.mj_resetDataKeyframe(model, data, model.key("home").id)
+    peak_force = np.zeros(7)
+    while data.time &lt; T + 0.5:                   # move, then 0.5 s to settle
+        s = min(data.time / T, 1.0)
+        data.ctrl[:7] = HOME + (GOAL - HOME) * blend(s)
+        mujoco.mj_step(model, data)
+        peak_force = np.maximum(peak_force, np.abs(data.actuator_force[:7]))
+    print(f"{name:9s} peak |torque| (N m): {peak_force.round(1)}")
+    print(f"{'':9s} final error (rad):  {(data.qpos[:7] - GOAL).round(4)}")</code></pre>
+<pre class="output">linear    peak |torque| (N m): [19.7 54.1 11.1 28.1  1.2  4.7  3.8]
+          final error (rad):  [-0.0004  0.009   0.     -0.006  -0.0003 -0.0016 -0.0005]
+min-jerk  peak |torque| (N m): [11.8 48.7  6.6 25.5  1.   4.2  2.7]
+          final error (rad):  [-0.0001  0.0091 -0.0001 -0.0061 -0.0003 -0.0013 -0.0002]</pre>
+
+<p>Both reach the goal (the remaining errors are the gravity sag again), but the minimum-jerk move needs much smaller
+peak torques — joint1 drops from 19.7 to 11.8 N·m. On a real robot that means less wear, less vibration and no safety
+stops. In the loop, <code>blend(s)</code> is just a function passed as a value: Python lets you put functions in a list
+like any other object.</p>
+
+<h2>A complete motion: poses, gripper and tracking plot</h2>
+
+<p>Now a full program: four moves of 2 s each, with the gripper closing in the second move and opening in the last.
+Each pose is a pair (7 joint angles, gripper command). We log desired and actual joint angles and plot them
+(<a href="01-07-plotting.html">lesson 1.7</a>, <a href="03-08-logging-plotting.html">3.8</a>).</p>
+
+<pre data-file="examples/ch09/panda_trajectory.py"><code class="language-python">"""Move the Panda through a list of joint-space poses with smooth (minimum-jerk) trajectories.
+
+Logs desired vs actual joint angles and plots them (site/img/ch09/panda_tracking.png).
+"""
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import mujoco
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[2]
+MENAGERIE = ROOT / "third_party" / "mujoco_menagerie"
+model = mujoco.MjModel.from_xml_path(str(MENAGERIE / "franka_emika_panda" / "scene.xml"))
+data = mujoco.MjData(model)
+mujoco.mj_resetDataKeyframe(model, data, model.key("home").id)
+
+HOME = model.key("home").qpos[:7].copy()
+POSES = [                                   # (7 joint angles in rad, gripper ctrl 0..255)
+    (np.array([0.8, 0.4, 0.0, -1.8, 0.0, 2.2, 0.0]), 255),     # reach left, open
+    (np.array([0.8, 0.6, 0.0, -1.9, 0.0, 2.5, 0.0]), 0),       # lower, close gripper
+    (np.array([-0.8, 0.3, 0.0, -2.2, 0.0, 2.5, -1.5]), 0),     # swing right
+    (HOME, 255),                                                # back home, open
+]
+SEGMENT_T = 2.0                             # seconds per move
+
+
+def min_jerk(q_start, q_end, t, T):
+    """Minimum-jerk interpolation: smooth start and stop (zero velocity and acceleration)."""
+    s = np.clip(t / T, 0.0, 1.0)
+    blend = 10 * s**3 - 15 * s**4 + 6 * s**5      # goes 0 -&gt; 1 with an S shape
+    return q_start + (q_end - q_start) * blend
+
+
+log_t, log_des, log_act, log_finger = [], [], [], []
+q_start = HOME
+for q_goal, grip in POSES:
+    t0 = data.time
+    while data.time - t0 &lt; SEGMENT_T:
+        q_des = min_jerk(q_start, q_goal, data.time - t0, SEGMENT_T)
+        data.ctrl[:7] = q_des               # position actuators: ctrl = target angle
+        data.ctrl[7] = grip                 # gripper: 0 = closed, 255 = open
+        mujoco.mj_step(model, data)
+        log_t.append(data.time)
+        log_des.append(q_des)
+        log_act.append(data.qpos[:7].copy())
+        log_finger.append(data.qpos[7] + data.qpos[8])     # opening width in m
+    q_start = q_goal
+
+t, des, act = np.array(log_t), np.array(log_des), np.array(log_act)
+err = act - des
+print("max |tracking error| per joint (rad):", np.abs(err).max(axis=0).round(4))
+print("final error (rad):", err[-1].round(4))
+
+fig, ax = plt.subplots(3, 1, figsize=(6.4, 6.4), sharex=True)
+for j in (0, 1, 3):
+    ax[0].plot(t, des[:, j], "--", color=f"C{j}")
+    ax[0].plot(t, act[:, j], color=f"C{j}", label=f"joint{j + 1}")
+ax[0].set_ylabel("angle (rad)")
+ax[0].legend(loc="lower left", fontsize=8)
+ax[0].set_title("dashed = desired, solid = actual")
+ax[1].plot(t, err * 1000)
+ax[1].set_ylabel("error (mrad)")
+ax[1].legend([f"j{j + 1}" for j in range(7)], ncol=4, fontsize=7)
+ax[2].plot(t, np.array(log_finger) * 1000)
+ax[2].set_ylabel("gripper width (mm)")
+ax[2].set_xlabel("time (s)")
+fig.tight_layout()
+fig.savefig(ROOT / "site" / "img" / "ch09" / "panda_tracking.png", dpi=110)
+print("saved plot")</code></pre>
+<pre class="output">max |tracking error| per joint (rad): [0.1447 0.0361 0.001  0.0631 0.0004 0.0831 0.1359]
+final error (rad): [-0.004   0.0079  0.0003 -0.0094 -0.0003  0.0038 -0.0038]
+saved plot</pre>
+
+<figure><img src="../img/ch09/panda_tracking.png" alt="Three stacked plots: desired vs actual angles for joints 1, 2 and 4; tracking error of all joints in milliradians; gripper width going 80 mm, 0, 80 mm" width="640">
+<figcaption>Top: desired (dashed) and actual (solid) angles. Middle: tracking error of all 7 joints. Bottom: gripper
+opening (sum of both finger positions).</figcaption></figure>
+
+<p>Three things to read from the plots:</p>
+
+<ol>
+<li><strong>The actual curves lag behind the dashed ones.</strong> Joint 1 is up to 0.14 rad late while it swings from
++0.8 to −0.8 rad. The servo's damping term −kv·q̇ pulls toward <em>zero velocity</em>, not toward the desired velocity,
+so while moving at speed q̇ the servo settles at an error of about (kv/kp)·q̇. For the Panda kv/kp = 0.1 s, and joint1
+peaks around 1.5 rad/s: 0.1 × 1.5 ≈ 0.15 rad, as observed. The 9.x quiz shows how to remove this lag.</li>
+<li><strong>The error is largest in mid-move and vanishes at rest</strong> (except the small gravity sag), because
+minimum-jerk motion is fastest in the middle.</li>
+<li><strong>The gripper takes about 0.3 s to close or open.</strong> It is a much softer servo (kp = 100 on the tendon)
+than the arm joints.</li>
+</ol>
+
+<div class="callout note"><div class="callout-title">Note</div>
+<p>We interpolated in <em>joint space</em>: each joint moves smoothly, but the hand follows some curve in 3D that you did
+not choose. Moving the hand along a straight line, or to a given <em>position</em> in space, needs inverse kinematics —
+<a href="10-03-inverse-kinematics.html">lesson 10.3</a>.</p></div>
+
+<h2>Watching it in the viewer</h2>
+
+<p>The same logic in a passive-viewer loop (<a href="04-02-passive-viewer.html">lesson 4.2</a>) with real-time pacing
+(<a href="04-03-real-time.html">lesson 4.3</a>). Instead of a <code>for</code> loop over poses, the program remembers which
+segment it is in (<code>k</code>) and when that segment started (<code>t0</code>), and cycles forever until you close the
+window:</p>
+
+<pre data-file="examples/ch09/panda_viewer.py"><code class="language-python">"""Watch the Panda cycle through poses in the passive viewer (close the window to stop)."""
+import time
+from pathlib import Path
+
+import mujoco
+import mujoco.viewer
+import numpy as np
+
+MENAGERIE = Path(__file__).resolve().parents[2] / "third_party" / "mujoco_menagerie"
+model = mujoco.MjModel.from_xml_path(str(MENAGERIE / "franka_emika_panda" / "scene.xml"))
+data = mujoco.MjData(model)
+mujoco.mj_resetDataKeyframe(model, data, model.key("home").id)
+
+HOME = model.key("home").qpos[:7].copy()
+POSES = [(np.array([0.8, 0.4, 0.0, -1.8, 0.0, 2.2, 0.0]), 255),
+         (np.array([0.8, 0.6, 0.0, -1.9, 0.0, 2.5, 0.0]), 0),
+         (np.array([-0.8, 0.3, 0.0, -2.2, 0.0, 2.5, -1.5]), 0),
+         (HOME, 255)]
+SEGMENT_T = 2.0
+
+
+def min_jerk(q_start, q_end, t, T):
+    s = np.clip(t / T, 0.0, 1.0)
+    return q_start + (q_end - q_start) * (10 * s**3 - 15 * s**4 + 6 * s**5)
+
+
+with mujoco.viewer.launch_passive(model, data) as viewer:
+    q_start, k, t0 = HOME, 0, data.time
+    while viewer.is_running():
+        step_start = time.time()
+        q_goal, grip = POSES[k]
+        data.ctrl[:7] = min_jerk(q_start, q_goal, data.time - t0, SEGMENT_T)
+        data.ctrl[7] = grip
+        mujoco.mj_step(model, data)
+        if data.time - t0 &gt; SEGMENT_T + 0.5:          # segment done (+0.5 s pause)
+            q_start, k, t0 = q_goal, (k + 1) % len(POSES), data.time
+        viewer.sync()
+        # sleep so that simulated time runs at the speed of the wall clock
+        time.sleep(max(0.0, model.opt.timestep - (time.time() - step_start)))</code></pre>
+
+<p>Run it with <code>.venv\Scripts\python.exe examples\ch09\panda_viewer.py</code>. You'll see the Panda reach to its
+left, dip and close its gripper, swing to the right while rotating its wrist, return home and open the gripper — then
+start again. Try grabbing a link with the mouse (double-click it, then <kbd>Ctrl</kbd> + right-drag) and feel how stiff
+the servos are.</p>
+
+<h2>Rendering frames and a video</h2>
+
+<p>For reports and for this course, an offscreen video is more useful (<a href="04-07-videos.html">lesson 4.7</a>). The
+simulation runs at 500 Hz (timestep 0.002 s) but a video needs only 30 frames per second, so we render only when the
+number of frames so far is behind <code>data.time × 30</code>:</p>
+
+<pre data-file="examples/ch09/panda_video.py"><code class="language-python">"""Render the Panda pose cycle to an MP4 video and a 4-frame filmstrip image."""
+from pathlib import Path
+
+import imageio
+import mujoco
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[2]
+MENAGERIE = ROOT / "third_party" / "mujoco_menagerie"
+model = mujoco.MjModel.from_xml_path(str(MENAGERIE / "franka_emika_panda" / "scene.xml"))
+data = mujoco.MjData(model)
+mujoco.mj_resetDataKeyframe(model, data, model.key("home").id)
+
+HOME = model.key("home").qpos[:7].copy()
+POSES = [(np.array([0.8, 0.4, 0.0, -1.8, 0.0, 2.2, 0.0]), 255),
+         (np.array([0.8, 0.6, 0.0, -1.9, 0.0, 2.5, 0.0]), 0),
+         (np.array([-0.8, 0.3, 0.0, -2.2, 0.0, 2.5, -1.5]), 0),
+         (HOME, 255)]
+SEGMENT_T, FPS = 2.0, 30
+
+
+def min_jerk(q_start, q_end, t, T):
+    s = np.clip(t / T, 0.0, 1.0)
+    return q_start + (q_end - q_start) * (10 * s**3 - 15 * s**4 + 6 * s**5)
+
+
+cam = mujoco.MjvCamera()
+cam.lookat[:] = [0.3, 0.0, 0.4]
+cam.distance, cam.azimuth, cam.elevation = 1.6, 140, -20
+
+frames = []
+with mujoco.Renderer(model, height=352, width=480) as renderer:  # multiples of 16 suit codecs
+    q_start = HOME
+    for q_goal, grip in POSES:
+        t0 = data.time
+        while data.time - t0 &lt; SEGMENT_T:
+            data.ctrl[:7] = min_jerk(q_start, q_goal, data.time - t0, SEGMENT_T)
+            data.ctrl[7] = grip
+            mujoco.mj_step(model, data)
+            if len(frames) &lt; data.time * FPS:          # grab a frame every 1/30 s
+                renderer.update_scene(data, camera=cam)
+                frames.append(renderer.render())
+        q_start = q_goal
+
+video = ROOT / "site" / "img" / "ch09" / "panda_poses.mp4"
+imageio.mimsave(video, frames, fps=FPS)
+strip = np.concatenate([frames[i][:, 80:400] for i in (0, 60, 120, 180)], axis=1)
+imageio.imwrite(ROOT / "site" / "img" / "ch09" / "panda_filmstrip.png", strip[::2, ::2])
+print(f"{len(frames)} frames, video {video.stat().st_size // 1024} KB")</code></pre>
+<pre class="output">241 frames, video 222 KB</pre>
+
+<figure><video src="../img/ch09/panda_poses.mp4" controls loop muted playsinline width="480"></video>
+<figcaption>The pose cycle rendered offscreen (8 s, 480×352).</figcaption></figure>
+
+<figure><img src="../img/ch09/panda_filmstrip.png" alt="Four frames of the Panda: home pose, reaching left, reaching left lower with gripper closed, reaching right" width="640">
+<figcaption>Frames 0, 60, 120 and 180 (t = 0, 2, 4, 6 s), cropped and halved in size.</figcaption></figure>
+
+<div class="callout tip"><div class="callout-title">Tip</div>
+<p>Video encoders work in 16×16 pixel blocks. A size like 480×360 makes <code>imageio</code> print a warning and
+silently resize to 480×368. Choose width and height divisible by 16 (480×352 here), and keep them within the model's
+offscreen buffer (640×480 by default, <a href="04-06-offscreen-renderer.html">lesson 4.6</a>).</p></div>
+
+<div class="callout ros2"><div class="callout-title">Looking ahead to ROS 2</div>
+<p>In ROS 2, sending a list of timed joint targets is exactly what a
+<code>joint_trajectory_controller</code> (part of ros2_control) does: you publish a
+<code>JointTrajectory</code> message with waypoints, and the controller interpolates between them at its own rate. The
+loop you just wrote is a miniature version of it. <a href="14-05-ros2-control.html">Lesson 14.5</a> connects the two.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>The UR5e's shoulder joints have kp = 2000 N·m/rad and must
+hold about 40 N·m against gravity in some pose. Roughly how much will the joint sag?</p>
+<details class="solution"><summary>Show Solution</summary><p>error ≈ τ<sub>g</sub>/kp = 40/2000 = 0.02 rad (about 1.1°).</p></details></div>
+<div class="question"><p><strong>Question #2</strong></p><p>What are s<sub>mj</sub>(0), s<sub>mj</sub>(0.5) and
+s<sub>mj</sub>(1) for the minimum-jerk blend 10s³ − 15s⁴ + 6s⁵?</p>
+<details class="solution"><summary>Show Solution</summary><p>0, 0.5 (10/8 − 15/16 + 6/32 = 1.25 − 0.9375 + 0.1875) and 1.
+The curve is symmetric: half the distance is covered at half the time.</p></details></div>
+<div class="question"><p><strong>Question #3</strong></p><p>What's wrong here, if the goal is to open the Panda's
+gripper fully?</p>
+<pre><code class="language-python">data.ctrl[7] = 0.04                       # fingers are 0.04 m when fully open</code></pre>
+<details class="solution"><summary>Show Solution</summary><p><code>actuator8</code>'s control is scaled to 0…255 (the
+real gripper's command range); 0.04 m corresponds to <code>ctrl = 255</code>. A command of 0.04 means a target opening of
+0.04 × 0.04/255 ≈ 6 µm per finger: the gripper <em>closes</em>. Use <code>data.ctrl[7] = 255</code>.</p></details></div>
+<div class="question"><p><strong>Question #4</strong></p><p>The arm is at <code>home</code> and you write a goal pose
+1 rad away into <code>ctrl[:7]</code> in a single step. Using kp = 4500 N·m/rad and the force limit, describe what
+happens.</p>
+<details class="solution"><summary>Show Solution</summary><p>The servo asks for 4500 N·m, the <code>forcerange</code>
+clamps it to 87 N·m, and the joint accelerates at full torque. When the author tried it on joint1, the servo stayed
+saturated for over 0.1 s and the joint reached 6.2 rad/s — roughly three times the real Panda's speed limit for that
+joint (the simulation model doesn't enforce speed limits). Thanks to the heavy damping (kv = 450) it doesn't overshoot,
+but on a real robot this would trigger a safety stop. Use a trajectory (e.g. minimum-jerk) instead.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

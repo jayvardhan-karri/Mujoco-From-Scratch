@@ -1,0 +1,436 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="7.4">
+<article class="lesson">
+
+<p>Real robots are built from parts made by different companies: a UR5e arm from Universal Robots, a 2F-85 gripper
+from Robotiq, a camera from someone else. Their MuJoCo models come as separate files too, each with its own
+assets, default classes, actuators and sensors. You want to <strong>bolt one model onto another</strong> without
+copy-pasting XML. That is what <code>attach</code> does, and it's the last core <code>MjSpec</code> skill.</p>
+
+<h2>The idea: a mounting point and a name prefix</h2>
+
+<p>Attaching needs two things:</p>
+<ol>
+<li><strong>Where</strong> the child goes in the parent: a <em>site</em> (<a href="02-12-sites-frames.html">lesson 2.12</a>),
+a <em>frame</em>, or a body. Robot models usually provide a site meant exactly for this — Menagerie's UR5e has one called
+<code>attachment_site</code> at its flange. The child's world body is placed at that site's position and orientation,
+so the child's own z-axis lines up with the site's z-axis.</li>
+<li>A <strong>prefix</strong>: a string glued in front of every name that comes from the child. Both models may well
+have a body called <code>base</code> or an actuator called <code>act</code>; with a prefix like <code>"gripper/"</code>
+they become <code>gripper/base</code> and <code>gripper/act</code>, and nothing clashes.</li>
+</ol>
+
+<h2>A first attachment with two home-made models</h2>
+
+<p>To see every detail, we use two small models built in code (lesson 7.2 style). They live in
+<code>examples/ch07/parts.py</code>: <code>make_arm()</code> returns a three-joint arm whose forearm ends in a site
+called <code>wrist</code>, and <code>make_gripper()</code> returns a palm with two sliding fingers, two actuators and a
+material.</p>
+
+<pre data-file="examples/ch07/parts.py"><code class="language-python">"""Two small self-made models used in lesson 7.4: an arm and a two-finger gripper."""
+import mujoco
+
+CAPSULE, BOX = mujoco.mjtGeom.mjGEOM_CAPSULE, mujoco.mjtGeom.mjGEOM_BOX
+
+
+def make_arm():
+    """A 3-joint arm with a site called 'wrist' at its tip (site z-axis points forward)."""
+    spec = mujoco.MjSpec()
+    spec.modelname = "arm"
+    base = spec.worldbody.add_body(name="base")
+    base.add_geom(type=mujoco.mjtGeom.mjGEOM_CYLINDER, size=[0.08, 0.25, 0], pos=[0, 0, 0.25])
+    shoulder = base.add_body(name="shoulder", pos=[0, 0, 0.5])
+    shoulder.add_joint(name="yaw", axis=[0, 0, 1])
+    shoulder.add_joint(name="pitch", axis=[0, 1, 0])
+    shoulder.add_geom(type=CAPSULE, fromto=[0, 0, 0, 0.4, 0, 0], size=[0.04, 0, 0], rgba=[0.3, 0.5, 0.8, 1])
+    forearm = shoulder.add_body(name="forearm", pos=[0.4, 0, 0])
+    forearm.add_joint(name="elbow", axis=[0, 1, 0])
+    forearm.add_geom(type=CAPSULE, fromto=[0, 0, 0, 0.35, 0, 0], size=[0.03, 0, 0], rgba=[0.3, 0.5, 0.8, 1])
+    forearm.add_site(name="wrist", pos=[0.35, 0, 0], euler=[0, 90, 0])
+    for joint in ["yaw", "pitch", "elbow"]:
+        act = spec.add_actuator(name=joint, target=joint, trntype=mujoco.mjtTrn.mjTRN_JOINT)
+        act.set_to_position(kp=100, dampratio=1)
+    return spec
+
+
+def make_gripper():
+    """A palm with two sliding fingers that point along the gripper's +z axis."""
+    spec = mujoco.MjSpec()
+    spec.modelname = "gripper"
+    spec.add_material(name="finger_mat", rgba=[0.9, 0.6, 0.1, 1])
+    palm = spec.worldbody.add_body(name="palm")
+    palm.add_geom(type=BOX, size=[0.03, 0.07, 0.015], pos=[0, 0, 0.015], rgba=[0.3, 0.3, 0.3, 1])
+    for side, y in [("left", 0.04), ("right", -0.04)]:
+        finger = palm.add_body(name=f"{side}_finger", pos=[0, y, 0.03])
+        finger.add_joint(name=f"{side}_slide", type=mujoco.mjtJoint.mjJNT_SLIDE,
+                         axis=[0, -1 if y &gt; 0 else 1, 0], range=[0, 0.03])
+        finger.add_geom(type=BOX, size=[0.012, 0.008, 0.04], pos=[0, 0, 0.04], material="finger_mat")
+        act = spec.add_actuator(name=f"{side}_close", target=f"{side}_slide",
+                                trntype=mujoco.mjtTrn.mjTRN_JOINT)
+        act.set_to_position(kp=200, dampratio=1)
+    palm.add_site(name="pinch", pos=[0, 0, 0.08])
+    return spec</code></pre>
+
+<p>Note the wrist site's orientation, <code>euler=[0, 90, 0]</code>: it turns the site's z-axis to point along the
+forearm. The gripper's fingers point along <em>its</em> +z axis, so after attaching they will point out of the
+forearm. Now the attachment itself:</p>
+
+<pre data-file="examples/ch07/attach_basic.py"><code class="language-python">"""Attach a gripper (one spec) to the wrist site of an arm (another spec)."""
+import mujoco
+from parts import make_arm, make_gripper
+from snapshot import snapshot, IMG_DIR
+
+arm = make_arm()
+gripper = make_gripper()
+print("arm bodies:    ", [b.name for b in arm.bodies])
+print("gripper bodies:", [b.name for b in gripper.bodies])
+
+wrist = arm.site("wrist")
+arm.attach(gripper, prefix="gripper/", site=wrist)   # &lt;- the whole lesson in one line
+
+model = arm.compile()
+names = lambda obj, n: [mujoco.mj_id2name(model, obj, i) for i in range(n)]
+print("bodies:   ", names(mujoco.mjtObj.mjOBJ_BODY, model.nbody))
+print("joints:   ", names(mujoco.mjtObj.mjOBJ_JOINT, model.njnt))
+print("actuators:", names(mujoco.mjtObj.mjOBJ_ACTUATOR, model.nu))
+print("materials:", names(mujoco.mjtObj.mjOBJ_MATERIAL, model.nmat))
+
+# Add a floor and a light, pose the arm, close the gripper a bit, take a picture
+arm.worldbody.add_geom(type=mujoco.mjtGeom.mjGEOM_PLANE, size=[1, 1, 0.1], rgba=[0.8, 0.85, 0.9, 1])
+arm.worldbody.add_light(pos=[0, 0, 2], dir=[0, 0, -1])
+model = arm.compile()
+data = mujoco.MjData(model)
+data.joint("pitch").qpos = 0.2
+data.joint("elbow").qpos = 0.5
+data.joint("gripper/left_slide").qpos = 0.015
+data.joint("gripper/right_slide").qpos = 0.015
+mujoco.mj_forward(model, data)
+print("pinch point:", data.site("gripper/pinch").xpos.round(3))
+snapshot(model, data, IMG_DIR / "ch07" / "attach_arm_gripper.png",
+         lookat=[0.35, 0, 0.35], distance=1.3, azimuth=135, elevation=-15)</code></pre>
+<pre class="output">arm bodies:     ['world', 'base', 'shoulder', 'forearm']
+gripper bodies: ['world', 'palm', 'left_finger', 'right_finger']
+bodies:    ['world', 'base', 'shoulder', 'forearm', 'gripper/palm', 'gripper/left_finger', 'gripper/right_finger']
+joints:    ['yaw', 'pitch', 'elbow', 'gripper/left_slide', 'gripper/right_slide']
+actuators: ['yaw', 'pitch', 'elbow', 'gripper/left_close', 'gripper/right_close']
+materials: ['gripper/finger_mat']
+pinch point: [0.721 0.    0.144]</pre>
+
+<figure><img src="../img/ch07/attach_arm_gripper.png" alt="A blue three-joint arm on a grey post with a dark palm and two orange fingers at its tip" width="640">
+<figcaption>The gripper spec attached to the arm's wrist site. Everything from the gripper now has the prefix "gripper/".</figcaption></figure>
+
+<p>One line, <code>arm.attach(gripper, prefix="gripper/", site=wrist)</code>, did all of this:</p>
+<ul>
+<li>The gripper's bodies (everything under its world body) became children of the body that holds the
+<code>wrist</code> site, positioned at the site.</li>
+<li>Every name from the gripper got the prefix: bodies, joints, sites, actuators, and also the material
+<code>finger_mat</code>. The prefix is just text — <code>"gripper/"</code> with a slash is a popular convention because
+it reads like a path, but <code>"gripper_"</code> works the same.</li>
+<li>The gripper's actuators, which point at the joints <code>left_slide</code> and <code>right_slide</code>, were moved
+too, and still point at the right (renamed) joints.</li>
+<li><code>arm.compile()</code> produced one model with 5 joints and 5 actuators. From now on it's just a model; your
+control code uses <code>data.joint("gripper/left_slide")</code> like any other name.</li>
+</ul>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div>
+<p><code>parent.attach(child, prefix=..., site=... or frame=...)</code> merges the <em>whole</em> child model — its
+kinematic tree plus everything that belongs to it: actuators, sensors, tendons, equality constraints, assets (meshes,
+materials, textures), default classes and keyframes — into the parent, renaming all of it with the prefix.</p></div>
+
+<h2>The rules: moving, copying and name clashes</h2>
+
+<p>Attaching has a few rules that surprise everyone once. This program triggers each of them:</p>
+
+<pre data-file="examples/ch07/attach_rules.py"><code class="language-python">"""The rules of attaching: prefixes, attaching twice, and what happens to the child."""
+import mujoco
+from parts import make_arm, make_gripper
+
+
+def try_it(label, action):
+    try:
+        action()
+        print(f"{label}: OK")
+    except ValueError as err:
+        print(f"{label}: {str(err).splitlines()[0]}")
+
+
+# 1. Without a prefix, attached names get a leading "/"
+arm = make_arm()
+arm.attach(make_gripper(), site=arm.site("wrist"))
+print("no prefix -&gt;", [body.name for body in arm.bodies][-3:])
+
+# 2. By default the child is MOVED into the parent, not copied ...
+arm = make_arm()
+gripper = make_gripper()
+arm.attach(gripper, prefix="left/", site=arm.site("wrist"))
+try_it("attach the same spec again", lambda: arm.attach(gripper, prefix="right/", site=arm.site("wrist")))
+try_it("compile the child alone", gripper.compile)
+
+# 3. ... unless the PARENT asks for copies
+arm = make_arm()
+arm.copy_during_attach = True
+gripper = make_gripper()
+arm.attach(gripper, prefix="a/", site=arm.site("wrist"))
+arm.attach(gripper, prefix="b/", site=arm.site("wrist"))   # two grippers, one wrist (silly but legal)
+try_it("compile parent with two copies", arm.compile)
+try_it("compile the child alone", gripper.compile)
+
+# 4. Two different children with the same prefix -&gt; name clash
+arm = make_arm()
+arm.attach(make_gripper(), prefix="g/", site=arm.site("wrist"))
+try_it("same prefix twice", lambda: arm.attach(make_gripper(), prefix="g/", site=arm.site("wrist")))</code></pre>
+<pre class="output">no prefix -&gt; ['/palm', '/left_finger', '/right_finger']
+attach the same spec again: Error: Child spec is already attached by reference; enable deep copy to attach a spec more than once.
+compile the child alone: Error: cannot compile child spec if attached by reference to a parent spec
+compile parent with two copies: OK
+compile the child alone: OK
+same prefix twice: Error: repeated name 'g/finger_mat' in material</pre>
+
+<ol>
+<li><strong>No prefix → names start with "/".</strong> If you leave <code>prefix</code> out, the attached names come out
+as <code>/palm</code>, <code>/left_finger</code>… They're legal but ugly, and attaching a second part without a prefix
+clashes immediately. Always pass a prefix. (An explicit empty prefix <code>prefix=""</code> keeps the original names,
+and MuJoCo warns that this "may prevent the model from being saved correctly".)</li>
+<li><strong>By default, attaching moves the child into the parent.</strong> The child spec is attached <em>by
+reference</em>: it becomes part of the parent. That's why you cannot attach the same <code>gripper</code> object a second
+time, and why the child can no longer compile on its own.</li>
+<li><strong>The parent can ask for copies</strong> with <code>parent.copy_during_attach = True</code>. Then each
+<code>attach</code> makes a deep copy, the child stays independent, and you can attach it as many times as you like (with
+different prefixes). This flag can only be set, not read.</li>
+<li><strong>The prefix is what keeps names unique.</strong> Two different gripper specs with the same prefix produce
+the same names, and the clash is reported right away — here on the material, the first element that collided.</li>
+</ol>
+
+<div class="callout best-practice"><div class="callout-title">Best practice</div>
+<p>Write a <em>function</em> that builds or loads a part (<code>make_gripper()</code>,
+<code>mujoco.MjSpec.from_file(...)</code>) and call it once per attachment, or set <code>copy_during_attach = True</code>
+on the parent when you attach the same spec several times. Give every attachment its own prefix.</p></div>
+
+<h2>Attaching to a frame: placing whole robots</h2>
+
+<p>A <strong>frame</strong> (<a href="02-12-sites-frames.html">lesson 2.12</a>) is a coordinate frame without a body —
+perfect for saying "put a robot here, turned this way". <code>body.add_frame(pos=..., euler=...)</code> creates one,
+and <code>parent.attach(child, prefix=..., frame=frame)</code> attaches to it. Here we build one arm-with-gripper robot,
+then place three copies of it in a world:</p>
+
+<pre data-file="examples/ch07/attach_frames.py"><code class="language-python">"""Place three copies of an arm+gripper robot in a world, using frames."""
+import mujoco
+from parts import make_arm, make_gripper
+from snapshot import snapshot, IMG_DIR
+
+# Build one robot: arm + gripper
+robot = make_arm()
+robot.attach(make_gripper(), prefix="gripper/", site=robot.site("wrist"))
+
+# A world with a floor and a light
+world = mujoco.MjSpec()
+world.worldbody.add_geom(type=mujoco.mjtGeom.mjGEOM_PLANE, size=[2, 2, 0.1], rgba=[0.8, 0.85, 0.9, 1])
+world.worldbody.add_light(pos=[0, 0, 3], dir=[0, 0, -1])
+
+world.copy_during_attach = True          # we attach the same robot spec three times
+for i in range(3):
+    frame = world.worldbody.add_frame(pos=[0, 0.8 * (i - 1), 0], euler=[0, 0, 30 * (i - 1)])
+    world.attach(robot, prefix=f"robot{i}/", frame=frame)
+
+model = world.compile()
+print("bodies:", model.nbody, " actuators:", model.nu)
+print([model.actuator(i).name for i in range(model.nu)][5:10])
+
+data = mujoco.MjData(model)
+for i in range(3):
+    data.joint(f"robot{i}/pitch").qpos = 0.3 * (i - 1)
+    data.joint(f"robot{i}/elbow").qpos = 0.4
+mujoco.mj_forward(model, data)
+snapshot(model, data, IMG_DIR / "ch07" / "attach_three_robots.png",
+         lookat=[0.4, 0, 0.3], distance=2.8, azimuth=200, elevation=-25)</code></pre>
+<pre class="output">bodies: 19  actuators: 15
+['robot1/yaw', 'robot1/pitch', 'robot1/elbow', 'robot1/gripper/left_close', 'robot1/gripper/right_close']</pre>
+
+<figure><img src="../img/ch07/attach_three_robots.png" alt="Three identical blue arms with grippers on a grey floor, each rotated differently" width="640">
+<figcaption>Three copies of the same robot spec, attached to three frames with prefixes robot0/, robot1/, robot2/.</figcaption></figure>
+
+<p>Prefixes nest: the gripper inside robot 1 is called <code>robot1/gripper/...</code>. Attachments are how you
+compose bigger and bigger systems out of smaller specs.</p>
+
+<p>Two more variants exist when you want only part of a model. <code>frame.attach_body(child_spec.body("palm"),
+prefix="g/")</code> and <code>site.attach_body(...)</code> attach a single body subtree (with the actuators, sensors and
+assets that belong to it) instead of a whole spec.</p>
+
+<h2>A real example: Robotiq 2F-85 on a UR5e</h2>
+
+<p>Now the same thing with two real models from MuJoCo Menagerie. A quick look into the files (always look before
+you attach!) shows that <code>universal_robots_ur5e/ur5e.xml</code> ends with
+<code>&lt;site name="attachment_site" pos="0 0.1 0" quat="-1 1 0 0"/&gt;</code> inside <code>wrist_3_link</code>, and that
+<code>robotiq_2f85/2f85.xml</code> has a root body <code>base_mount</code> whose +z axis points out of the gripper.
+The UR5e site was oriented by the Menagerie authors so that these line up.</p>
+
+<pre data-file="examples/ch07/attach_ur5e_robotiq.py"><code class="language-python">"""Menagerie: attach the Robotiq 2F-85 gripper to the UR5e arm's attachment site."""
+from pathlib import Path
+
+import mujoco
+from snapshot import snapshot, IMG_DIR
+
+MENAGERIE = Path(__file__).resolve().parents[2] / "third_party" / "mujoco_menagerie"
+
+arm = mujoco.MjSpec.from_file(str(MENAGERIE / "universal_robots_ur5e" / "scene.xml"))
+gripper = mujoco.MjSpec.from_file(str(MENAGERIE / "robotiq_2f85" / "2f85.xml"))
+
+site = arm.site("attachment_site")
+print("attachment site lives in body:", site.parent.name)
+arm.attach(gripper, prefix="gripper/", site=site)
+
+model = arm.compile()
+print("nbody", model.nbody, " nq", model.nq, " nu", model.nu, " nmesh", model.nmesh)
+print("actuators:", [model.actuator(i).name for i in range(model.nu)])
+print("keyframe 'home' qpos:", model.key("home").qpos)
+
+data = mujoco.MjData(model)
+mujoco.mj_resetDataKeyframe(model, data, model.key("home").id)
+data.ctrl[model.actuator("gripper/fingers_actuator").id] = 0   # 0 = open, 255 = closed
+mujoco.mj_forward(model, data)
+print("pinch site at:", data.site("gripper/pinch").xpos.round(3))
+snapshot(model, data, IMG_DIR / "ch07" / "ur5e_robotiq.png",
+         lookat=[-0.05, 0.25, 0.4], distance=1.3, azimuth=150, elevation=-15)</code></pre>
+<pre class="output">attachment site lives in body: wrist_3_link
+nbody 22  nq 14  nu 7  nmesh 28
+actuators: ['shoulder_pan', 'shoulder_lift', 'elbow', 'wrist_1', 'wrist_2', 'wrist_3', 'gripper/fingers_actuator']
+keyframe 'home' qpos: [-1.5708 -1.5708  1.5708 -1.5708 -1.5708  0.      0.      0.      0.
+  0.      0.      0.      0.      0.    ]
+pinch site at: [-0.134  0.492  0.332]
+WARNING: Attach conflict when attaching 'robotiq_2f85' to 'ur5e scene', policy is 'warning'
+impratio: parent has 1 (default), child has 10, keeping parent value
+cone: parent has 0 (default), child has 1, keeping parent value
+...</pre>
+
+<figure><img src="../img/ch07/ur5e_robotiq.png" alt="A Universal Robots UR5e arm in its home pose with a Robotiq two-finger gripper pointing down from its wrist" width="640">
+<figcaption>Menagerie's UR5e scene with the Robotiq 2F-85 attached at <code>attachment_site</code>, in the "home" keyframe.</figcaption></figure>
+
+<p>Look at what was merged:</p>
+<ul>
+<li><strong>Meshes and materials.</strong> The gripper's meshes were added as <code>gripper/pad</code>,
+<code>gripper/spring_link</code>… (28 meshes in total). The files are found even though the two models use different
+<code>meshdir</code> folders: asset paths are resolved relative to the file each spec came from.</li>
+<li><strong>Default classes</strong> were copied with the prefix too (the gripper's class <code>2f85</code> is now
+<code>gripper/2f85</code>), so the gripper's geoms keep their own settings and do not pick up the arm's defaults.</li>
+<li><strong>Tendons and equality constraints</strong> that make the gripper's linkage work came along (the tendon is now
+<code>gripper/split</code>), and so did its actuator, <code>gripper/fingers_actuator</code>.</li>
+<li><strong>Keyframes.</strong> The arm's <code>home</code> keyframe had 6 numbers; it now has 14, and the 8 new
+gripper joints were filled with zeros (their default positions).</li>
+<li><strong>A warning about options.</strong> Both files contain an <code>&lt;option&gt;</code> element and they disagree:
+the gripper wants <code>cone="elliptic"</code> and <code>impratio="10"</code>, the arm uses the defaults. A model can only
+have one set of global options, so MuJoCo keeps the parent's values and warns you. If the gripper's grasping
+behaviour depends on those settings, copy them into the parent yourself (<code>arm.option.cone =
+mujoco.mjtCone.mjCONE_ELLIPTIC</code>, <code>arm.option.impratio = 10</code>). The policy is set by
+<code>spec.compiler.conflict</code> (an <code>mujoco.mjtConflict</code> value; the default is to warn).</li>
+</ul>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p>The attached model doesn't know it's now carried by an arm. The arm's actuator gains were tuned for the arm alone;
+the gripper adds about 1.05 kg at the end, so position errors under gravity grow. For a quick test this doesn't matter;
+for good control you'll want gravity compensation (<a href="10-04-gravity-compensation.html">lesson 10.4</a>).</p></div>
+
+<div class="callout tip"><div class="callout-title">Tip</div>
+<p>Menagerie is also available as a pip package (<code>pip install mujoco-menagerie</code>, then
+<code>mujoco_menagerie.get("unitree_go2").spec()</code> gives an <code>MjSpec</code>). This course uses the cloned folder
+in <code>third_party/</code> so you can read the XML files directly.</p></div>
+
+<h2>Drone corner: a camera gimbal</h2>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>The same tool mounts payloads on a drone. Below, a small tilting camera gimbal (one hinge joint, a box, a camera and a
+position actuator) is built in code and attached under the nose of Menagerie's Skydio X2 through a frame. The drone gets
+50 g heavier, gains an actuator <code>cam/tilt</code>, and the picture is rendered from <code>cam/fpv</code> while the
+drone sits in its <code>hover</code> keyframe pose. Chapter 11 builds on this for FPV images
+(<a href="11-07-drone-sensors.html">lesson 11.7</a>).</p></div>
+
+<pre data-file="examples/ch07/attach_drone_camera.py"><code class="language-python">"""Drone corner: attach a home-made camera gimbal under the Skydio X2 from Menagerie."""
+from pathlib import Path
+
+import mujoco
+import numpy as np
+from PIL import Image
+from snapshot import IMG_DIR
+
+MENAGERIE = Path(__file__).resolve().parents[2] / "third_party" / "mujoco_menagerie"
+
+
+def make_gimbal():
+    spec = mujoco.MjSpec()
+    gimbal = spec.worldbody.add_body(name="gimbal")
+    gimbal.add_joint(name="tilt", axis=[0, 1, 0], range=[-10, 80], damping=0.01)
+    gimbal.add_geom(type=mujoco.mjtGeom.mjGEOM_BOX, size=[0.02, 0.025, 0.015], mass=0.05,
+                    rgba=[0.1, 0.1, 0.1, 1])
+    gimbal.add_camera(name="fpv", pos=[0.025, 0, 0], xyaxes=[0, -1, 0, 0, 0, 1], fovy=80)
+    act = spec.add_actuator(name="tilt", target="tilt", trntype=mujoco.mjtTrn.mjTRN_JOINT)
+    act.set_to_position(kp=0.5, dampratio=1)
+    return spec
+
+
+drone = mujoco.MjSpec.from_file(str(MENAGERIE / "skydio_x2" / "scene.xml"))
+mass_before = drone.compile().body("x2").subtreemass[0]
+mount = drone.body("x2").add_frame(pos=[0.12, 0, -0.03])      # under the nose
+drone.attach(make_gimbal(), prefix="cam/", frame=mount)
+drone.worldbody.add_geom(type=mujoco.mjtGeom.mjGEOM_BOX, pos=[2, 0, 0.5], size=[0.3, 0.3, 0.5],
+                         rgba=[0.8, 0.3, 0.2, 1])            # something to look at
+
+model = drone.compile()
+print(f"drone mass: {mass_before:.3f} -&gt; {model.body('x2').subtreemass[0]:.3f} kg")
+print("cameras:", [model.camera(i).name for i in range(model.ncam)])
+
+data = mujoco.MjData(model)
+mujoco.mj_resetDataKeyframe(model, data, model.key("hover").id)
+data.joint("cam/tilt").qpos = np.radians(15)                  # look slightly down
+mujoco.mj_forward(model, data)
+with mujoco.Renderer(model, height=240, width=320) as renderer:
+    renderer.update_scene(data, camera="cam/fpv")
+    Image.fromarray(renderer.render()).save(IMG_DIR / "ch07" / "drone_fpv.png")</code></pre>
+<pre class="output">drone mass: 1.325 -&gt; 1.375 kg
+cameras: ['track', 'cam/fpv']</pre>
+
+<figure><img src="../img/ch07/drone_fpv.png" alt="Low view over a blue checkered floor with a red box straight ahead" width="320">
+<figcaption>View from the attached gimbal camera, tilted 15° down.</figcaption></figure>
+
+<div class="callout ros2"><div class="callout-title">Looking ahead to ROS 2</div>
+<p>In the ROS world the same composition is usually done in URDF with <code>xacro</code> macros (an arm macro + a
+gripper macro + a fixed joint). When you bring such a robot into MuJoCo you can either convert the combined URDF
+(<a href="08-05-urdf.html">lesson 8.5</a>) or keep the parts as separate MJCF files and attach them in Python as shown
+here. <a href="14-04-urdf-mjcf.html">Lesson 14.4</a> discusses which description should be the "source of truth".</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>You attach the same gripper file to the left and right arm
+of a two-arm robot:</p>
+<pre><code class="language-python">gripper = mujoco.MjSpec.from_file("2f85.xml")
+robot.attach(gripper, prefix="left/", site=robot.site("left_flange"))
+robot.attach(gripper, prefix="right/", site=robot.site("right_flange"))</code></pre>
+<p>What happens, and give two ways to fix it.</p>
+<details class="solution"><summary>Show Solution</summary><p>The second <code>attach</code> raises
+<code>ValueError: Error: Child spec is already attached by reference; enable deep copy to attach a spec more than
+once.</code> Fix 1: load the file twice (<code>MjSpec.from_file</code> once per attachment). Fix 2: set
+<code>robot.copy_during_attach = True</code> before attaching.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>After attaching the Robotiq gripper with
+<code>prefix="gripper/"</code>, your code does <code>data.actuator("fingers_actuator").ctrl = 255</code> and crashes. Why?</p>
+<details class="solution"><summary>Show Solution</summary><p>The actuator was renamed to
+<code>gripper/fingers_actuator</code>. Named access with the old name raises a <code>KeyError</code>. Use the prefixed
+name.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>Where does the child go if you attach it to a site whose
+z-axis points straight down?</p>
+<details class="solution"><summary>Show Solution</summary><p>The child's world frame is placed at the site, so the
+child's +z axis points straight down. That's how grippers end up pointing out of a flange: the site defines the mounting
+pose.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

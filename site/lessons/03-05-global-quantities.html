@@ -1,0 +1,282 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="3.5">
+<article class="lesson">
+
+<p><code>qpos</code> tells you the joint angles, but that's rarely the question you actually have. You want to know
+<em>where is the tip of the arm?</em>, <em>how high is the drone?</em>, <em>which way is the gripper pointing?</em>
+Answering those means chaining all the joint transformations from the world down to the part you care about —
+<strong>forward kinematics</strong>. You never have to do that by hand: MuJoCo computes the world-frame position and
+orientation of every body, geom and site, and stores them in <code>data</code>. This lesson shows where to find them,
+how to read the rotation matrices, how to get velocities, and — importantly — when these numbers are up to date.</p>
+
+<h2>Positions and orientations of bodies</h2>
+
+<p>Every body has its own coordinate frame (lesson <a href="02-05-pos-orientation.html">2.5</a>). Its origin is the
+point given by the body's <code>pos</code>, and the joints of the body rotate about points expressed in this frame.
+After MuJoCo computes the kinematics, <code>data</code> contains, for every body <code>i</code>:</p>
+
+<table>
+<tr><th>Array</th><th>Shape</th><th>Meaning (all in world coordinates)</th></tr>
+<tr><td><code>data.xpos</code></td><td>(nbody, 3)</td><td>position of the body frame's origin</td></tr>
+<tr><td><code>data.xquat</code></td><td>(nbody, 4)</td><td>orientation of the body frame as a quaternion [w, x, y, z]</td></tr>
+<tr><td><code>data.xmat</code></td><td>(nbody, 9)</td><td>the same orientation as a 3×3 rotation matrix, flattened row by row</td></tr>
+<tr><td><code>data.xipos</code></td><td>(nbody, 3)</td><td>position of the body's centre of mass</td></tr>
+<tr><td><code>data.ximat</code>, <code>data.xiquat</code></td><td>(nbody, 9), (nbody, 4)</td><td>orientation of the body's principal inertia axes</td></tr>
+<tr><td><code>data.subtree_com</code></td><td>(nbody, 3)</td><td>centre of mass of the body <em>plus everything attached below it</em></td></tr>
+</table>
+
+<p>Geoms and sites have the same idea with a prefix: <code>data.geom_xpos</code>, <code>data.geom_xmat</code>,
+<code>data.site_xpos</code>, <code>data.site_xmat</code> (and <code>geom_xquat</code>, <code>site_xquat</code>). The
+leading <code>x</code> marks world-frame (global) quantities. The named accessors from the last lesson give you the same numbers: <code>data.body("lower").xpos</code>,
+<code>data.site("tip").xmat</code>.</p>
+
+<figure><img src="../img/ch03/frames.png" alt="The double pendulum with coloured axis arrows drawn at the shoulder and at the elbow; red is x, green is y, blue is z" width="480">
+<figcaption>The two body frames of the double pendulum (red = x, green = y, blue = z), drawn by MuJoCo's visualiser.
+The upper body's frame sits at the shoulder, the lower body's frame at the elbow. Each frame turns with its body.
+(Script: <code>examples/ch03/render_frames.py</code>.)</figcaption></figure>
+
+<p>Let's put the double pendulum's upper arm horizontal (shoulder at 90°, elbow straight) and read everything about the
+lower link:</p>
+
+<pre data-file="examples/ch03/world_frame.py"><code class="language-python">from pathlib import Path
+
+import mujoco
+import numpy as np
+
+np.set_printoptions(precision=3, suppress=True)     # shorter, tidier printing
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "double_pendulum.xml"))
+data = mujoco.MjData(model)
+
+data.qpos[:] = [np.pi / 2, 0.0]     # shoulder at 90 degrees, elbow straight
+mujoco.mj_forward(model, data)      # fill in all world-frame quantities
+
+lower = model.body("lower").id
+print("body frame origin  xpos :", data.xpos[lower])
+print("body orientation   xquat:", data.xquat[lower])
+print("rotation matrix    xmat :", data.xmat[lower])       # 9 numbers, row by row
+R = data.xmat[lower].reshape(3, 3)
+print("as 3x3:\n", R)
+print("body centre of mass xipos:", data.xipos[lower])
+
+rod = model.geom("lower_rod").id
+print("geom centre  geom_xpos:", data.geom_xpos[rod])
+print("tip site     site_xpos:", data.site_xpos[model.site("tip").id])
+
+# The columns of R are the body's own x, y, z axes written in world coordinates
+print("body z-axis in world:", R[:, 2])
+
+# A point given in the body's own frame -&gt; world frame:  p_world = xpos + R @ p_local
+print("tip computed by hand:", data.xpos[lower] + R @ np.array([0.0, 0.0, -0.5]))
+
+# Centre of mass of a body plus everything attached below it
+print("COM of both links (subtree_com of 'upper'):", data.subtree_com[model.body("upper").id])</code></pre>
+<pre class="output">body frame origin  xpos : [-0.5  0.   1.6]
+body orientation   xquat: [0.707 0.    0.707 0.   ]
+rotation matrix    xmat : [ 0.  0.  1.  0.  1.  0. -1.  0.  0.]
+as 3x3:
+ [[ 0.  0.  1.]
+ [ 0.  1.  0.]
+ [-1.  0.  0.]]
+body centre of mass xipos: [-0.75  0.    1.6 ]
+geom centre  geom_xpos: [-0.75  0.    1.6 ]
+tip site     site_xpos: [-1.   0.   1.6]
+body z-axis in world: [1. 0. 0.]
+tip computed by hand: [-1.   0.   1.6]
+COM of both links (subtree_com of 'upper'): [-0.5  0.   1.6]</pre>
+
+<p><code>np.set_printoptions(precision=3, suppress=True)</code> only changes how NumPy prints arrays (3 decimals, no
+scientific notation), not the values themselves. Now let's check every line against the geometry. The shoulder is at
+(0, 0, 1.6) and the upper rod is 0.5 m long; by the right-hand rule, a positive rotation about +y turns +z towards +x, so the
+hanging arm, which points along −z, swings towards −x. So:</p>
+
+<ul>
+<li><strong><code>xpos</code></strong> of the lower body is its frame origin, which is the elbow: (−0.5, 0, 1.6).</li>
+<li><strong><code>xquat</code></strong> = [0.707, 0, 0.707, 0] is a 90° rotation about y: cos(45°) and sin(45°)
+times the axis (0, 1, 0).</li>
+<li><strong><code>xmat</code></strong> holds 9 numbers. <code>.reshape(3, 3)</code> turns them into the rotation matrix
+<code>R</code>. The <em>columns</em> of <code>R</code> are the body's own x, y and z axes, written in world coordinates.
+The third column, (1, 0, 0), says the body's z axis now points along world +x; since the rod hangs along the body's −z,
+it points along world −x. That matches the picture.</li>
+<li><strong><code>xipos</code></strong>, the centre of mass, is in the middle of the lower rod: (−0.75, 0, 1.6). It is
+<em>not</em> the same as <code>xpos</code>: the body frame is at the joint, the mass is spread along the rod.</li>
+<li><strong><code>geom_xpos</code></strong> is the centre of the capsule geom, which here coincides with the centre of
+mass because the rod is the body's only geom.</li>
+<li><strong><code>site_xpos</code></strong> of <code>tip</code> is the end of the arm: (−1, 0, 1.6).</li>
+<li>Converting a point from the body frame to the world by hand — <code>xpos + R @ p_local</code> — gives the same
+tip position. (<code>@</code> is matrix multiplication; lesson <a href="01-04-vectors-matrices.html">1.4</a>.)</li>
+<li><strong><code>subtree_com</code></strong> of the upper body is the centre of mass of both links together:
+halfway between −0.25 and −0.75.</li>
+</ul>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p><code>data.xmat[i]</code> is a flat array of 9 numbers, not a 3×3 matrix. Doing <code>data.xmat[i] @ v</code> with a
+3-vector raises a shape error; forgetting the reshape in other expressions can silently give nonsense. Always write
+<code>data.xmat[i].reshape(3, 3)</code>. The reshape is a view, so it's cheap.</p></div>
+
+<div class="callout tip"><div class="callout-title">Tip</div>
+<p>When you want "the position of a point on the robot" — a fingertip, a camera mount, a propeller — put a
+<code>&lt;site&gt;</code> there in the XML (lesson <a href="02-12-sites-frames.html">2.12</a>) and read
+<code>data.site_xpos</code>. That's what sites are for: named points and frames whose world pose MuJoCo computes for
+free.</p></div>
+
+<h2>Velocities in the world: mj_objectVelocity</h2>
+
+<p>For speed, <code>data</code> has an array called <code>data.cvel</code> (one 6-number velocity per body), but it is
+expressed in a special "centre-of-mass-based" frame used internally by the dynamics, which makes its linear part hard to
+interpret. The friendly way is the function <code>mj_objectVelocity</code>:</p>
+
+<pre data-label="snippet"><code class="language-python">mujoco.mj_objectVelocity(model, data, objtype, objid, res, flg_local)</code></pre>
+
+<ul>
+<li><code>objtype</code> is an <code>mjtObj</code> (<code>mjOBJ_BODY</code>, <code>mjOBJ_GEOM</code>,
+<code>mjOBJ_SITE</code>, …) and <code>objid</code> the object's id.</li>
+<li><code>res</code> is a NumPy array of 6 numbers that the function <strong>fills in</strong> (many MuJoCo functions
+write their result into an array you provide, instead of returning it). The order is
+<strong>[angular (3), linear (3)]</strong> — rotation first!</li>
+<li><code>flg_local=0</code> expresses both vectors in world-frame axes; <code>flg_local=1</code> in the object's own
+axes. Either way, the linear velocity is the velocity of the object's own origin (for a site: of that point).</li>
+</ul>
+
+<pre data-file="examples/ch03/object_velocity.py"><code class="language-python">from pathlib import Path
+
+import mujoco
+import numpy as np
+
+np.set_printoptions(precision=3, suppress=True)
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "falling_box.xml"))
+data = mujoco.MjData(model)
+
+# Turn the box 90 degrees about z (quaternion [w x y z])
+data.qpos[3:7] = [np.cos(np.pi / 4), 0.0, 0.0, np.sin(np.pi / 4)]
+
+# Free joint velocity: [vx vy vz] in the world frame, then [wx wy wz] in the BODY frame
+data.qvel[:] = [1.0, 0.0, 2.0, 0.0, 0.0, 3.0]   # moving +x and up, spinning about z
+mujoco.mj_forward(model, data)
+
+box = model.body("box").id
+corner = model.site("corner").id
+vel = np.zeros(6)                                # output buffer: [wx wy wz vx vy vz]
+
+mujoco.mj_objectVelocity(model, data, mujoco.mjtObj.mjOBJ_BODY, box, vel, 0)
+print("box,    world frame: rot", vel[:3], " lin", vel[3:])
+
+mujoco.mj_objectVelocity(model, data, mujoco.mjtObj.mjOBJ_SITE, corner, vel, 0)
+print("corner, world frame: rot", vel[:3], " lin", vel[3:])
+
+mujoco.mj_objectVelocity(model, data, mujoco.mjtObj.mjOBJ_SITE, corner, vel, 1)
+print("corner, local frame: rot", vel[:3], " lin", vel[3:])</code></pre>
+<pre class="output">box,    world frame: rot [0. 0. 3.]  lin [1. 0. 2.]
+corner, world frame: rot [0. 0. 3.]  lin [ 0.7 -0.3  2. ]
+corner, local frame: rot [0. 0. 3.]  lin [-0.3 -0.7  2. ]</pre>
+
+<p>The box moves at (1, 0, 2) m/s and spins at 3 rad/s about z. Its <code>corner</code> site, however, is also being
+carried around by the spin, so its velocity is the box's velocity plus ω × r, where r is the vector from the box centre
+to the corner. With the box turned by 90°, r = (−0.1, 0.1, 0.1) in world coordinates, and ω × r = (−0.3, −0.3, 0),
+giving (0.7, −0.3, 2). In the corner's local frame (turned by 90° about z) the same velocity reads (−0.3, −0.7, 2). The
+angular velocity is the same for every point of a rigid body.</p>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p>MuJoCo's 6D vectors (velocities here, and forces in chapters 5 and 6) put the <strong>rotational part first</strong>:
+<code>[wx, wy, wz, vx, vy, vz]</code>. This is the opposite of the free joint's <code>qvel</code>, which starts with the
+linear velocity. Mixing them up is a common bug; always slice explicitly (<code>vel[:3]</code>, <code>vel[3:]</code>) and
+name the parts.</p></div>
+
+<h2>When are these numbers valid?</h2>
+
+<p>None of the world-frame quantities are stored state. They are <em>results</em>, computed from <code>qpos</code> (and
+<code>qvel</code> for velocities). They are only up to date if MuJoCo has computed them since <code>qpos</code> last
+changed. Three facts to remember:</p>
+
+<ol>
+<li>A brand-new <code>MjData</code> has <code>xpos</code>, <code>site_xpos</code>, etc. all equal to zero until the first
+computation.</li>
+<li><code>mujoco.mj_forward(model, data)</code> computes everything for the current state (the next lesson is about it),
+and <code>mujoco.mj_kinematics(model, data)</code> computes just the positions and orientations.</li>
+<li><code>mj_step</code> computes them at the <strong>start</strong> of the step, from the old <code>qpos</code>, and then
+moves <code>qpos</code> forward. So right after <code>mj_step</code>, <code>xpos</code> describes the world one timestep
+ago.</li>
+</ol>
+
+<p>The third point surprises everyone once. Here it is:</p>
+
+<pre data-file="examples/ch03/half_step_lag.py"><code class="language-python">from pathlib import Path
+
+import mujoco
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "falling_box.xml"))
+data = mujoco.MjData(model)
+box = model.body("box").id
+
+for _ in range(100):                     # 100 steps = 0.2 s of falling
+    mujoco.mj_step(model, data)
+
+print(f"after mj_step:    qpos z = {data.qpos[2]:.6f}   xpos z = {data.xpos[box, 2]:.6f}")
+
+mujoco.mj_kinematics(model, data)        # recompute positions from the current qpos
+print(f"after kinematics: qpos z = {data.qpos[2]:.6f}   xpos z = {data.xpos[box, 2]:.6f}")</code></pre>
+<pre class="output">after mj_step:    qpos z = 0.801838   xpos z = 0.805762
+after kinematics: qpos z = 0.801838   xpos z = 0.801838</pre>
+
+<p>After 100 steps the box's height according to <code>qpos</code> is 0.8018 m, but <code>xpos</code> still says
+0.8058 m: that's where the box was one step earlier (it falls about 4 mm per step at this speed). After
+<code>mj_kinematics</code> the two agree.</p>
+
+<p>Is this a problem? Usually not. One timestep is a tiny amount of time, and for logging, plotting or a controller that
+runs every step, the lag is consistent and harmless. It matters when you need positions and joint angles that
+<em>exactly</em> match — for example when you compare <code>qpos</code> to a site position, save a state, or test a
+kinematics function. Then call <code>mj_kinematics</code> (positions only) or <code>mj_forward</code> (everything) after
+the step.</p>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div>
+<p><code>qpos</code>/<code>qvel</code> are the <em>state</em>; <code>xpos</code>, <code>xmat</code>,
+<code>site_xpos</code>, sensor values and so on are <em>results computed from the state</em>. Results are only as fresh as
+the last <code>mj_forward</code>/<code>mj_kinematics</code>/<code>mj_step</code> — and <code>mj_step</code> computes them
+before it moves the state.</p></div>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>For a drone body, <code>R = data.xmat[drone_id].reshape(3, 3)</code> is its attitude. The third column,
+<code>R[:, 2]</code>, is the drone's "up" axis in the world — the direction in which the propellers push. Its z component,
+<code>R[2, 2]</code>, is the cosine of the tilt angle: 1 when level, 0 when on its side, negative when upside down. So
+<code>np.degrees(np.arccos(R[2, 2]))</code> is a one-line tilt measurement, and only the vertical part of the total
+thrust, <code>thrust * R[2, 2]</code>, holds the drone up. You'll use exactly this in the hover controller of lesson
+<a href="11-03-hover.html">11.3</a>.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>Which array would you read to find: (a) where a robot's
+end-effector site is; (b) the point about which a body's weight acts; (c) the direction a body's local x axis points in the
+world?</p>
+<details class="solution"><summary>Show Solution</summary><p>(a) <code>data.site_xpos[site_id]</code>; (b)
+<code>data.xipos[body_id]</code> (the centre of mass); (c) the first column of
+<code>data.xmat[body_id].reshape(3, 3)</code>, i.e. <code>R[:, 0]</code>.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>A body has <code>pos="0 0 1"</code> and a single sphere
+geom with <code>pos="0.2 0 0"</code>. With no joints moved, are <code>data.xpos</code> and <code>data.xipos</code> of that
+body equal?</p>
+<details class="solution"><summary>Show Solution</summary><p>No. <code>xpos</code> is the body frame origin (0, 0, 1),
+while the mass of the sphere is centred at (0.2, 0, 1), so <code>xipos</code> = (0.2, 0, 1). They are only equal when the
+centre of mass sits exactly at the body origin.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>What's wrong here?</p>
+<pre data-label="snippet"><code class="language-python">vel = np.zeros(6)
+mujoco.mj_objectVelocity(model, data, mujoco.mjtObj.mjOBJ_BODY, box, vel, 0)
+speed = np.linalg.norm(vel[:3])     # linear speed of the box</code></pre>
+<details class="solution"><summary>Show Solution</summary><p><code>vel[:3]</code> is the <em>angular</em> velocity —
+<code>mj_objectVelocity</code> returns [rotation, translation]. The linear speed is
+<code>np.linalg.norm(vel[3:])</code>.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

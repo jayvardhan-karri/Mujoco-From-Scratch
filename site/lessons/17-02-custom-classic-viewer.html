@@ -1,0 +1,992 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="17.2">
+<article class="lesson">
+
+<p>Lesson <a href="04-02-passive-viewer.html">4.2</a> listed the hooks of the passive viewer: hiding the side panels,
+a key callback, <code>set_texts</code>, <code>set_figures</code>, <code>set_images</code> and <code>user_scn</code>. In
+this lesson you use every one of them, one per section, to turn the classic viewer into a cockpit for the chapter-11
+quadrotor. At the end, one program combines them:</p>
+
+<figure><img src="../img/ch17/cockpit.jpg" alt="The classic MuJoCo viewer without its panels: on the left a column with the drone's forward camera and downward camera, top left a text box with time, altitude, speed, error and camera mode, in the middle the drone flying with a yellow trail, a faint white planned path and a blue velocity arrow, bottom right a plot of altitude against time" width="800">
+<figcaption><code>examples\ch17\drone_cockpit.py</code> after 13&nbsp;s: onboard cameras on the left, a HUD, a
+live altitude plot and 3D markers. Everything on this picture is built in the sections below.</figcaption></figure>
+
+<p>All scripts take <code>--seconds N</code> and close their window by themselves (default 20–30&nbsp;s), so you can run
+them without touching the mouse. The screenshots were taken from the real windows on the course laptop.</p>
+
+<h2>The test world: dronescene.py</h2>
+
+<p>Every script in this chapter starts from the same small module. It loads the chapter-11 quadrotor, adds four
+coloured pillars with <code>MjSpec</code> (lesson <a href="07-01-why-mjspec.html">7.1</a>), and flies the drone
+through a figure eight with the chapter-11 <code>FlightController</code>, so there is always something moving.</p>
+
+<pre data-file="examples/ch17/dronescene.py"><code class="language-python">"""dronescene.py - the chapter 17 test world and a hands-free autopilot.
+
+The chapter-11 quadrotor (examples/ch11/quadrotor.xml + quadlib.py) flies a
+"lazy eight" around four coloured pillars, so every viewer demo has something
+moving without anyone touching the keyboard. Import it with:
+    import dronescene as ds
+"""
+import sys
+import threading
+from pathlib import Path
+
+import mujoco
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+IMG = ROOT / "site" / "img" / "ch17"
+sys.path.insert(0, str(ROOT / "examples" / "ch11"))
+import quadlib as ql  # noqa: E402  (the chapter-11 drone toolbox)
+
+PILLARS = [((0.0, 2.6), (0.85, 0.3, 0.25, 1)), ((0.0, -2.6), (0.25, 0.5, 0.85, 1)),
+           ((4.6, 0.0), (0.95, 0.75, 0.2, 1)), ((-4.6, 0.0), (0.3, 0.75, 0.4, 1))]
+
+
+def load_world(path=ql.HERE / "quadrotor.xml"):
+    """quadrotor.xml + four pillars, reset to the hover keyframe."""
+    spec = mujoco.MjSpec.from_file(str(path))
+    for i, ((x, y), rgba) in enumerate(PILLARS):
+        spec.worldbody.add_geom(name=f"pillar{i}", type=mujoco.mjtGeom.mjGEOM_CYLINDER,
+                                pos=[x, y, 1.25], size=[0.2, 1.25, 0], rgba=rgba)
+    model = spec.compile()
+    data = mujoco.MjData(model)
+    mujoco.mj_resetDataKeyframe(model, data, model.key("hover").id)
+    mujoco.mj_forward(model, data)
+    return model, data
+
+
+def wait_for_viewer(timeout=5.0):
+    """Block until the passive viewer's own thread has finished closing its window.
+
+    Leaving the `with launch_passive(...)` block asks the window to close, but the
+    viewer thread needs a moment to tidy up. If Python exits during that moment the
+    process can crash on the way out (Windows exit code -1073741819).
+    """
+    for thread in threading.enumerate():
+        if thread.daemon and "_launch_internal" in thread.name:   # launch_passive's thread
+            thread.join(timeout)
+
+
+def eight(t, period=12.0):
+    """Reference on a figure eight: position, velocity, acceleration, yaw."""
+    w = 2 * np.pi / period
+    ramp = min(t / 3.0, 1.0)                       # ease in over the first 3 s
+    a = np.array([3.0, 1.5, 0.3]) * ramp
+    pos = np.array([a[0] * np.sin(w * t), a[1] * np.sin(2 * w * t), 1.5 + a[2] * np.sin(w * t)])
+    vel = np.array([a[0] * w * np.cos(w * t), 2 * a[1] * w * np.cos(2 * w * t),
+                    a[2] * w * np.cos(w * t)])
+    acc = np.array([-a[0] * w**2 * np.sin(w * t), -4 * a[1] * w**2 * np.sin(2 * w * t),
+                    -a[2] * w**2 * np.sin(w * t)])
+    yaw = np.arctan2(vel[1], vel[0])               # nose along the direction of travel
+    return pos, vel, acc, yaw
+
+
+class Autopilot:
+    """Flies the drone along eight() with the chapter-11 FlightController."""
+
+    def __init__(self, model, dt=0.004):
+        self.ctrl = ql.FlightController(model, dt=dt)
+        self.n_sub = round(dt / model.opt.timestep)   # physics steps per control step
+        self.offset = np.zeros(3)                      # shift the whole path (e.g. from keys)
+        self.target = np.zeros(3)
+        self._yaw = 0.0
+
+    def step(self, model, data):
+        """One control step (4 ms): compute rotor thrusts, then step the physics."""
+        pos, vel, acc, yaw = eight(data.time)
+        # unwrap the heading so it never jumps by 2 pi
+        self._yaw += (yaw - self._yaw + np.pi) % (2 * np.pi) - np.pi
+        pos = pos + self.offset
+        self.target = pos
+        data.ctrl[:] = self.ctrl.update(ql.read_state(data), pos, vel, acc, self._yaw)
+        mujoco.mj_step(model, data, self.n_sub)</code></pre>
+
+<p>Three details you will rely on later. <code>Autopilot.step</code> is one 4&nbsp;ms control step (two physics steps),
+like the loops of chapter 11. <code>pilot.target</code> is where the drone should be right now, and
+<code>pilot.offset</code> shifts the whole path. And <code>wait_for_viewer()</code> fixes a crash that the first
+section explains.</p>
+
+<h2>A clean window</h2>
+
+<pre data-file="examples/ch17/clean_viewer.py"><code class="language-python">"""A clean classic viewer: no side panels, chosen visual flags, a tracking camera.
+
+Run:  python clean_viewer.py [--seconds 20]   (the window closes by itself)
+"""
+import argparse
+import time
+
+import mujoco
+import mujoco.viewer
+
+import dronescene as ds
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--seconds", type=float, default=20.0, help="close the window after this long")
+args = parser.parse_args()
+
+model, data = ds.load_world()
+pilot = ds.Autopilot(model)
+model.vis.scale.framelength, model.vis.scale.framewidth = 0.8, 0.05   # slimmer axes
+
+with mujoco.viewer.launch_passive(model, data, show_left_ui=False, show_right_ui=False) as viewer:
+    with viewer.lock():                       # cam and opt are shared with the viewer thread
+        viewer.cam.type = mujoco.mjtCamera.mjCAMERA_TRACKING
+        viewer.cam.trackbodyid = model.body("quad").id
+        viewer.cam.distance, viewer.cam.elevation, viewer.cam.azimuth = 3.0, -20.0, -120.0
+        viewer.opt.sitegroup[5] = True                       # rotor, IMU and range sites
+        viewer.opt.frame = mujoco.mjtFrame.mjFRAME_BODY       # x/y/z axes of each body
+        viewer.opt.flags[mujoco.mjtVisFlag.mjVIS_RANGEFINDER] = True   # the yellow ray
+
+    start = time.time()
+    while viewer.is_running() and time.time() - start &lt; args.seconds:
+        tic = time.time()
+        pilot.step(model, data)              # 4 ms of flight (2 physics steps)
+        viewer.sync()
+        time.sleep(max(0.0, 0.004 - (time.time() - tic)))
+
+ds.wait_for_viewer()                         # let the window close fully before Python exits
+print(f"closed after {time.time() - start:.1f} s wall time, {data.time:.1f} s sim time")</code></pre>
+
+<pre class="output">closed after 10.1 s wall time, 8.6 s sim time</pre>
+
+<figure><img src="../img/ch17/clean_viewer.jpg" alt="The viewer window without side panels: the drone with small red, green and blue body axes, its yellow rangefinder ray pointing at the floor, and a blue pillar behind it" width="640">
+<figcaption>No panels, a tracking camera, the drone's body axes and the rangefinder ray.</figcaption></figure>
+
+<p><code>show_left_ui=False, show_right_ui=False</code> starts the window with both panels hidden; the user can still
+bring them back with <kbd>Tab</kbd> and <kbd>Shift</kbd>+<kbd>Tab</kbd>. Before the window opens, the script also
+shrinks the coordinate axes. Their size is a model setting, <code>model.vis.scale.framelength</code> and
+<code>framewidth</code>, measured in multiples of <code>model.stat.meansize</code> (lesson <a
+href="04-09-vis-options-markers.html">4.9</a>). With the pillars in the world the mean size is 0.29&nbsp;m, so the
+default axes are as long as the whole drone.</p>
+
+<p>Notice the printed times: 10&nbsp;s on the wall clock but only 8.6&nbsp;s of simulation. Opening the window
+takes about a second, and <code>sleep(0.004 - elapsed)</code> after every <code>sync()</code> wastes a little more each
+step. The section on pacing below fixes both.</p>
+
+<div class="callout warning"><div class="callout-title">Warning</div><p>Without the last line,
+<code>ds.wait_for_viewer()</code>, this script printed its result and then <em>crashed</em> on two runs out of three,
+with exit code <code>-1073741819</code> (0xC0000005, an access violation). Leaving the <code>with</code> block only
+<em>asks</em> the window to close; the viewer thread needs a moment to free its OpenGL resources, and if Python shuts
+down during that moment the process dies. Joining the viewer's thread (named
+<code>Thread-1 (_launch_internal)</code> in mujoco 4.1.0) before the script ends made six runs out of six exit
+cleanly. A <code>time.sleep(0.5)</code> after the block works too, but waiting for the thread is exact.</p></div>
+
+<h2>Visual flags for a drone: viewer.opt</h2>
+
+<p><code>viewer.opt</code> is the <code>MjvOption</code> of the window: the same struct the <code>scene_option</code>
+argument of the renderer takes, and the same check boxes as the right panel. The fields worth knowing for a drone:</p>
+
+<table>
+<tr><th>Setting</th><th>Effect on the quadrotor</th></tr>
+<tr><td><code>opt.sitegroup[5] = True</code></td><td>shows the rotor, IMU and range sites (quadrotor.xml puts
+sites in group 5, hidden by default)</td></tr>
+<tr><td><code>opt.geomgroup[1] = False</code></td><td>hides the propeller discs (geom group 1)</td></tr>
+<tr><td><code>opt.frame = mjtFrame.mjFRAME_BODY</code></td><td>x/y/z axes of every body; <code>mjFRAME_SITE</code>
+puts them on the sites</td></tr>
+<tr><td><code>opt.label = mjtLabel.mjLABEL_SITE</code></td><td>writes the site names next to them</td></tr>
+<tr><td><code>opt.flags[mjVIS_RANGEFINDER]</code></td><td>the yellow rangefinder ray (on by default)</td></tr>
+<tr><td><code>opt.flags[mjVIS_COM]</code>, <code>[mjVIS_INERTIA]</code></td><td>centre of mass and equivalent
+inertia box: quick check of a payload model</td></tr>
+<tr><td><code>opt.flags[mjVIS_CONTACTPOINT]</code>, <code>[mjVIS_CONTACTFORCE]</code></td><td>landing-gear contacts
+and their forces</td></tr>
+</table>
+
+<p>Rendering effects such as shadows, reflections and fog are not in <code>opt</code>: they are scene flags. For the
+window you set them in <code>viewer.user_scn.flags</code> (for example
+<code>viewer.user_scn.flags[mujoco.mjtRndFlag.mjRND_SHADOW] = 0</code>), and the next <code>sync()</code> copies
+them into the viewer's own scene. Lesson <a href="17-04-fog-haze-light.html">17.4</a> uses this for fog.</p>
+
+<div class="callout best-practice"><div class="callout-title">Best practice</div><p><code>viewer.cam</code>,
+<code>viewer.opt</code> and <code>viewer.perturb</code> are read by the viewer thread while it draws, so change them
+inside <code>with viewer.lock():</code>. <code>user_scn</code> is different: the docs say the viewer copies it only
+during <code>sync()</code>, which runs in your thread, so editing it between syncs needs no lock.</p></div>
+
+<h2>A key map</h2>
+
+<p>Lesson 4.2 bound three keys with <code>if</code> statements and global flags. With more keys, a dictionary from key
+code to action name is easier to read, and a queue keeps every press in order, even two presses between frames.</p>
+
+<pre data-file="examples/ch17/key_map.py"><code class="language-python">"""A key map for the passive viewer: the callback only queues actions, the loop runs them.
+
+Keys (click the window first):
+  Space       pause / resume          Up / Down   move the flight path up / down 0.25 m
+  Delete      reset to the hover keyframe
+Run:  python key_map.py [--seconds 30]
+"""
+import argparse
+import queue
+import threading
+import time
+
+import mujoco
+import mujoco.viewer
+
+import dronescene as ds
+
+# GLFW key code -&gt; action name. Only keys the viewer itself leaves alone.
+KEYMAP = {32: "pause", 265: "up", 264: "down", 261: "reset"}
+actions = queue.SimpleQueue()          # thread-safe: the viewer thread puts, we get
+
+
+def key_callback(keycode):             # runs on the VIEWER's thread
+    if keycode in KEYMAP:
+        actions.put(KEYMAP[keycode])
+        print(f"key {keycode} -&gt; {KEYMAP[keycode]!r} (thread: {threading.current_thread().name})")
+
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--seconds", type=float, default=30.0)
+args = parser.parse_args()
+
+model, data = ds.load_world()
+pilot = ds.Autopilot(model)
+paused = False
+print(f"main loop thread: {threading.current_thread().name}")
+
+with mujoco.viewer.launch_passive(model, data, key_callback=key_callback,
+                                  show_left_ui=False, show_right_ui=False) as viewer:
+    start = time.time()
+    while viewer.is_running() and time.time() - start &lt; args.seconds:
+        tic = time.time()
+        while not actions.empty():     # apply queued actions between physics steps
+            action = actions.get()
+            if action == "pause":
+                paused = not paused
+            elif action in ("up", "down"):
+                pilot.offset[2] += 0.25 if action == "up" else -0.25
+            elif action == "reset":
+                mujoco.mj_resetDataKeyframe(model, data, model.key("hover").id)
+                pilot = ds.Autopilot(model)            # fresh controller state too
+            print(f"  t = {data.time:5.2f} s  paused={paused}  offset z = {pilot.offset[2]:+.2f} m")
+        if not paused:
+            pilot.step(model, data)
+        viewer.sync()
+        time.sleep(max(0.0, 0.004 - (time.time() - tic)))
+ds.wait_for_viewer()</code></pre>
+
+<p>This run had keys pressed during it (<kbd>↑</kbd> twice, <kbd>Space</kbd> twice, then <kbd>Delete</kbd>):</p>
+
+<pre class="output">main loop thread: MainThread
+key 265 -&gt; 'up' (thread: Thread-1 (_launch_internal))
+  t =  2.26 s  paused=False  offset z = +0.25 m
+key 265 -&gt; 'up' (thread: Thread-1 (_launch_internal))
+  t =  3.11 s  paused=False  offset z = +0.50 m
+key 32 -&gt; 'pause' (thread: Thread-1 (_launch_internal))
+  t =  4.80 s  paused=True  offset z = +0.50 m
+key 32 -&gt; 'pause' (thread: Thread-1 (_launch_internal))
+  t =  4.80 s  paused=False  offset z = +0.50 m
+key 261 -&gt; 'reset' (thread: Thread-1 (_launch_internal))
+  t =  0.00 s  paused=False  offset z = +0.00 m</pre>
+
+<p>The output proves the point of the design. The main loop runs on <code>MainThread</code>, but
+<code>key_callback</code> runs on <code>Thread-1 (_launch_internal)</code>, the viewer's own thread. It can be
+called at any moment, including in the middle of <code>mj_step</code>. So the callback does nothing except
+<code>actions.put(...)</code>, and the loop applies each action <em>between</em> steps, where changing
+<code>data</code> is safe.</p>
+<ul>
+<li><code>queue.SimpleQueue</code> is a first-in, first-out queue that is safe to use from two threads: one thread
+<code>put</code>s, the other <code>get</code>s. A plain global flag would lose the second of two quick presses.</li>
+<li>The codes are GLFW key codes: <kbd>Space</kbd> = 32, <kbd>Delete</kbd> = 261, <kbd>→</kbd> 262,
+<kbd>←</kbd> 263, <kbd>↓</kbd> 264, <kbd>↑</kbd> 265, <kbd>Page Up</kbd> 266, <kbd>Page Down</kbd> 267,
+<kbd>Home</kbd> 268, <kbd>End</kbd> 269, <kbd>Insert</kbd> 260, digits and letters their ASCII code.</li>
+<li>Pick keys the viewer does not use itself, because it still handles its own shortcuts: arrows,
+<kbd>Insert</kbd>/<kbd>Delete</kbd>/<kbd>Home</kbd>/<kbd>End</kbd>/<kbd>Page Up</kbd>/<kbd>Page Down</kbd> and the
+digits 6–9 are free; most letters toggle a visual flag (lesson 4.2).</li>
+</ul>
+
+<h2>A camera driven from code every frame</h2>
+
+<p>Lesson <a href="04-05-viewer-camera-code.html">4.5</a> set the viewer camera once, or moved it in a simple orbit. A
+drone needs several views you can switch between: a director's camera that follows smoothly, the viewer's tracking
+mode, and the cameras built into <code>quadrotor.xml</code>.</p>
+
+<pre data-file="examples/ch17/camera_modes.py"><code class="language-python">"""Drive the viewer camera from code: a smooth free orbit, tracking, and two XML cameras.
+
+The mode changes by itself every 4 s; keys 6 / 7 / 8 / 9 pick one and stop the cycling.
+Run:  python camera_modes.py [--seconds 24]
+"""
+import argparse
+import time
+
+import mujoco
+import mujoco.viewer
+import numpy as np
+
+import dronescene as ds
+
+MODES = ["orbit", "tracking", "fpv", "chase"]
+KEY_TO_MODE = {54: "orbit", 55: "tracking", 56: "fpv", 57: "chase"}   # keys 6 7 8 9
+choice = {"mode": None}                    # set by the key callback, read by the loop
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--seconds", type=float, default=24.0)
+args = parser.parse_args()
+
+model, data = ds.load_world()
+pilot = ds.Autopilot(model)
+quad = model.body("quad").id
+
+
+def place_camera(cam, mode, t):
+    """Write one frame's camera settings. Call with the viewer lock held."""
+    if mode == "orbit":                    # free camera, every number chosen by us
+        cam.type = mujoco.mjtCamera.mjCAMERA_FREE
+        cam.lookat[:] = 0.9 * cam.lookat + 0.1 * data.xpos[quad]   # smooth follow
+        cam.distance, cam.elevation, cam.azimuth = 6.0, -25.0, 15.0 * t   # 15 deg/s
+    elif mode == "tracking":               # the viewer keeps the drone centred
+        cam.type = mujoco.mjtCamera.mjCAMERA_TRACKING
+        cam.trackbodyid = quad
+    else:                                  # a camera defined in quadrotor.xml
+        cam.type = mujoco.mjtCamera.mjCAMERA_FIXED
+        cam.fixedcamid = model.camera(mode).id
+
+
+with mujoco.viewer.launch_passive(model, data, show_left_ui=False, show_right_ui=False,
+                                  key_callback=lambda k: choice.update(mode=KEY_TO_MODE.get(k, choice["mode"]))
+                                  ) as viewer:
+    viewer.cam.lookat[:] = data.xpos[quad]
+    start, last = time.time(), None
+    while viewer.is_running() and time.time() - start &lt; args.seconds:
+        tic = time.time()
+        pilot.step(model, data)
+        mode = choice["mode"] or MODES[int(data.time // 4) % len(MODES)]
+        if mode != last:
+            print(f"t = {data.time:5.2f} s  camera -&gt; {mode}")
+            last = mode
+        with viewer.lock():
+            place_camera(viewer.cam, mode, data.time)
+        viewer.sync()
+        time.sleep(max(0.0, 0.004 - (time.time() - tic)))
+ds.wait_for_viewer()
+print("final camera:", mujoco.mjtCamera(viewer.cam.type).name, np.round(viewer.cam.lookat, 2))</code></pre>
+
+<pre class="output">t =  0.00 s  camera -&gt; orbit
+t =  4.00 s  camera -&gt; tracking
+t =  8.00 s  camera -&gt; fpv
+t = 12.00 s  camera -&gt; chase
+t = 14.15 s  camera -&gt; tracking
+final camera: mjCAMERA_TRACKING [ 1.22 -1.11  1.61]</pre>
+
+<figure><img src="../img/ch17/camera_modes.jpg" alt="Four screenshots of the viewer: an orbiting free camera above the drone and pillars, the tracking view, the first-person view showing the floor and a pillar, and a chase view from behind the drone" width="800">
+<figcaption>The four modes in the real window (wall times 3.5, 8, 12.5 and 16.5&nbsp;s).</figcaption></figure>
+
+<p>The last line of the output comes from the key <kbd>7</kbd>, pressed at 14.15&nbsp;s of simulation: from then on
+<code>choice["mode"]</code> is set and the automatic cycling stops. Notes on the four modes:</p>
+<ul>
+<li><strong>orbit</strong> is <code>mjCAMERA_FREE</code> with every number set by the script, every frame.
+<code>lookat</code> moves 10&nbsp;% of the way to the drone each frame, a simple low-pass filter, so the camera glides
+instead of jerking with every small motion of the drone.</li>
+<li><strong>tracking</strong> is <code>mjCAMERA_TRACKING</code> with <code>trackbodyid</code>: the viewer moves
+<code>lookat</code> with the body and keeps your distance and angles, so you can still zoom and rotate with the
+mouse.</li>
+<li><strong>fpv</strong> and <strong>chase</strong> are <code>mjCAMERA_FIXED</code> with <code>fixedcamid</code>,
+cameras from the XML (lesson <a href="04-04-xml-cameras.html">4.4</a>). The chase camera has
+<code>mode="trackcom"</code> in the XML, so it follows the drone by itself.</li>
+</ul>
+<p>The viewer also has its own camera keys: <kbd>[</kbd> and <kbd>]</kbd> cycle through the model cameras and
+<kbd>Esc</kbd> returns to the free camera. In this script they last only one frame, because the loop writes the camera
+again every frame. That is the trade-off of driving the camera from code: in orbit mode the mouse does nothing
+either.</p>
+
+<h2>Markers and a trail: user_scn</h2>
+
+<p>Lesson 4.9 drew a growing trail of dots. For a flying drone you usually want more, and you want it to stay cheap
+for minutes of flight: the planned path, a trail of the last few seconds that fades out, the current target, the
+velocity, and the four rotor thrusts.</p>
+
+<pre data-file="examples/ch17/markers_trail.py"><code class="language-python">"""Live markers in the passive viewer via user_scn: planned path, trail, target, velocity, thrust.
+
+Run:  python markers_trail.py [--seconds 25]
+"""
+import argparse
+import collections
+import time
+
+import mujoco
+import mujoco.viewer
+import numpy as np
+
+import dronescene as ds
+
+GEOM = mujoco.mjtGeom
+
+
+def add_sphere(scn, pos, radius, rgba):
+    g = scn.geoms[scn.ngeom]
+    mujoco.mjv_initGeom(g, GEOM.mjGEOM_SPHERE, [radius, 0, 0], pos, np.eye(3).flatten(), rgba)
+    scn.ngeom += 1
+
+
+def add_link(scn, a, b, width, rgba, kind=GEOM.mjGEOM_LINE):
+    """A line (width in pixels) or an arrow/capsule (width in metres) from a to b."""
+    g = scn.geoms[scn.ngeom]
+    mujoco.mjv_initGeom(g, kind, np.zeros(3), np.zeros(3), np.zeros(9), rgba)
+    mujoco.mjv_connector(g, kind, width, a, b)
+    scn.ngeom += 1
+
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--seconds", type=float, default=25.0)
+args = parser.parse_args()
+
+model, data = ds.load_world()
+pilot = ds.Autopilot(model)
+quad = model.body("quad").id
+rotors = [model.site(f"rotor{i}").id for i in range(1, 5)]
+plan = [ds.eight(t)[0] for t in np.linspace(3, 15, 121)]       # one full lap, computed once
+trail = collections.deque(maxlen=120)                            # the last ~6 s at ~20 Hz
+
+with mujoco.viewer.launch_passive(model, data, show_left_ui=False, show_right_ui=False) as viewer:
+    with viewer.lock():
+        viewer.cam.distance, viewer.cam.elevation, viewer.cam.lookat[:] = 9.0, -45.0, [0, 0, 1]
+    start = time.time()
+    while viewer.is_running() and time.time() - start &lt; args.seconds:
+        tic = time.time()
+        pilot.step(model, data)
+        if round(data.time / 0.004) % 12 == 0:                   # every 0.048 s
+            trail.append(data.xpos[quad].copy())
+
+        scn = viewer.user_scn
+        scn.ngeom = 0                                            # redraw everything each frame
+        for a, b in zip(plan[:-1], plan[1:]):
+            add_link(scn, a, b, 2, [1, 1, 1, 0.35])              # planned path: faint white
+        for i, (a, b) in enumerate(zip(list(trail)[:-1], list(trail)[1:])):
+            add_link(scn, a, b, 4, [1, 0.8, 0.1, (i + 1) / len(trail)])   # trail fades out
+        add_sphere(scn, pilot.target, 0.06, [0.2, 1, 0.3, 0.5])  # where it should be now
+        pos, vel = data.xpos[quad], data.sensor("linvel").data   # world-frame velocity
+        add_link(scn, pos, pos + 0.5 * vel, 0.012, [0.2, 0.6, 1, 1], GEOM.mjGEOM_ARROW)
+        z_axis = data.xmat[quad].reshape(3, 3)[:, 2]
+        for site, thrust in zip(rotors, data.actuator_force):
+            p = data.site_xpos[site]
+            add_link(scn, p, p + 0.04 * thrust * z_axis, 0.006, [1, 0.3, 0.2, 1], GEOM.mjGEOM_ARROW)
+        viewer.sync()
+        time.sleep(max(0.0, 0.004 - (time.time() - tic)))
+ds.wait_for_viewer()
+print(f"drew {scn.ngeom} marker geoms per frame (capacity {scn.maxgeom})")</code></pre>
+
+<pre class="output">drew 245 marker geoms per frame (capacity 100000)</pre>
+
+<figure><img src="../img/ch17/markers_trail.jpg" alt="Top-down view of the figure-eight course: a faint white figure eight, a yellow trail behind the drone covering about half of it, the four pillars" width="720">
+<figcaption>The planned lap in faint white, the last 6&nbsp;s in yellow (older segments more transparent). The faint
+copies below the lines are their reflections in the floor.</figcaption></figure>
+
+<p>The pattern is <strong>clear and redraw</strong>: <code>scn.ngeom = 0</code>, then add every marker again, every
+frame. That costs 245 geoms per frame here, far below the capacity of 100,000, and it means the trail can be a
+<code>collections.deque(maxlen=120)</code>: appending to a full deque drops the oldest point, so memory and drawing
+time stay constant however long you fly.</p>
+<ul>
+<li><code>mjv_connector</code> turns one geom into a line, arrow or capsule from <code>a</code> to <code>b</code>.
+For <code>mjGEOM_LINE</code> the width is in <em>pixels</em>; for <code>mjGEOM_ARROW</code> and capsules it is in
+<em>metres</em>. Mixing them up gives lines you cannot see or arrows thicker than the drone.</li>
+<li>The thrust arrows use <code>data.actuator_force</code> (newtons per rotor) times 4&nbsp;cm/N along the body z
+axis, the third column of <code>data.xmat</code>.</li>
+<li>The trail's alpha goes from almost 0 for the oldest segment to 1 for the newest: transparency is the cheapest way to
+show "how long ago".</li>
+</ul>
+
+<h2>A HUD with set_texts</h2>
+
+<p><code>set_texts</code> takes one tuple or a list of tuples <code>(font, grid position, left text, right text)</code>.
+Each tuple becomes one box with two columns; <code>\n</code> starts a new line in both columns, so a column of names on
+the left and values on the right lines up by itself.</p>
+
+<pre data-file="examples/ch17/hud_plot.py"><code class="language-python">"""A heads-up display (set_texts) and a live altitude plot (set_figures) in the passive viewer.
+
+Run:  python hud_plot.py [--seconds 25]
+"""
+import argparse
+import time
+
+import mujoco
+import mujoco.viewer
+import numpy as np
+
+import dronescene as ds
+
+FONT, GRID = mujoco.mjtFontScale, mujoco.mjtGridPos
+N = 250                                        # points kept in the plot (10 s at 25 Hz)
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--seconds", type=float, default=25.0)
+args = parser.parse_args()
+
+model, data = ds.load_world()
+pilot = ds.Autopilot(model)
+
+fig = mujoco.MjvFigure()
+mujoco.mjv_defaultFigure(fig)
+fig.title = "altitude [m]"
+fig.xlabel = "time [s]"
+fig.linename[0], fig.linename[1] = "drone", "target"
+fig.figurergba[:] = [0.05, 0.05, 0.08, 0.6]   # translucent dark background
+fig.range[1] = [1.0, 2.0]                     # y axis; flg_extend lets it grow if needed
+fig.yformat = "%.1f"
+history = []                                  # (t, z, z_target)
+
+with mujoco.viewer.launch_passive(model, data, show_left_ui=False, show_right_ui=False) as viewer:
+    start = time.time()
+    while viewer.is_running() and time.time() - start &lt; args.seconds:
+        tic = time.time()
+        pilot.step(model, data)
+        step = round(data.time / 0.004)
+        if step % 10 == 0:                     # 25 Hz is plenty for overlays
+            s = ds.ql.read_state(data)
+            err = np.linalg.norm(s["pos"] - pilot.target)
+            history = (history + [(data.time, s["pos"][2], pilot.target[2])])[-N:]
+            texts = [
+                (FONT.mjFONTSCALE_150, GRID.mjGRID_TOPLEFT, "time\naltitude\nspeed\nerror",
+                 f"{data.time:.1f} s\n{s['pos'][2]:.2f} m\n{np.linalg.norm(s['vel']):.2f} m/s\n"
+                 f"{100 * err:.1f} cm"),
+                (FONT.mjFONTSCALE_100, GRID.mjGRID_BOTTOMLEFT, "autopilot: figure eight", None),
+            ]
+            if err &gt; 0.10:                     # an extra box only while it matters
+                texts.append((FONT.mjFONTSCALE_200, GRID.mjGRID_TOP, "OFF TRACK", None))
+            viewer.set_texts(texts)
+            t, z, zt = np.array(history).T
+            for line, y in enumerate([z, zt]):
+                fig.linepnt[line] = len(t)
+                fig.linedata[line][0:2 * len(t):2] = t      # x values
+                fig.linedata[line][1:2 * len(t):2] = y      # y values
+            fig.range[0] = [t[0], t[0] + N * 0.04]          # scrolling x axis
+            vp = viewer.viewport                            # window size (None when headless)
+            width = vp.width if vp is not None else 1200
+            viewer.set_figures((mujoco.MjrRect(width - 650, 10, 640, 420), fig))
+        viewer.sync()
+        time.sleep(max(0.0, 0.004 - (time.time() - tic)))
+ds.wait_for_viewer()
+print(f"plotted {fig.linepnt[0]} points, last altitude {history[-1][1]:.3f} m")</code></pre>
+
+<pre class="output">plotted 250 points, last altitude 1.640 m</pre>
+
+<figure><img src="../img/ch17/hud_plot.jpg" alt="The viewer with a text box top left showing time 10.6 s, altitude, speed and error, a small caption bottom left, and a translucent plot of altitude against time at the bottom right" width="640">
+<figcaption>HUD top left, a caption bottom left and the live altitude plot bottom right. A third box, OFF TRACK, appears
+only while the tracking error is above 10&nbsp;cm (during the first seconds of the flight).</figcaption></figure>
+
+<ul>
+<li><strong>Fonts</strong>: <code>mjtFontScale.mjFONTSCALE_50</code>, <code>_100</code>, <code>_150</code> (the
+default when you pass <code>None</code>), <code>_200</code>, <code>_250</code>, <code>_300</code>.</li>
+<li><strong>Positions</strong>: <code>mjtGridPos.mjGRID_TOPLEFT</code> (default), <code>TOPRIGHT</code>,
+<code>BOTTOMLEFT</code>, <code>BOTTOMRIGHT</code>, <code>TOP</code>, <code>BOTTOM</code>, <code>LEFT</code>,
+<code>RIGHT</code>.</li>
+<li>Each call <em>replaces</em> all text boxes; <code>clear_texts()</code> removes them.</li>
+<li>Overlays are updated every tenth control step (25&nbsp;Hz). Your eyes cannot read faster, and formatting strings
+250 times a second costs time you would rather give to physics.</li>
+</ul>
+
+<div class="callout warning"><div class="callout-title">Warning</div><p>A tuple whose texts are both empty still draws
+an empty dark box. The first version of this script passed
+<code>(None, mjGRID_TOPRIGHT, "WARNING" if err &gt; 0.1 else None, None)</code> and left a small black rectangle in the
+corner the whole time. To hide a box, leave its tuple out of the list.</p></div>
+
+<h2>A live plot with set_figures</h2>
+
+<p>The plot in the same script is an <code>MjvFigure</code>: MuJoCo's own line-plot struct, the one the viewer uses for
+its profiler and sensor plots. It holds up to 100 lines of up to 1,001 points each, stored interleaved as
+<code>x0, y0, x1, y1, …</code> in <code>linedata[line]</code>, with the number of points in
+<code>linepnt[line]</code>. Set it up once:</p>
+
+<pre data-label="snippet from hud_plot.py"><code class="language-python">fig = mujoco.MjvFigure()
+mujoco.mjv_defaultFigure(fig)
+fig.title = "altitude [m]"
+fig.xlabel = "time [s]"
+fig.linename[0], fig.linename[1] = "drone", "target"
+fig.figurergba[:] = [0.05, 0.05, 0.08, 0.6]   # translucent dark background
+fig.range[1] = [1.0, 2.0]                     # y axis; flg_extend lets it grow if needed
+fig.yformat = "%.1f"</code></pre>
+
+<p>and refill it at 25&nbsp;Hz:</p>
+
+<pre data-label="snippet from hud_plot.py"><code class="language-python">            t, z, zt = np.array(history).T
+            for line, y in enumerate([z, zt]):
+                fig.linepnt[line] = len(t)
+                fig.linedata[line][0:2 * len(t):2] = t      # x values
+                fig.linedata[line][1:2 * len(t):2] = y      # y values
+            fig.range[0] = [t[0], t[0] + N * 0.04]          # scrolling x axis
+            vp = viewer.viewport                            # window size (None when headless)
+            width = vp.width if vp is not None else 1200
+            viewer.set_figures((mujoco.MjrRect(width - 650, 10, 640, 420), fig))</code></pre>
+
+<ul>
+<li><code>mjv_defaultFigure</code> fills in sensible colours and formats; set only what you need.
+<code>fig.range[0]</code> is the x range and <code>fig.range[1]</code> the y range; with <code>flg_extend</code> (on
+by default) the y range grows when data leaves it.</li>
+<li><code>linename</code> entries appear as the legend (red "drone", green "target" in the picture).</li>
+<li><code>MjrRect(left, bottom, width, height)</code> is in window <strong>pixels</strong> with the origin at the
+<strong>bottom</strong>-left, as in OpenGL. <code>viewer.viewport</code> is the rectangle of the 3D view (an
+<code>MjrRect</code>), so <code>vp.width - 650</code> keeps the plot 10&nbsp;px from the right edge on any window size.
+On a high-DPI screen the window is bigger in pixels than it looks (1920×1200 on the course laptop at 150&nbsp;%
+scaling), so a plot of 410×260 px came out tiny and was enlarged to 640×420.</li>
+</ul>
+
+<h2>Picture-in-picture: the onboard camera</h2>
+
+<p><code>set_images</code> takes <code>(MjrRect, image)</code> pairs, where the image is an RGB <code>uint8</code> array
+whose height and width match the rectangle exactly (otherwise it raises <code>ValueError: Image shape … does not match
+target shape …</code>). It puts a small FPV picture in a corner of the 3D view, with one catch on mujoco 4.1.0 that
+costs an afternoon if you don't know it:</p>
+
+<figure><img src="../img/ch17/inset_rule.jpg" alt="Two crops of the viewer's top-left corner with panels hidden: on the left only the floor is visible although a red test image was sent with set_images; on the right the red image with its green square is shown, because a text box was also set" width="640">
+<figcaption>The same red test image sent with <code>set_images</code>, both side panels hidden. Left: nothing else
+overlaid, and the image is invisible. Right: one <code>set_texts</code> box added, and the image appears.</figcaption></figure>
+
+<p>I tested this in real windows, one variable at a time. The corner (top left, top right, centre), the size
+(160×90 or 480×270), whether <code>set_images</code> is called before every <code>sync()</code> or every tenth, and
+whether the picture is a NumPy test pattern or a live <code>Renderer</code> image made <strong>no difference</strong>.
+What decides it is whether the viewer draws any other 2D overlay in that frame: a text box from
+<code>set_texts</code>, a figure from <code>set_figures</code>, or a visible side panel. With one of them, the inset is
+drawn on top of everything. With none, the 3D scene covers it wherever it draws something: floor, geoms or skybox (an
+earlier test without a skybox showed the picture only through the empty black background). This looks like a
+depth-test setting that the 2D overlay code switches off and nothing else does, not intended behaviour. The simplest
+reliable fix is to give the inset a caption:</p>
+
+<pre data-file="examples/ch17/pip_camera.py"><code class="language-python">"""Picture-in-picture: the drone's onboard FPV camera, rendered offscreen, in a corner of the window.
+
+In mujoco 4.1 a set_images() picture over the 3D view is only visible in frames that also draw
+a text box, a figure or a side panel (lesson 17.2), so the inset gets a caption with set_texts().
+Run:  python pip_camera.py [--seconds 25]
+"""
+import argparse
+import time
+
+import mujoco
+import mujoco.viewer
+import numpy as np
+
+import dronescene as ds
+
+H, W = 270, 480                                  # inset size in window pixels
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--seconds", type=float, default=25.0)
+args = parser.parse_args()
+
+model, data = ds.load_world()
+pilot = ds.Autopilot(model)
+no_props = mujoco.MjvOption()
+no_props.geomgroup[1] = False                    # hide our own propellers in the FPV view
+render_ms = []
+
+with mujoco.Renderer(model, height=H, width=W) as fpv, \
+        mujoco.viewer.launch_passive(model, data, show_left_ui=False, show_right_ui=False) as viewer:
+    with viewer.lock():
+        viewer.cam.type = mujoco.mjtCamera.mjCAMERA_TRACKING
+        viewer.cam.trackbodyid = model.body("quad").id
+        viewer.cam.distance, viewer.cam.elevation = 5.0, -25.0
+    # Without at least one text box (or figure, or panel) the inset would be hidden by the scene.
+    viewer.set_texts((None, mujoco.mjtGridPos.mjGRID_TOPLEFT, "inset", "onboard FPV camera"))
+    start = time.time()
+    while viewer.is_running() and time.time() - start &lt; args.seconds:
+        tic = time.time()
+        pilot.step(model, data)
+        if round(data.time / 0.004) % 10 == 0:   # refresh the inset at 25 Hz
+            t0 = time.perf_counter()
+            fpv.update_scene(data, camera="fpv", scene_option=no_props)
+            rgb = fpv.render()                   # (H, W, 3) uint8, row 0 = top
+            render_ms.append(1000 * (time.perf_counter() - t0))
+            vp = viewer.viewport                 # the 3D area (None when headless)
+            win_w, win_h = (vp.width, vp.height) if vp is not None else (1200, 800)
+            # MjrRect(left, bottom, width, height): pixels, origin at the BOTTOM-left
+            viewer.set_images((mujoco.MjrRect(win_w - W - 10, win_h - H - 10, W, H), rgb))
+        viewer.sync()
+        time.sleep(max(0.0, 0.004 - (time.time() - tic)))
+ds.wait_for_viewer()
+print(f"{len(render_ms)} inset frames, {np.mean(render_ms):.1f} ms each")</code></pre>
+
+<pre class="output">280 inset frames, 2.0 ms each</pre>
+
+<figure><img src="../img/ch17/pip_inset.jpg" alt="The viewer without panels: a caption box top left reading inset, onboard FPV camera, and in the top-right corner the drone's forward camera view of a green pillar against the sky, above the normal 3D view of the drone" width="640">
+<figcaption>The FPV inset in the top-right corner, kept visible by the caption box top left.</figcaption></figure>
+
+<ul>
+<li>The caption is set once, before the loop: text boxes stay until you replace or clear them, so the inset stays
+visible. If you later call <code>clear_texts()</code> and have no figures and no panels, the inset disappears
+again.</li>
+<li><code>viewer.viewport</code> is the 3D area; with panels hidden it is the whole window (1920×1200 here), so
+<code>win_w - W - 10</code> and <code>win_h - H - 10</code> place the picture 10&nbsp;px from the top-right corner.
+<code>set_images</code> flips the array for OpenGL itself, so row 0 is the top as usual.</li>
+<li>One 480×270 render took 2.0&nbsp;ms. At 25&nbsp;Hz that is 5&nbsp;% of a CPU core, which is why the inset is
+refreshed less often than the physics.</li>
+<li>The FPV view hides the propellers with its own <code>MjvOption</code>, exactly as for the renderer in
+chapter 11.</li>
+</ul>
+
+<p>The cockpit below already has a HUD and a plot, so any inset is safe there. It uses a different layout: it keeps the
+left panel switched on and covers exactly its area (<code>viewer.viewport.left</code> pixels wide, 675 here) with a
+column of two camera views, which leaves the whole 3D view free.</p>
+<h2>viewer.lock() and real-time pacing around sync()</h2>
+
+<p>All loops so far did "one control step, one <code>sync()</code>, sleep the rest of 4&nbsp;ms". That syncs 250 times
+a second, much more than a screen can show, and it drifts. A better loop syncs about 60 times a second and, between
+syncs, runs as many 4&nbsp;ms control steps as the wall clock says are due:</p>
+
+<pre data-file="examples/ch17/realtime_sync.py"><code class="language-python">"""Real-time pacing around sync(): the physics follows the wall clock, the window gets ~60 frames/s.
+
+Run:  python realtime_sync.py [--seconds 10] [--speed 1.0] [--naive]
+--naive uses the "one control step, one sync, sleep 4 ms" loop of the earlier scripts.
+"""
+import argparse
+import time
+
+import mujoco
+import mujoco.viewer
+
+import dronescene as ds
+
+FRAME = 1 / 60                                    # wall-clock seconds between syncs
+MAX_CATCH_UP = 0.1                                # most sim seconds stepped per frame
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--seconds", type=float, default=10.0)
+parser.add_argument("--speed", type=float, default=1.0, help="0.5 = slow motion, 2 = fast")
+parser.add_argument("--naive", action="store_true")
+args = parser.parse_args()
+
+model, data = ds.load_world()
+pilot = ds.Autopilot(model)
+syncs, dropped = 0, 0.0
+
+with mujoco.viewer.launch_passive(model, data, show_left_ui=False, show_right_ui=False) as viewer:
+    start = time.perf_counter()
+    sim_start = data.time
+    while viewer.is_running() and time.perf_counter() - start &lt; args.seconds:
+        frame_start = time.perf_counter()
+        if args.naive:
+            pilot.step(model, data)
+        else:
+            sim_target = sim_start + args.speed * (frame_start - start)
+            behind = sim_target - data.time
+            if behind &gt; MAX_CATCH_UP:             # too much work for one frame: give up the rest
+                dropped += behind - MAX_CATCH_UP
+                sim_start -= behind - MAX_CATCH_UP
+                sim_target = data.time + MAX_CATCH_UP
+            while data.time &lt; sim_target:         # as many 4 ms control steps as needed
+                pilot.step(model, data)
+        viewer.sync()
+        syncs += 1
+        period = 0.004 if args.naive else FRAME
+        time.sleep(max(0.0, period - (time.perf_counter() - frame_start)))
+    wall = time.perf_counter() - start
+ds.wait_for_viewer()
+print(f"{'naive' if args.naive else 'paced'}: wall {wall:.2f} s, sim {data.time:.2f} s, "
+      f"real-time factor {data.time / wall:.2f}, {syncs / wall:.0f} syncs per second, {dropped:.2f} s skipped")</code></pre>
+
+<pre class="output">&gt; python realtime_sync.py --naive
+naive: wall 10.00 s, sim 9.15 s, real-time factor 0.92, 229 syncs per second, 0.00 s skipped
+&gt; python realtime_sync.py
+paced: wall 10.01 s, sim 9.99 s, real-time factor 1.00, 59 syncs per second, 0.00 s skipped
+&gt; python realtime_sync.py --speed 0.5
+paced: wall 10.01 s, sim 5.00 s, real-time factor 0.50, 59 syncs per second, 0.00 s skipped
+&gt; python realtime_sync.py --seconds 6 --speed 40
+paced: wall 6.01 s, sim 36.15 s, real-time factor 6.02, 59 syncs per second, 203.51 s skipped</pre>
+
+<p>The naive loop synced 229 times a second and still lost 8&nbsp;% of real time; the paced loop synced 59 times a
+second and kept real time exactly, also at half speed. How it works:</p>
+<ol>
+<li><code>sim_target</code> is the simulation time that <em>should</em> have been reached by now: where the clock
+started, plus elapsed wall time times the speed factor.</li>
+<li>The inner <code>while</code> steps until <code>data.time</code> catches up, a few control steps per frame at
+normal speed.</li>
+<li>If the machine cannot keep up, the backlog would grow without end and the window would freeze. With more than
+<code>MAX_CATCH_UP</code> = 0.1&nbsp;s to do, the loop gives up the excess (and says so). At <code>--speed 40</code> the
+laptop managed 6 times real time, which is exactly the cap: 0.1&nbsp;s per frame times 60 frames per second.</li>
+<li><code>perf_counter()</code> is used instead of <code>time()</code>: it is the clock meant for measuring short
+intervals.</li>
+</ol>
+
+<p>Where does the lock come in? <code>sync()</code>, <code>is_running()</code> and <code>close()</code> lock
+internally. The docs say the passive viewer reads your <code>model</code> and <code>data</code> only during
+<code>sync()</code>, so stepping between syncs needs no lock. You need <code>with viewer.lock():</code> for the
+handle's <code>cam</code>, <code>opt</code> and <code>perturb</code>, because the viewer thread reads those while it
+draws; <code>camera_modes.py</code> and the cockpit hold it for exactly the few lines that write the camera, and never
+around stepping, which would block the window. The <code>set_texts</code>/<code>set_figures</code>/<code>set_images</code>
+calls hand over copies that the viewer picks up at its next frame; all scripts in this lesson call them without the
+lock.</p>
+
+<h2>Putting it together: the cockpit</h2>
+
+<p><code>examples\ch17\drone_cockpit.py</code> (149 lines) combines every section: the key map (with
+<kbd>6</kbd>–<kbd>9</kbd> for the cameras), the camera modes, the markers, the HUD and plot, the camera column and the
+paced loop. Its main loop is the paced loop with five numbered stages; here are the first two:</p>
+
+<pre data-label="snippet from drone_cockpit.py"><code class="language-python">    while viewer.is_running() and time.perf_counter() - start &lt; args.seconds:
+        frame_start = time.perf_counter()
+        # 1. keys -&gt; actions (queued by the viewer thread)
+        while not actions.empty():
+            action = actions.get()
+            if action == "pause":
+                paused = not paused
+            elif action in ("up", "down"):
+                pilot.offset[2] += 0.25 if action == "up" else -0.25
+            elif action == "reset":
+                mujoco.mj_resetDataKeyframe(model, data, model.key("hover").id)
+                pilot, sim_start, start = ds.Autopilot(model), 0.0, frame_start
+                trail.clear()
+                history.clear()
+            elif action is not None:
+                cam_mode = action
+        # 2. physics, paced to the wall clock
+        sim_target = sim_start + args.speed * (frame_start - start)
+        if paused or sim_target - data.time &gt; MAX_CATCH_UP:
+            sim_start -= sim_target - data.time - (0 if paused else MAX_CATCH_UP)
+            sim_target = data.time + (0 if paused else MAX_CATCH_UP)
+        while data.time &lt; sim_target:
+            pilot.step(model, data)
+            if round(data.time / 0.004) % 12 == 0:
+                trail.append(data.xpos[quad].copy())</code></pre>
+
+<p>Pausing reuses the catch-up trick: while paused, <code>sim_start</code> moves with the clock so
+<code>sim_target</code> stays at <code>data.time</code>, and on resume the drone continues without jumping. A 14-second
+run printed:</p>
+
+<pre class="output">817 frames in 14.0 s (58 per second), sim time 14.0 s</pre>
+
+<div class="callout warning"><div class="callout-title">Common mistakes</div>
+<ul>
+<li><strong>Process crashes after printing its result</strong> (exit code -1073741819 on Windows): Python exited
+while the viewer thread was still closing. Call <code>ds.wait_for_viewer()</code> (join the viewer thread) after the
+<code>with</code> block.</li>
+<li><strong>Doing real work in <code>key_callback</code></strong>: it runs on the viewer thread. Queue an action and
+let the loop apply it.</li>
+<li><strong>Binding <kbd>W</kbd>, <kbd>R</kbd>, <kbd>C</kbd>…</strong>: the viewer toggles wireframe, reflections,
+contacts as well. Use arrows, <kbd>Insert</kbd>/<kbd>Delete</kbd>/<kbd>Home</kbd>/<kbd>End</kbd>, digits 6–9.</li>
+<li><strong>Changing <code>viewer.cam</code> or <code>viewer.opt</code> without the lock</strong>, or holding the
+lock around stepping (the window freezes).</li>
+<li><strong>Adding to <code>user_scn</code> without <code>ngeom = 0</code></strong>: the list grows every frame
+until it is full; past <code>maxgeom</code> the next <code>scn.geoms[scn.ngeom]</code> raises <code>IndexError: tuple index out of range</code>.</li>
+<li><strong>An image that is not exactly <code>(height, width, 3)</code> of its <code>MjrRect</code></strong>:
+<code>ValueError</code>.</li>
+<li><strong>An inset with nothing else overlaid</strong>: on 4.1.0 a <code>set_images</code> picture over the 3D view
+is hidden by the scene unless the frame also draws a text box, a figure or a side panel. Give it a caption with
+<code>set_texts</code>.</li>
+<li><strong>Empty text tuples</strong> still draw a box: leave them out of the list.</li>
+<li><strong><code>viewer.viewport</code> is <code>None</code></strong> before the window exists and under
+<code>tools\headless_check.py</code>: guard it, as every script here does.</li>
+<li><strong>Pacing with <code>sleep(timestep)</code></strong>: the simulation falls behind the clock (8.6&nbsp;s in
+10&nbsp;s above). Pace against <code>perf_counter()</code> and cap the catch-up.</li>
+</ul></div>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div><p>The cockpit is a good place to watch a
+controller misbehave. Press <kbd>↑</kbd> a few times and look at the plot: the green target steps by 0.25&nbsp;m and
+the red line shows the rise time and overshoot of the position controller from lesson <a
+href="11-05-position-waypoints.html">11.5</a>. The OFF TRACK box and the blue velocity arrow tell you where the
+tracking error comes from during the tight turns of the eight.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>Your key callback calls
+<code>mujoco.mj_resetDataKeyframe(model, data, 0)</code> directly. Most of the time it works; once in a while the drone
+appears in a strange pose for one frame or the simulation produces NaNs. Why, and what is the fix?</p>
+<details class="solution"><summary>Show Solution</summary><p>The callback runs on the viewer's thread, so the reset
+can happen while the main thread is in the middle of <code>mj_step</code>, mixing old and new state. Put an action in a
+queue (or set a flag) in the callback and reset in the main loop between steps.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>You want a 2&nbsp;px white line and a 1&nbsp;cm thick red
+arrow. Which <code>mjtGeom</code> types and widths do you pass to <code>mjv_connector</code>?</p>
+<details class="solution"><summary>Show Solution</summary><p><code>mjGEOM_LINE</code> with width 2 (pixels) and
+<code>mjGEOM_ARROW</code> with width 0.01 (metres).</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>A figure placed with <code>MjrRect(10, 10, 400, 250)</code>
+appears in the bottom-left corner, but you wanted the top-left. What do you change?</p>
+<details class="solution"><summary>Show Solution</summary><p>The <code>bottom</code> value: rectangles are measured
+from the bottom-left. Use <code>MjrRect(10, vp.height - 250 - 10, 400, 250)</code> with
+<code>vp = viewer.viewport</code>.</p></details></div>
+
+<div class="question"><p><strong>Question #4</strong></p><p>The paced loop uses <code>MAX_CATCH_UP = 0.1</code>&nbsp;s
+at 60 frames per second. What is the fastest speed factor it can ever reach, and what happens if you remove the
+cap on a slow laptop?</p>
+<details class="solution"><summary>Show Solution</summary><p>0.1&nbsp;s × 60 = 6 times real time (measured: 6.02).
+Without the cap, each frame would try to simulate everything it is behind; if the PC is slower than real time, the
+backlog and the time per frame grow without end and the window stops responding.</p></details></div>
+
+<div class="question"><p><strong>Question #5 (programming)</strong></p><p>Extend the marker example: <kbd>Home</kbd>
+drops a "pin" (a red ball on a thin white stick down to the floor) where the drone is, and <kbd>Insert</kbd> shows or
+hides a dotted trail. Pins must stay for the whole flight.</p>
+<details class="solution"><summary>Show Solution</summary>
+<pre data-file="examples/ch17/ex_marker_keys.py"><code class="language-python">"""Exercise 17.2: Home drops a pin where the drone is, Insert shows/hides the trail.
+
+Run:  python ex_marker_keys.py [--seconds 30]
+"""
+import argparse
+import collections
+import queue
+import time
+
+import mujoco
+import mujoco.viewer
+import numpy as np
+
+import dronescene as ds
+
+KEYMAP = {268: "pin", 260: "trail"}            # Home, Insert
+actions = queue.SimpleQueue()
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--seconds", type=float, default=30.0)
+args = parser.parse_args()
+
+model, data = ds.load_world()
+pilot = ds.Autopilot(model)
+quad = model.body("quad").id
+pins, trail, show_trail = [], collections.deque(maxlen=150), True
+
+
+def add(scn, kind, size, pos, rgba):
+    mujoco.mjv_initGeom(scn.geoms[scn.ngeom], kind, size, pos, np.eye(3).flatten(), rgba)
+    scn.ngeom += 1
+
+
+with mujoco.viewer.launch_passive(model, data, show_left_ui=False, show_right_ui=False,
+                                  key_callback=lambda k: actions.put(KEYMAP.get(k))) as viewer:
+    start = time.time()
+    while viewer.is_running() and time.time() - start &lt; args.seconds:
+        tic = time.time()
+        while not actions.empty():
+            action = actions.get()
+            if action == "pin":
+                pins.append(data.xpos[quad].copy())
+                print(f"t = {data.time:5.2f} s: pin {len(pins)} at {pins[-1].round(2)}")
+            elif action == "trail":
+                show_trail = not show_trail
+                print(f"t = {data.time:5.2f} s: trail {'on' if show_trail else 'off'}")
+        pilot.step(model, data)
+        if round(data.time / 0.004) % 10 == 0:
+            trail.append(data.xpos[quad].copy())
+        scn = viewer.user_scn
+        scn.ngeom = 0
+        for p in pins:                                                 # pins: a ball on a stick
+            add(scn, mujoco.mjtGeom.mjGEOM_SPHERE, [0.05, 0, 0], p, [1, 0.2, 0.2, 1])
+            add(scn, mujoco.mjtGeom.mjGEOM_CYLINDER, [0.005, p[2] / 2, 0], [p[0], p[1], p[2] / 2],
+                [0.9, 0.9, 0.9, 1])
+        if show_trail:
+            for p in trail:
+                add(scn, mujoco.mjtGeom.mjGEOM_SPHERE, [0.012, 0, 0], p, [1, 0.8, 0.1, 0.8])
+        viewer.sync()
+        time.sleep(max(0.0, 0.004 - (time.time() - tic)))
+ds.wait_for_viewer()
+print(f"{len(pins)} pins, {scn.ngeom} marker geoms in the last frame")</code></pre>
+<p>A run with <kbd>Home</kbd>, <kbd>Home</kbd>, <kbd>Insert</kbd>, <kbd>Home</kbd>, <kbd>Insert</kbd> pressed:</p>
+<pre class="output">t =  2.22 s: pin 1 at [1.5  0.56 1.66]
+t =  3.95 s: pin 2 at [ 2.62 -1.29  1.76]
+t =  5.59 s: trail off
+t =  7.31 s: pin 3 at [-1.9   1.48  1.31]
+t =  8.18 s: trail on
+3 pins, 156 marker geoms in the last frame</pre>
+<p>The pins persist because they live in a normal Python list that is redrawn every frame; only the trail has a
+<code>maxlen</code>. A cylinder's size is <code>[radius, half-length, unused]</code>, so a stick from the floor to
+height <code>p[2]</code> has half-length <code>p[2] / 2</code> and its centre at half the height.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

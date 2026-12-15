@@ -1,0 +1,69 @@
+<mujoco model="arena">
+  <!-- A reusable 6 m x 6 m test arena. It contains no robot: robots are attached in code
+       (see make_arena.py). All paths are relative to this file. -->
+  <compiler assetdir="assets"/>
+
+  <visual>
+    <headlight ambient="0.25 0.25 0.25" diffuse="0.4 0.4 0.4" specular="0 0 0"/>
+    <global offwidth="1280" offheight="960"/>
+    <quality shadowsize="4096"/>
+  </visual>
+
+  <default>
+    <default class="wall">
+      <geom type="box" material="wall" group="0"/>
+    </default>
+    <default class="obstacle">
+      <geom material="obstacle" friction="0.8"/>
+    </default>
+  </default>
+
+  <asset>
+    <texture name="sky" type="skybox" builtin="gradient" rgb1="0.55 0.7 0.9" rgb2="0.15 0.2 0.3"
+             width="512" height="512"/>
+    <texture name="floor" type="2d" file="floor.png"/>
+    <material name="floor" texture="floor" texuniform="true" texrepeat="1 1" reflectance="0.05"/>
+    <material name="wall" rgba="0.85 0.82 0.75 1"/>
+    <material name="obstacle" rgba="0.8 0.35 0.2 1"/>
+    <material name="ramp" rgba="0.3 0.55 0.75 1"/>
+    <material name="goal" rgba="0.2 0.8 0.3 0.6"/>
+    <mesh name="ramp" file="ramp.obj"/>
+  </asset>
+
+  <worldbody>
+    <light name="sun" pos="0 0 6" dir="0.2 0.3 -1" type="directional" diffuse="0.6 0.6 0.6"/>
+    <light name="spot" pos="-2.5 -2.5 3" dir="1 1 -1" diffuse="0.3 0.3 0.3" castshadow="false"/>
+
+    <camera name="overview" pos="0 -6.2 5.0" xyaxes="1 0 0 0 0.63 0.78"/>
+    <camera name="top" pos="0 0 8.5" xyaxes="1 0 0 0 1 0"/>
+
+    <geom name="floor" type="plane" size="3 3 0.1" material="floor"/>
+
+    <!-- walls: 0.1 m thick, 0.4 m high -->
+    <geom name="wall_north" class="wall" pos="0 3.05 0.2" size="3.1 0.05 0.2"/>
+    <geom name="wall_south" class="wall" pos="0 -3.05 0.2" size="3.1 0.05 0.2"/>
+    <geom name="wall_east" class="wall" pos="3.05 0 0.2" size="0.05 3.0 0.2"/>
+    <geom name="wall_west" class="wall" pos="-3.05 0 0.2" size="0.05 3.0 0.2"/>
+
+    <!-- a ramp up to a platform, and a ramp back down -->
+    <geom name="ramp_up" type="mesh" mesh="ramp" material="ramp" pos="-0.8 1.6 0"/>
+    <geom name="platform" type="box" material="ramp" pos="0.6 1.6 0.125" size="0.4 0.5 0.125"/>
+    <geom name="ramp_down" type="mesh" mesh="ramp" material="ramp" pos="2.0 1.6 0" euler="0 0 180"/>
+
+    <!-- static obstacles -->
+    <geom name="crate1" class="obstacle" type="box" pos="-1.8 0.4 0.2" size="0.2 0.2 0.2"/>
+    <geom name="crate2" class="obstacle" type="box" pos="-1.0 -1.8 0.15" size="0.3 0.15 0.15" euler="0 0 30"/>
+    <geom name="pillar1" class="obstacle" type="cylinder" pos="1.2 -1.0 0.3" size="0.12 0.3"/>
+    <geom name="pillar2" class="obstacle" type="cylinder" pos="2.0 -2.0 0.3" size="0.12 0.3"/>
+    <geom name="bump" class="obstacle" type="capsule" fromto="-2.5 0 0 -1.5 0 0" size="0.04"/>
+
+    <!-- a goal marker you can see but not hit -->
+    <site name="goal" pos="2.3 -0.6 0.005" type="cylinder" size="0.3 0.005" material="goal"/>
+
+    <!-- a movable ball to push around -->
+    <body name="ball" pos="0 -1.0 0.15">
+      <freejoint/>
+      <geom type="sphere" size="0.15" rgba="0.95 0.85 0.2 1" mass="0.3"/>
+    </body>
+  </worldbody>
+</mujoco>

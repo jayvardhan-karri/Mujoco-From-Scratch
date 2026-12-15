@@ -1,0 +1,345 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="5.4">
+<article class="lesson">
+
+<p>Your controllers so far read <code>data.qpos</code> and <code>data.qvel</code> directly. That is fine for learning,
+but it is cheating: a real robot doesn't know its exact state. It has encoders on its joints, an IMU in its body,
+maybe force sensors in its feet and a laser rangefinder underneath. MuJoCo's <strong>sensors</strong> let you model
+exactly those measurements, so that the controller you write in simulation only uses information the real robot would
+have.</p>
+
+<p>Sensors are useful for two more reasons. Some quantities are not stored anywhere else in <code>MjData</code> — what
+an accelerometer feels, the contact force under a foot, the distance a laser measures. And all sensor outputs are
+packed into one flat array, <code>data.sensordata</code>, which is very convenient for logging and for building the
+observation vector of a reinforcement-learning environment (<a href="13-03-custom-env.html">lesson 13.3</a>).</p>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div>
+<p>Sensors never affect the physics. They only <em>read</em> the simulation and write numbers into
+<code>data.sensordata</code>. Adding or removing a sensor cannot change how your robot moves.</p></div>
+
+<h2>A tour of the common sensors</h2>
+
+<p>Sensors are declared in a <code>&lt;sensor&gt;</code> section. Each element names the sensor type and the object
+it is attached to. The following model packs sixteen sensors onto three small objects: a driven pendulum with a site
+at its tip, a box resting on the floor, and a "laser" on a mast:</p>
+
+<pre data-file="examples/ch05/sensor_tour.xml"><code class="language-xml">&lt;mujoco model="sensor_tour"&gt;
+  &lt;option timestep="0.002"/&gt;
+  &lt;worldbody&gt;
+    &lt;light pos="0 -1 3" dir="0 0.3 -1"/&gt;
+    &lt;geom name="floor" type="plane" size="2 2 0.1" rgba="0.85 0.85 0.85 1"/&gt;
+
+    &lt;!-- 1. a driven pendulum with an IMU-style site at its tip --&gt;
+    &lt;body name="arm" pos="0 0 1"&gt;
+      &lt;joint name="hinge" type="hinge" axis="0 1 0" damping="0.1"/&gt;
+      &lt;site name="load_cell" pos="0 0 0"/&gt;
+      &lt;geom type="capsule" fromto="0 0 0 0 0 -0.4" size="0.02" mass="0.2"/&gt;
+      &lt;geom type="sphere" pos="0 0 -0.4" size="0.04" mass="0.5"/&gt;
+      &lt;site name="tip" pos="0 0 -0.4"/&gt;
+    &lt;/body&gt;
+
+    &lt;!-- 2. a box resting on the floor with a touch-sensor zone on its bottom --&gt;
+    &lt;body name="box" pos="0.6 0 0.05"&gt;
+      &lt;freejoint/&gt;
+      &lt;geom type="box" size="0.05 0.05 0.05" mass="2"/&gt;
+      &lt;site name="sole" pos="0 0 -0.05" type="box" size="0.051 0.051 0.01"/&gt;
+    &lt;/body&gt;
+
+    &lt;!-- 3. a laser on a (jointless) mast: the site's z-axis points down at the floor --&gt;
+    &lt;body name="mast" pos="-0.6 0 0.8"&gt;
+      &lt;site name="laser" euler="180 0 0"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+
+  &lt;actuator&gt;
+    &lt;motor name="torque" joint="hinge"/&gt;
+  &lt;/actuator&gt;
+
+  &lt;sensor&gt;
+    &lt;jointpos      name="hinge_pos"  joint="hinge"/&gt;
+    &lt;jointvel      name="hinge_vel"  joint="hinge"/&gt;
+    &lt;actuatorfrc   name="motor_frc"  actuator="torque"/&gt;
+    &lt;framepos      name="tip_pos"    objtype="site" objname="tip"/&gt;
+    &lt;framequat     name="tip_quat"   objtype="site" objname="tip"/&gt;
+    &lt;framelinvel   name="tip_linvel" objtype="site" objname="tip"/&gt;
+    &lt;frameangvel   name="tip_angvel" objtype="site" objname="tip"/&gt;
+    &lt;accelerometer name="tip_acc"    site="tip"/&gt;
+    &lt;gyro          name="tip_gyro"   site="tip"/&gt;
+    &lt;velocimeter   name="tip_vel"    site="tip"/&gt;
+    &lt;force         name="arm_force"  site="load_cell"/&gt;
+    &lt;torque        name="arm_torque" site="load_cell"/&gt;
+    &lt;touch         name="box_touch"  site="sole"/&gt;
+    &lt;rangefinder   name="laser_dist" site="laser"/&gt;
+    &lt;subtreecom    name="arm_com"    body="arm"/&gt;
+    &lt;clock         name="time"/&gt;
+  &lt;/sensor&gt;
+&lt;/mujoco&gt;</code></pre>
+
+<p>The program pushes the pendulum for half a second, then prints every sensor's type, its slice of
+<code>sensordata</code> and its value:</p>
+
+<pre data-file="examples/ch05/sensor_tour.py"><code class="language-python">"""Every sensor's slice of data.sensordata, and what it reads."""
+from pathlib import Path
+
+import mujoco
+import numpy as np
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "sensor_tour.xml"))
+data = mujoco.MjData(model)
+np.set_printoptions(precision=3, suppress=True)
+
+data.ctrl[0] = 2.0                       # push the pendulum with 2 N m
+for _ in range(250):                     # 0.5 s
+    mujoco.mj_step(model, data)
+
+print("nsensor =", model.nsensor, " nsensordata =", model.nsensordata)
+print(f"{'name':11s} {'type':14s} adr dim  value")
+for i in range(model.nsensor):
+    s = model.sensor(i)
+    kind = mujoco.mjtSensor(s.type[0]).name[7:].lower()     # 'mjSENS_TOUCH' -&gt; 'touch'
+    adr, dim = s.adr[0], s.dim[0]
+    print(f"{s.name:11s} {kind:14s} {adr:3d} {dim:3d}  {data.sensordata[adr:adr + dim]}")</code></pre>
+<pre class="output">nsensor = 16  nsensordata = 37
+name        type           adr dim  value
+hinge_pos   jointpos         0   1  [1.419]
+hinge_vel   jointvel         1   1  [2.905]
+motor_frc   actuatorfrc      2   1  [2.]
+tip_pos     framepos         3   3  [-0.395  0.     0.939]
+tip_quat    framequat        6   4  [0.759 0.    0.651 0.   ]
+tip_linvel  framelinvel     10   3  [-0.176  0.     1.149]
+tip_angvel  frameangvel     13   3  [0.    2.905 0.   ]
+tip_acc     accelerometer   16   3  [-6.993  0.     4.863]
+tip_gyro    gyro            19   3  [0.    2.905 0.   ]
+tip_vel     velocimeter     22   3  [-1.162  0.    -0.   ]
+arm_force   force           25   3  [-5.165  0.     3.066]
+arm_torque  torque          28   3  [0.    1.709 0.   ]
+box_touch   touch           31   1  [19.62]
+laser_dist  rangefinder     32   1  [0.8]
+arm_com     subtreecom      33   3  [-0.339  0.     0.948]
+time        clock           36   1  [0.498]</pre>
+
+<p>Here is what each one measures. "Site frame" means the numbers are expressed in the local axes of the sensor's
+site — like a real sensor bolted to the robot, which only knows its own axes.</p>
+
+<table>
+<tr><th>Sensor</th><th>Attached to</th><th>Dim</th><th>Measures</th></tr>
+<tr><td><code>jointpos</code>, <code>jointvel</code></td><td>joint (hinge/slide)</td><td>1</td><td>joint angle and
+rate — a motor encoder</td></tr>
+<tr><td><code>actuatorfrc</code></td><td>actuator</td><td>1</td><td>the actuator force (here our 2 N·m)</td></tr>
+<tr><td><code>framepos</code>, <code>framequat</code></td><td>any object (<code>objtype</code>/<code>objname</code>)</td>
+<td>3, 4</td><td>position and orientation, world frame by default — a motion-capture system</td></tr>
+<tr><td><code>framelinvel</code>, <code>frameangvel</code></td><td>any object</td><td>3</td><td>linear and angular
+velocity, world frame by default</td></tr>
+<tr><td><code>accelerometer</code></td><td>site</td><td>3</td><td>linear acceleration <em>minus gravity</em>, site
+frame</td></tr>
+<tr><td><code>gyro</code></td><td>site</td><td>3</td><td>angular velocity, site frame</td></tr>
+<tr><td><code>velocimeter</code></td><td>site</td><td>3</td><td>linear velocity, site frame</td></tr>
+<tr><td><code>force</code>, <code>torque</code></td><td>site</td><td>3</td><td>force/torque the parent body exerts on
+the site's body, site frame — a load cell</td></tr>
+<tr><td><code>touch</code></td><td>site (a volume)</td><td>1</td><td>sum of normal contact forces inside the site's
+volume</td></tr>
+<tr><td><code>rangefinder</code></td><td>site</td><td>1</td><td>distance along the site's +z axis to the nearest
+geom, or −1</td></tr>
+<tr><td><code>subtreecom</code></td><td>body</td><td>3</td><td>centre of mass of the body and all its children</td></tr>
+<tr><td><code>clock</code></td><td>—</td><td>1</td><td>simulation time</td></tr>
+</table>
+
+<p>A few readings are worth checking by hand:</p>
+<ul>
+<li><code>tip_angvel</code> (world frame) and <code>tip_gyro</code> (site frame) agree here, [0, 2.905, 0], and both
+equal <code>hinge_vel</code>: the pendulum rotates about the y axis, which is the same in both frames.</li>
+<li><code>tip_linvel</code> (world frame) and <code>tip_vel</code> (velocimeter, site frame) have the same length,
+1.162 m/s, but different components, because the site's axes are rotated by 1.419 rad.</li>
+<li><code>box_touch</code> = 19.62 N = 2 kg × 9.81 m/s²: the floor holds the box up.</li>
+<li><code>laser_dist</code> = 0.8: the mast is 0.8 m above the floor.</li>
+</ul>
+
+<h2>The sensordata layout</h2>
+
+<p>All sensors share one array. <code>model.nsensordata</code> (37 here) is its length, and each sensor owns a
+contiguous slice that starts at <code>model.sensor_adr[i]</code> and is <code>model.sensor_dim[i]</code> long. That
+is exactly what <code>sensor_tour.py</code> printed in the "adr" and "dim" columns: <code>tip_quat</code> lives at
+indices 6–9, the accelerometer at 16–18, and so on, in the order the sensors appear in the XML.</p>
+
+<p>Most of the time you won't index by hand: named access returns the right slice for you, as a view.</p>
+
+<pre data-file="examples/ch05/sensor_named_access.py"><code class="language-python">"""Reading sensors by name, and WHEN sensordata is up to date."""
+from pathlib import Path
+
+import mujoco
+import numpy as np
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "sensor_tour.xml"))
+data = mujoco.MjData(model)
+np.set_printoptions(precision=3, suppress=True)
+
+print("fresh MjData  :", data.sensor("tip_acc").data)       # nothing computed yet
+mujoco.mj_forward(model, data)                                 # compute everything at t = 0
+print("after forward :", data.sensor("tip_acc").data)       # at rest: +g, pointing up
+
+for _ in range(500):                                           # let the box settle for 1 s
+    mujoco.mj_step(model, data)
+print("touch on box  :", data.sensor("box_touch").data, " (m*g =", 2 * 9.81, ")")
+print("laser height  :", data.sensor("laser_dist").data)
+
+# sensordata is computed INSIDE mj_step, before the state is advanced:
+print(f"data.time = {data.time:.3f}, clock sensor = {data.sensor('time').data[0]:.3f}")
+mujoco.mj_forward(model, data)                                 # recompute at the current state
+print(f"after mj_forward, clock sensor = {data.sensor('time').data[0]:.3f}")</code></pre>
+<pre class="output">fresh MjData  : [0. 0. 0.]
+after forward : [0.   0.   9.81]
+touch on box  : [19.62]  (m*g = 19.62 )
+laser height  : [0.8]
+data.time = 1.000, clock sensor = 0.998
+after mj_forward, clock sensor = 1.000</pre>
+
+<p>Three lessons hide in this output:</p>
+<ol>
+<li>A fresh <code>MjData</code> has all-zero <code>sensordata</code>. Sensors are only computed by
+<code>mj_forward</code> or <code>mj_step</code>.</li>
+<li>An accelerometer at rest reads <strong>+9.81 upwards</strong>, not zero. It measures the
+<em>specific force</em>: the acceleration minus gravity. A resting sensor is "accelerating upwards at 1 g" relative to
+free fall. Every real accelerometer does the same, and lesson 5.5 uses it to measure tilt.</li>
+<li>The clock reads 0.998 while <code>data.time</code> is 1.000. Inside <code>mj_step</code>, MuJoCo computes
+everything (including sensors) for the <em>current</em> state and then advances the state and the time by one
+timestep. So after a step, <code>sensordata</code> describes the state one step ago. Call <code>mj_forward</code> if
+you need sensors that match the current state exactly — usually the 2 ms lag doesn't matter, and it even resembles a
+real sensor's latency.</li>
+</ol>
+
+<h2>Why IMU-type sensors need sites</h2>
+
+<p>An accelerometer, gyro, velocimeter, force/torque sensor, touch sensor or rangefinder must be attached to a
+<strong>site</strong> (<code>site="..."</code>), not to a body. The reason is physical: these readings depend on
+<em>where</em> the sensor sits and <em>how it is oriented</em>. An accelerometer 6 cm above a drone's centre of mass
+feels extra centripetal acceleration when the drone spins; a gyro mounted upside down reports negated rates. A site is
+precisely a "point plus orientation on a body" (<a href="02-12-sites-frames.html">lesson 2.12</a>), so it defines the
+mounting. The frame sensors (<code>framepos</code>, <code>framequat</code>, …) are more flexible: they take an
+<code>objtype</code> (<code>body</code>, <code>xbody</code>, <code>geom</code>, <code>site</code>,
+<code>camera</code>) plus <code>objname</code>, and optionally a <code>reftype</code>/<code>refname</code> to measure
+relative to another object instead of the world.</p>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p>A rangefinder ignores the geoms of the body its site belongs to — otherwise a laser mounted inside a drone's
+fuselage would only ever measure the fuselage. The catch: if you put the site directly in
+<code>&lt;worldbody&gt;</code>, it belongs to the world body, and so does the floor. The first version of
+<code>sensor_tour.xml</code> did exactly that and the laser read <strong>−1</strong> ("nothing hit") even though it
+pointed straight at the floor. Putting the site on its own body (the mast) fixed it.</p></div>
+
+<p>Two more details about touch sensors. The site's <em>volume</em> matters: only contacts whose contact point lies
+inside the site's shape (here a thin box under the sole, slightly larger than the box) are counted. And the reading is
+a scalar, the sum of normal forces — it tells you how hard, not in which direction. For full contact forces see
+<a href="06-05-reading-contacts.html">lesson 6.5</a>.</p>
+
+<h2>Clipping with cutoff</h2>
+
+<p>Every real sensor has a measuring range: a hobby IMU's accelerometer might saturate at ±4 g or ±16 g. The
+<code>cutoff</code> attribute models that — when it is positive, the sensor output is clipped to ±cutoff (for sensors
+that can only be positive, such as touch, to [0, cutoff]):</p>
+
+<pre data-file="examples/ch05/sensor_cutoff.py"><code class="language-python">"""cutoff: clip a sensor's output, like a real accelerometer's measurement range."""
+import mujoco
+import numpy as np
+
+XML = """
+&lt;mujoco&gt;
+  &lt;worldbody&gt;
+    &lt;geom type="plane" size="1 1 0.1"/&gt;
+    &lt;body name="box" pos="0 0 0.5"&gt;
+      &lt;freejoint/&gt;
+      &lt;geom type="box" size="0.05 0.05 0.05" mass="0.5"/&gt;
+      &lt;site name="imu"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+  &lt;sensor&gt;
+    &lt;accelerometer name="acc_raw"     site="imu"/&gt;
+    &lt;accelerometer name="acc_4g"      site="imu" cutoff="39.24"/&gt;
+  &lt;/sensor&gt;
+&lt;/mujoco&gt;
+"""
+model = mujoco.MjModel.from_xml_string(XML)
+data = mujoco.MjData(model)
+
+peak_raw, peak_4g = 0.0, 0.0
+for _ in range(500):                                    # drop and land
+    mujoco.mj_step(model, data)
+    peak_raw = max(peak_raw, np.abs(data.sensor("acc_raw").data).max())
+    peak_4g = max(peak_4g, np.abs(data.sensor("acc_4g").data).max())
+
+print(f"largest |component| without cutoff: {peak_raw:8.1f} m/s^2")
+print(f"largest |component| with cutoff    : {peak_4g:8.1f} m/s^2")</code></pre>
+<pre class="output">largest |component| without cutoff:    314.7 m/s^2
+largest |component| with cutoff    :     39.2 m/s^2</pre>
+
+<p>The landing impact produced a 315 m/s² spike (32 g!) in the raw accelerometer, but the 4 g sensor never reported
+more than 39.24. If your state estimator trusts a saturated accelerometer during a hard landing, it will be wrong —
+and now you can test that in simulation.</p>
+
+<h2>Other sensors you should know exist</h2>
+
+<p>The <a href="https://mujoco.readthedocs.io/en/latest/XMLreference.html#sensor">sensor section of the XML
+reference</a> lists about forty types. Ones you may want later: <code>jointactuatorfrc</code> (total actuator torque at
+a joint), <code>tendonpos</code>/<code>tendonvel</code>, <code>ballquat</code> (ball joints),
+<code>framelinacc</code>/<code>frameangacc</code>, <code>framexaxis</code>/<code>yaxis</code>/<code>zaxis</code>,
+<code>subtreelinvel</code> and <code>subtreeangmom</code> (useful for balancing legged robots),
+<code>magnetometer</code>, <code>camprojection</code> (where a site appears in a camera image), the collision sensors
+<code>distance</code>/<code>normal</code>/<code>fromto</code> between two geoms, a <code>contact</code> sensor,
+<code>e_potential</code>/<code>e_kinetic</code>, and <code>user</code>/<code>plugin</code> sensors for anything
+custom.</p>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>MuJoCo Menagerie's Skydio X2 and Crazyflie 2 both declare the same three sensors on a site named
+<code>imu</code>: <code>&lt;gyro name="body_gyro"&gt;</code>, <code>&lt;accelerometer name="body_linacc"&gt;</code>
+and <code>&lt;framequat name="body_quat"&gt;</code>. That is a perfect, noise-free IMU plus a ground-truth attitude.
+A downward <code>rangefinder</code> makes a cheap altitude sensor for landing, and lesson
+<a href="11-07-drone-sensors.html">11.7</a> adds an FPV camera.</p></div>
+
+<div class="callout ros2"><div class="callout-title">Looking ahead to ROS 2</div>
+<p>A ROS 2 bridge typically copies these readings into standard messages: <code>gyro</code> + <code>accelerometer</code>
++ <code>framequat</code> → <code>sensor_msgs/Imu</code>, <code>jointpos</code>/<code>jointvel</code> →
+<code>sensor_msgs/JointState</code>, <code>rangefinder</code> → <code>sensor_msgs/Range</code>. Using MuJoCo sensors
+(rather than reading <code>qpos</code>) makes that mapping one line per message
+(<a href="14-03-bridge-node.html">lesson 14.3</a>).</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>A model's sensors are, in order: a <code>jointpos</code>,
+a <code>framequat</code> and a <code>gyro</code>. What are <code>model.nsensordata</code> and the
+<code>sensor_adr</code> of the gyro?</p>
+<details class="solution"><summary>Show Solution</summary><p>Dimensions 1 + 4 + 3 = 8, so <code>nsensordata</code>
+is 8. The gyro starts after the first five numbers: <code>sensor_adr</code> = 5, and its data is
+<code>sensordata[5:8]</code>.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>A drone sits upside down on the ground. What does an
+accelerometer on a site aligned with the drone's body axes read?</p>
+<details class="solution"><summary>Show Solution</summary><p>Approximately [0, 0, −9.81]: the specific force still
+points up in the world, which is the body's −z direction when the drone is upside down. (Exactly −9.81 only if it
+lies perfectly flat.)</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>What's wrong with this model?</p>
+<pre><code class="language-xml">&lt;worldbody&gt;
+  &lt;body name="drone" pos="0 0 1"&gt;
+    &lt;freejoint/&gt;
+    &lt;geom type="box" size="0.1 0.1 0.02"/&gt;
+  &lt;/body&gt;
+&lt;/worldbody&gt;
+&lt;sensor&gt;
+  &lt;gyro name="gyro" body="drone"/&gt;
+&lt;/sensor&gt;</code></pre>
+<details class="solution"><summary>Show Solution</summary><p>A gyro must be attached to a site, not a body: there is
+no <code>body</code> attribute and MuJoCo refuses to compile it. Add <code>&lt;site name="imu"/&gt;</code> inside the
+drone body and write <code>&lt;gyro name="gyro" site="imu"/&gt;</code>.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

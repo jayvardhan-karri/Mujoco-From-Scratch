@@ -1,0 +1,406 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="4.4">
+<article class="lesson">
+
+<p>Dragging the viewer's free camera around is fine for exploring, but you can't reproduce a mouse drag. When you want
+the <em>same</em> view every time — for a figure, a video, a before/after comparison — or when the camera is part of the
+robot, like a drone's first-person-view (FPV) camera, you define a <strong>camera in the XML</strong>. This lesson covers
+the <code>&lt;camera&gt;</code> element: where to put it, how to aim it, the five camera modes, field of view and
+projection types.</p>
+
+<h2>How a MuJoCo camera is oriented</h2>
+
+<p>A camera is a frame (lesson <a href="01-05-coordinate-frames.html">1.5</a>) with a position and an orientation. The
+convention you must remember:</p>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div><p>A MuJoCo camera looks along its own
+<strong>−Z</strong> axis. Its <strong>+X</strong> axis points to the <em>right</em> of the image and its
+<strong>+Y</strong> axis points <em>up</em> in the image. A camera with the default (identity) orientation therefore
+looks straight down at the floor.</p></div>
+
+<p>Any of the orientation attributes from <a href="02-05-pos-orientation.html">lesson 2.5</a> work
+(<code>quat</code>, <code>euler</code>, <code>axisangle</code>, <code>zaxis</code>), but for cameras the most readable
+one is <strong><code>xyaxes</code></strong>: six numbers giving the camera's X axis (image right) and Y axis (image up),
+in the parent frame. MuJoCo normalises them and makes Y exactly perpendicular to X, so they don't have to be perfect.
+Look at our overview camera:</p>
+
+<pre data-label="snippet"><code class="language-xml">&lt;camera name="overview" pos="0 -3.2 1.7" xyaxes="1 0 0  0 0.397 0.918"/&gt;</code></pre>
+
+<ul>
+<li>Image right = world +X (<code>1 0 0</code>).</li>
+<li>Image up = mostly +Z, tipped a little toward +Y (<code>0 0.397 0.918</code>).</li>
+<li>So the viewing direction −Z = −(X × Y) = (0, 0.918, −0.397): forward along +Y and about 23° downward. The camera
+stands 3.2&nbsp;m in front of the scene (at y = −3.2), 1.7&nbsp;m up, looking at the ramp.</li>
+</ul>
+
+<h2>Fixed cameras in the worldbody</h2>
+
+<p>A camera placed directly in <code>&lt;worldbody&gt;</code> never moves. Our demo scene has three such cameras
+(<code>overview</code>, <code>side</code>, <code>top</code>). Cameras get ids in the order they appear in the file,
+exactly like bodies and geoms. Rendering through each of them is a short loop — we'll study
+<code>mujoco.Renderer</code> properly in lesson <a href="04-06-offscreen-renderer.html">4.6</a>; for now just note that
+<code>update_scene(data, camera=name)</code> chooses the camera:</p>
+
+<pre data-file="examples/ch04/camera_gallery.py"><code class="language-python">"""Render the demo scene from every camera defined in the XML."""
+from pathlib import Path
+
+import mujoco
+import numpy as np
+from PIL import Image, ImageDraw
+
+HERE = Path(__file__).parent
+OUT = HERE.parents[1] / "site" / "img" / "ch04" / "camera_gallery.png"
+
+model = mujoco.MjModel.from_xml_path(str(HERE / "demo_scene.xml"))
+data = mujoco.MjData(model)
+while data.time &lt; 1.0:              # let the ball roll part-way down the ramp
+    mujoco.mj_step(model, data)
+
+tiles = []
+with mujoco.Renderer(model, height=240, width=320) as renderer:
+    for cam_id in range(model.ncam):
+        cam = model.camera(cam_id)
+        mode = mujoco.mjtCamLight(cam.mode[0]).name.removeprefix("mjCAMLIGHT_").lower()
+        print(f"camera {cam_id}: {cam.name:&lt;11} mode={mode:&lt;10} body={model.body(cam.bodyid[0]).name}")
+        renderer.update_scene(data, camera=cam.name)
+        tile = Image.fromarray(renderer.render())
+        ImageDraw.Draw(tile).text((6, 4), f"{cam.name} ({mode})", fill=(255, 255, 255))
+        tiles.append(np.asarray(tile))
+
+sheet = np.vstack([np.hstack(tiles[:3]), np.hstack(tiles[3:])])
+Image.fromarray(sheet).save(OUT)
+print("saved", OUT.name, sheet.shape)</code></pre>
+<pre class="output">camera 0: overview    mode=fixed      body=world
+camera 1: side        mode=fixed      body=world
+camera 2: top         mode=fixed      body=world
+camera 3: ball_watch  mode=targetbody body=world
+camera 4: ball_chase  mode=track      body=ball
+camera 5: fpv         mode=fixed      body=drone
+saved camera_gallery.png (480, 960, 3)</pre>
+
+<figure><img src="../img/ch04/camera_gallery.png" alt="Six views of the demo scene: overview, side, top, ball_watch, ball_chase and the drone's fpv camera" width="640">
+<figcaption>The same moment (t = 1 s) seen through all six cameras of <code>demo_scene.xml</code>.</figcaption></figure>
+
+<p>The <code>mode</code> printed here is the subject of the next sections.</p>
+
+<h2>There is no "lookat" attribute</h2>
+
+<p>The thing you'll want most often — "put the camera here and point it at that" — has no attribute of its own:</p>
+
+<pre class="output">XML Error: Schema violation: unrecognized attribute: 'lookat'
+Element 'camera', line 1</pre>
+
+<p>You have three good options:</p>
+<ol>
+<li><strong>Aim in the viewer and copy.</strong> Orbit the free camera to the view you like, then press
+Rendering → <em>Copy camera</em> (lesson <a href="04-01-interactive-viewer.html">4.1</a>) and paste the
+<code>&lt;camera pos=… xyaxes=…/&gt;</code> into your XML.</li>
+<li><strong>Use <code>mode="targetbody"</code></strong> to aim at a body automatically (below).</li>
+<li><strong>Compute <code>xyaxes</code></strong> with a few lines of NumPy:</li>
+</ol>
+
+<pre data-file="examples/ch04/lookat_xyaxes.py"><code class="language-python">"""Compute the xyaxes string for a camera at `pos` that looks at `target`."""
+import numpy as np
+
+
+def lookat_xyaxes(pos, target, up=(0.0, 0.0, 1.0)):
+    """Return (x_axis, y_axis) for a camera at pos looking at target.
+
+    MuJoCo cameras look along their own -Z axis, with +X = right and +Y = up.
+    """
+    forward = np.asarray(target, float) - np.asarray(pos, float)
+    forward /= np.linalg.norm(forward)
+    right = np.cross(forward, up)        # x axis: perpendicular to forward and world-up
+    right /= np.linalg.norm(right)
+    cam_up = np.cross(right, forward)    # y axis: completes the right-handed frame
+    return right, cam_up
+
+
+pos, target = [2.5, -2.5, 1.5], [0.0, 0.0, 0.3]
+x, y = lookat_xyaxes(pos, target)
+xyaxes = " ".join(f"{round(v, 3) + 0.0:g}" for v in [*x, *y])
+print(f'&lt;camera name="my_cam" pos="{" ".join(map(str, pos))}" xyaxes="{xyaxes}"/&gt;')</code></pre>
+<pre class="output">&lt;camera name="my_cam" pos="2.5 -2.5 1.5" xyaxes="0.707 0.707 0 -0.227 0.227 0.947"/&gt;</pre>
+
+<p>The function builds the camera axes from the viewing direction: <em>right</em> is perpendicular to both "forward" and
+world-up (a cross product, lesson <a href="01-04-vectors-matrices.html">1.4</a>), and <em>camera-up</em> completes the
+frame. I checked it by rendering a red sphere at the target through this camera: it lands exactly in the centre pixel.
+(It fails only if you look exactly straight up or down, where "right" is undefined.)</p>
+
+<h2>Cameras inside bodies move with them</h2>
+
+<p>A camera inside a <code>&lt;body&gt;</code> is attached to that body. Its <code>pos</code> and orientation are
+relative to the body frame, and with the default <code>mode="fixed"</code> it moves <em>and turns</em> with the body.
+That's precisely what a robot-mounted camera does. Our drone carries one:</p>
+
+<pre data-label="snippet"><code class="language-xml">&lt;body name="drone" mocap="true" pos="-0.5 1.5 1.2"&gt;
+  ...
+  &lt;!-- First-person view: looks along the drone's +X (forward), tilted 20 deg down. --&gt;
+  &lt;camera name="fpv" pos="0.16 0 0" xyaxes="0 -1 0 0.342 0 0.940" fovy="90"/&gt;
+&lt;/body&gt;</code></pre>
+
+<p>Image right is the drone's −Y (its right-hand side when facing +X), and image up is mostly +Z tipped forward by
+20°, so the camera looks forward and slightly down — the typical FPV setup. You'll fly this drone in the next
+lesson.</p>
+
+<h2>The five camera modes</h2>
+
+<p>"Moves and turns with the body" is not always what you want. Strap a camera to a rolling ball and the picture spins
+with the ball. The <code>mode</code> attribute chooses how the camera follows its body:</p>
+
+<table>
+<tr><th>mode</th><th>Position</th><th>Orientation</th><th>Typical use</th></tr>
+<tr><td><code>fixed</code> (default)</td><td>fixed in the parent body's frame</td><td>turns with the body</td><td>world cameras, robot-mounted cameras (FPV, wrist camera)</td></tr>
+<tr><td><code>track</code></td><td>constant offset from the body, in <em>world</em> axes</td><td>constant in the world</td><td>chase camera for something that rotates (a ball, a tumbling drone)</td></tr>
+<tr><td><code>trackcom</code></td><td>like <code>track</code>, but relative to the centre of mass of the body's subtree</td><td>constant in the world</td><td>following a whole robot (legs and all)</td></tr>
+<tr><td><code>targetbody</code></td><td>fixed in the parent body's frame</td><td>always points at the <code>target</code> body</td><td>a "TV camera" on a tripod that follows the action</td></tr>
+<tr><td><code>targetbodycom</code></td><td>fixed in the parent body's frame</td><td>points at the <code>target</code>'s subtree centre of mass</td><td>same, for multi-body robots</td></tr>
+</table>
+
+<p>The difference between <code>fixed</code> and <code>track</code> is easiest to see. This program rolls a ball (with
+a black marker on top) across the floor and puts two cameras with <em>identical</em> <code>pos</code> and
+<code>xyaxes</code> inside it — one <code>fixed</code> ("glued"), one <code>track</code> — plus a
+<code>targetbody</code> camera in the world:</p>
+
+<pre data-file="examples/ch04/camera_modes.py"><code class="language-python">"""Compare camera modes on a rolling ball: fixed-in-body, track and targetbody."""
+from pathlib import Path
+
+import mujoco
+import numpy as np
+from PIL import Image, ImageDraw
+
+OUT = Path(__file__).resolve().parents[2] / "site" / "img" / "ch04" / "camera_modes.png"
+
+XML = """
+&lt;mujoco&gt;
+  &lt;asset&gt;
+    &lt;texture name="grid" type="2d" builtin="checker" rgb1=".8 .8 .8" rgb2=".5 .5 .55" width="64" height="64"/&gt;
+    &lt;material name="grid" texture="grid" texrepeat="10 10"/&gt;
+    &lt;texture type="skybox" builtin="gradient" rgb1=".6 .8 1" rgb2=".2 .3 .5" width="64" height="64"/&gt;
+  &lt;/asset&gt;
+  &lt;worldbody&gt;
+    &lt;light pos="0 0 4"/&gt;
+    &lt;geom type="plane" size="5 5 .1" material="grid"/&gt;
+    &lt;geom type="box" size=".1 .1 .3" pos="2 .6 .3" rgba=".2 .4 .9 1"/&gt;
+    &lt;camera name="watcher" pos="1 -3 1.5" mode="targetbody" target="ball"/&gt;
+    &lt;body name="ball" pos="0 0 .2"&gt;
+      &lt;freejoint/&gt;
+      &lt;geom type="sphere" size=".2" rgba="1 .5 0 1"/&gt;
+      &lt;geom type="box" size=".05 .05 .05" pos="0 0 .2" rgba="0 0 0 1"/&gt;  &lt;!-- a marker --&gt;
+      &lt;camera name="glued" mode="fixed" pos="-1.5 0 .5" xyaxes="0 -1 0 .3 0 1"/&gt;
+      &lt;camera name="tracker" mode="track" pos="-1.5 0 .5" xyaxes="0 -1 0 .3 0 1"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;
+"""
+
+model = mujoco.MjModel.from_xml_string(XML)
+data = mujoco.MjData(model)
+data.qvel[0] = 2.0            # roll along +x at 2 m/s ...
+data.qvel[4] = 2.0 / 0.2      # ... spinning about y at v / r, so it rolls without slipping
+
+rows = []
+with mujoco.Renderer(model, 180, 240) as renderer:
+    for t in [0.0, 0.25, 0.5]:
+        while data.time &lt; t:
+            mujoco.mj_step(model, data)
+        mujoco.mj_forward(model, data)   # make sure poses match the state at t = 0
+        tiles = []
+        for cam in ["glued", "tracker", "watcher"]:
+            renderer.update_scene(data, camera=cam)
+            tile = Image.fromarray(renderer.render())
+            draw = ImageDraw.Draw(tile)
+            draw.rectangle((0, 0, 130, 15), fill=(0, 0, 0))
+            draw.text((4, 2), f"{cam}  t={data.time:.2f} s", fill=(255, 255, 255))
+            tiles.append(np.asarray(tile))
+        rows.append(np.hstack(tiles))
+        print(f"t={data.time:.2f}  ball x={data.body('ball').xpos[0]:.2f}  "
+              f"glued cam z-axis={data.cam('glued').xmat.reshape(3, 3)[:, 2].round(2)}")
+
+Image.fromarray(np.vstack(rows)).save(OUT)
+print("saved", OUT.name)</code></pre>
+<pre class="output">t=0.00  ball x=0.00  glued cam z-axis=[-0.96  0.    0.29]
+t=0.25  ball x=0.50  glued cam z-axis=[0.94 0.   0.35]
+t=0.50  ball x=0.88  glued cam z-axis=[ 0.22  0.   -0.98]
+saved camera_modes.png</pre>
+
+<figure><img src="../img/ch04/camera_modes.png" alt="Three rows of images at t = 0, 0.25 and 0.5 s for the glued, tracker and watcher cameras" width="720">
+<figcaption>Left: the <code>fixed</code> camera rotates with the rolling ball — by 0.25&nbsp;s it is upside down, by
+0.5&nbsp;s it looks up from below the floor. Middle: the <code>track</code> camera keeps the same world orientation and
+glides along behind the ball (watch the marker roll). Right: the <code>targetbody</code> camera stays put and turns to
+keep the ball in view.</figcaption></figure>
+
+<p>The printout confirms it: the glued camera's Z axis flips direction completely as the ball rolls. Notice the new
+trick in the code: setting <code>data.qvel</code> directly gives the ball an initial velocity. For a free joint,
+<code>qvel[0:3]</code> is the linear velocity and <code>qvel[3:6]</code> the angular velocity (lesson
+<a href="03-03-generalized-coords.html">3.3</a>); we chose ω<sub>y</sub> = v / r so the ball rolls without slipping.</p>
+
+<div class="callout warning"><div class="callout-title">Warning</div><p>The docs say <code>target</code> is
+<em>required</em> for the <code>targetbody</code> modes, but MuJoCo 4.1 compiles a camera without it, with no warning.
+Such a camera simply never turns:</p>
+<pre data-file="examples/ch04/camera_missing_target.py"><code class="language-python">"""A targetbody camera without a target compiles, but never turns."""
+import mujoco
+
+XML = """
+&lt;mujoco&gt;
+  &lt;worldbody&gt;
+    &lt;body name="ball" pos="1 1 0.1"&gt;
+      &lt;freejoint/&gt;
+      &lt;geom type="sphere" size="0.1"/&gt;
+    &lt;/body&gt;
+    &lt;camera name="forgot" pos="0 -2 1" mode="targetbody"/&gt;
+    &lt;camera name="correct" pos="0 -2 1" mode="targetbody" target="ball"/&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;
+"""
+model = mujoco.MjModel.from_xml_string(XML)
+data = mujoco.MjData(model)
+mujoco.mj_forward(model, data)
+
+for name in ["forgot", "correct"]:
+    # A camera looks along its -Z axis: the 3rd column of xmat, negated.
+    view_dir = -data.cam(name).xmat.reshape(3, 3)[:, 2]
+    print(f"{name:&lt;8} target body id = {model.cam_targetbodyid[model.camera(name).id]:2d}, "
+          f"looking along {view_dir.round(2)}")</code></pre>
+<pre class="output">forgot   target body id = -1, looking along [-0. -0. -1.]
+correct  target body id =  1, looking along [ 0.3   0.91 -0.27]</pre>
+<p>The "forgot" camera has no target (id −1) and keeps the default orientation: straight down (<code>-0.</code> is
+just zero with a sign). If a <code>targetbody</code> camera shows only floor, check the <code>target</code>
+attribute.</p></div>
+
+<h2>Field of view: fovy</h2>
+
+<p><code>fovy</code> is the <strong>vertical</strong> field of view in <strong>degrees</strong> (always degrees, whatever
+<code>&lt;compiler angle&gt;</code> says), default 45. The horizontal field of view follows from the image's aspect
+ratio, so the same camera shows more on the sides in a 16:9 image than in a 4:3 one. Small values zoom in (a
+telephoto lens); large values give a wide-angle look — our FPV camera uses 90°, typical for racing-drone cameras.</p>
+
+<h2>Projection: perspective, orthographic, fisheye</h2>
+
+<p>The <code>projection</code> attribute selects how 3D points become pixels:</p>
+<ul>
+<li><code>perspective</code> (default) — a pinhole camera, like your eye: far things look small.</li>
+<li><code>orthographic</code> — parallel projection: size doesn't change with distance. Great for technical figures and
+top-down maps. <strong><code>fovy</code> changes meaning</strong>: it becomes the height of the visible region in
+metres, not an angle.</li>
+<li><code>fisheye</code> — <em>new in 4.1</em>: a Kannala–Brandt fisheye lens model, with coefficients given in the
+<code>distortion</code> attribute.</li>
+</ul>
+
+<pre data-file="examples/ch04/camera_projection.py"><code class="language-python">"""Perspective vs orthographic projection of the same row of cubes."""
+from pathlib import Path
+
+import mujoco
+import numpy as np
+from PIL import Image, ImageDraw
+
+OUT = Path(__file__).resolve().parents[2] / "site" / "img" / "ch04" / "camera_projection.png"
+
+cubes = "\n".join(
+    f'&lt;geom type="box" size=".2 .2 .2" pos="{0.6 * (i % 2) - 0.3} {1.2 * i} .2" rgba="{0.2 + 0.15 * i} .4 .8 1"/&gt;'
+    for i in range(5))
+XML = f"""
+&lt;mujoco&gt;
+  &lt;worldbody&gt;
+    &lt;light pos="0 -2 4" dir="0 .4 -1"/&gt;
+    &lt;geom type="plane" size="6 8 .1" rgba=".85 .85 .85 1"/&gt;
+    {cubes}
+    &lt;camera name="perspective" pos="0 -4 3" xyaxes="1 0 0 0 .423 .906" fovy="45"/&gt;
+    &lt;camera name="orthographic" pos="0 -4 3" xyaxes="1 0 0 0 .423 .906"
+            projection="orthographic" fovy="3.5"/&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;
+"""
+model = mujoco.MjModel.from_xml_string(XML)
+data = mujoco.MjData(model)
+mujoco.mj_forward(model, data)
+
+tiles = []
+with mujoco.Renderer(model, 240, 320) as renderer:
+    for cam in ["perspective", "orthographic"]:
+        renderer.update_scene(data, camera=cam)
+        tile = Image.fromarray(renderer.render())
+        draw = ImageDraw.Draw(tile)
+        draw.rectangle((0, 0, 90, 15), fill=(0, 0, 0))
+        draw.text((4, 2), cam, fill=(255, 255, 255))
+        tiles.append(np.asarray(tile))
+        cam_id = model.camera(cam).id
+        proj = mujoco.mjtProjection(model.cam_projection[cam_id]).name
+        print(f"{cam:&lt;12} cam_projection = {proj}, fovy = {model.cam_fovy[cam_id]}")
+Image.fromarray(np.hstack(tiles)).save(OUT)</code></pre>
+<pre class="output">perspective  cam_projection = mjPROJ_PERSPECTIVE, fovy = 45.0
+orthographic cam_projection = mjPROJ_ORTHOGRAPHIC, fovy = 3.5</pre>
+
+<figure><img src="../img/ch04/camera_projection.png" alt="Five cubes seen with a perspective camera (shrinking with distance) and an orthographic camera (all the same size)" width="640">
+<figcaption>The same five cubes, the same camera pose. Perspective (left): far cubes shrink. Orthographic with
+<code>fovy="3.5"</code> (right): a 3.5&nbsp;m tall window, every cube the same size.</figcaption></figure>
+
+<div class="callout mj4"><div class="callout-title">MuJoCo 4 note</div><p>Older tutorials write
+<code>orthographic="true"</code>. That attribute was replaced by <code>projection="orthographic"</code> in MuJoCo 3.5
+and now fails with <code>XML Error: Schema violation: unrecognized attribute: 'orthographic'</code>.
+<code>projection="fisheye"</code> (and lens <code>distortion</code>) arrived in 4.1. According to the XML reference, the
+classic OpenGL renderer — <code>mujoco.viewer</code> and <code>mujoco.Renderer</code> — ignores lens distortion; fisheye
+images are produced by the MuJoCo Warp batch renderer. I checked: with <code>mujoco.Renderer</code>, a
+<code>fisheye</code> camera gives exactly the same pixels as a perspective one.</p></div>
+
+<h2>Other camera attributes</h2>
+
+<ul>
+<li><code>resolution="640 480"</code> and <code>output="rgb depth"</code> store the image size and image types you
+<em>intend</em> to use for this camera. They don't change what <code>mujoco.Renderer</code> produces (you pass the size
+to the renderer), but camera sensors and batch renderers can read them.</li>
+<li><code>sensorsize</code>, <code>focal</code>/<code>focalpixel</code>, <code>principal</code>/<code>principalpixel</code>
+describe a real camera's intrinsics (sensor size and focal length) instead of <code>fovy</code>. Use them when you want
+a simulated camera to match a real one; see the
+<a href="https://mujoco.readthedocs.io/en/latest/XMLreference.html#body-camera">camera reference</a>.</li>
+</ul>
+
+<h2>Choosing cameras in the viewer</h2>
+
+<p>In the interactive viewer, <kbd>]</kbd> switches to the next camera defined in the model, <kbd>[</kbd> to the previous
+one, and <kbd>Esc</kbd> returns to the free camera. The Rendering section of the left panel has the same choice as a
+list (Free, Tracking, then every model camera by name). Try it with the demo scene: <code>ball_chase</code> is a fun one
+to watch while the ball rolls.</p>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div><p>Mount cameras the way the real drone
+does: an FPV camera in the drone body with <code>mode="fixed"</code> (it must pitch and roll with the drone — that's the
+point of FPV), tilted up or down to match the real camera's mount angle, with the real lens's vertical field of view in
+<code>fovy</code>. For observing your flights, add a world camera with <code>mode="targetbody"
+target="drone"</code>, or a <code>track</code> camera in the drone body for a chase view that doesn't spin when the
+drone banks. Lesson <a href="11-07-drone-sensors.html">11.7</a> adds the full drone sensor suite.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>You add <code>&lt;camera name="c" pos="0 0 3"/&gt;</code>
+to the worldbody. What does it see?</p>
+<details class="solution"><summary>Show Solution</summary><p>The floor, from 3&nbsp;m above: with no orientation given
+the camera has the identity orientation, and cameras look along their −Z axis, which is world −Z
+(down).</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>You want a chase camera behind a car that keeps the same
+relative view when the car turns left. Which mode, and where do you put the camera?</p>
+<details class="solution"><summary>Show Solution</summary><p>Put it inside the car's body with <code>mode="fixed"</code>.
+<code>track</code> keeps a constant <em>world</em> orientation, so when the car turns, a <code>track</code> camera would
+end up looking at its side. <code>track</code> is for things whose rotation you want to ignore (a rolling ball, a
+tumbling object).</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>What is wrong with
+<code>&lt;camera name="map" pos="0 0 10" projection="orthographic" fovy="45"/&gt;</code> for a top-down map of a
+4&nbsp;m × 4&nbsp;m arena?</p>
+<details class="solution"><summary>Show Solution</summary><p>For an orthographic camera <code>fovy</code> is a length:
+this camera shows a 45&nbsp;m tall region, so the arena would be a tiny square in the middle. Use something like
+<code>fovy="4.5"</code>.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

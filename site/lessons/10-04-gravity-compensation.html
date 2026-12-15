@@ -1,0 +1,374 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="10.4">
+<article class="lesson">
+
+<p>In chapter 9 the Panda sagged a few millimetres under its own weight and lagged behind moving targets. Those are the
+symptoms of a controller that knows nothing about the robot's dynamics. This lesson adds the dynamics, one piece at a
+time: first cancelling gravity, then cancelling <em>all</em> of the robot's dynamics (computed-torque control). Along the
+way you'll meet MuJoCo's dynamics quantities — the mass matrix M(q), the bias force <code>qfrc_bias</code> and inverse
+dynamics with <code>mj_inverse</code>.</p>
+
+<h2>The equation of motion</h2>
+
+<p>Every rigid robot obeys</p>
+
+<p style="text-align:center">M(q) q̈ + c(q, q̇) = τ + τ<sub>passive</sub> + τ<sub>contact</sub></p>
+
+<ul>
+<li><strong>M(q)</strong> (nv × nv) is the <em>mass matrix</em>: how much torque it takes to accelerate each joint, including
+the coupling between joints (accelerating the shoulder pushes on the elbow). It changes with the configuration.</li>
+<li><strong>c(q, q̇)</strong> is the <em>bias force</em>: gravity plus Coriolis and centrifugal effects. MuJoCo stores it in
+<code>data.qfrc_bias</code>. When the robot is at rest, it is exactly the torque gravity exerts.</li>
+<li><strong>τ</strong> is what the actuators apply (<code>data.qfrc_actuator</code>); τ<sub>passive</sub> are springs and
+joint damping (<code>data.qfrc_passive</code>); τ<sub>contact</sub> are constraint forces.</li>
+</ul>
+
+<p>You don't need to derive any of this — MuJoCo computes it every step. Control theory courses spend weeks on it;
+<a href="http://hades.mech.northwestern.edu/index.php/Modern_Robotics">Modern Robotics</a> chapter 8 is a good free
+reference. What matters here is the idea: <em>if you know M and c, you can choose τ to cancel the robot's dynamics.</em></p>
+
+<h2>First, a robot that accepts torques</h2>
+
+<p>Menagerie's Panda actuators are position servos: <code>ctrl</code> is an angle. To apply torques of our choice we need
+<em>motor</em> actuators (force = ctrl). There are two options:</p>
+
+<ol>
+<li><strong>Write torques into <code>data.qfrc_applied</code></strong> and leave the servos alone. This works for
+experiments, but the servos still act at the same time, and <code>qfrc_applied</code> ignores the actuators' force limits.</li>
+<li><strong>Convert the actuators to motors with <code>MjSpec</code></strong>. Cleaner, and the real Panda's torque interface
+behaves this way. That is what <code>panda_torque_spec()</code> in <code>panda_utils.py</code> (<a href="10-01-forward-kinematics.html">lesson
+10.1</a>) does:</li>
+</ol>
+
+<pre><code class="language-python">spec = panda_spec(scene)
+for i in range(1, 8):
+    act = spec.actuator(f"actuator{i}")
+    act.set_to_motor()                      # gain 1, no bias: force = ctrl
+    act.ctrlrange = act.forcerange.copy()   # e.g. [-87, 87] N m
+home = spec.key("home")                     # its ctrl held 7 target ANGLES + gripper;
+home.ctrl = [0.0] * 7 + [home.ctrl[7]]      # as torques those would be wrong -&gt; zeros</code></pre>
+
+<p><code>set_to_motor()</code> is one of the <code>MjsActuator</code> helper methods (there are also
+<code>set_to_position(kp=..., kv=...)</code>, <code>set_to_velocity</code>, …) that rewrite gain and bias parameters the way
+the XML shortcuts would. Setting <code>ctrlrange</code> to the old <code>forcerange</code> keeps the real limits: ±87 N·m for
+joints 1–4, ±12 N·m for 5–7. Running <code>inspect_model</code> on the result reports
+<code>motor (force = 1 * ctrl)</code> for all seven. The gripper keeps its position servo.</p>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p>Don't forget the keyframe. Menagerie's <code>home</code> key stores <code>ctrl</code> = the home joint angles, e.g.
+−1.5708 for joint 4. After the conversion those numbers would be applied as <em>torques</em> on reset — the arm would twitch
+on the first step. That's why the helper zeroes them.</p></div>
+
+<h2>The split step: <code>mj_step1</code> and <code>mj_step2</code></h2>
+
+<p>A model-based controller needs M and c <em>for the current state</em>. After <code>mj_step</code>, the values in
+<code>data</code> belong to the state at the start of that step, one step old. MuJoCo offers a cleaner pattern:</p>
+
+<pre><code class="language-python">mujoco.mj_step1(model, data)   # positions, velocities, M, qfrc_bias, Jacobians... for the current state
+data.ctrl[:] = my_controller(model, data)   # read them, compute torques
+mujoco.mj_step2(model, data)   # finish the step (accelerations, integration) with those torques</code></pre>
+
+<p>This works with the Euler, implicit and implicitfast integrators (not RK4). All controllers in this lesson and the next
+use it.</p>
+
+<h2>Gravity compensation</h2>
+
+<p>If τ = c(q, q̇) = <code>qfrc_bias</code>, the equation of motion becomes M q̈ = τ<sub>passive</sub> +
+τ<sub>contact</sub>: the robot behaves as if it had no weight and no Coriolis forces. Compare with doing nothing:</p>
+
+<pre data-file="examples/ch10/gravity_comp.py"><code class="language-python">"""Torque-controlled Panda: no torque vs. gravity compensation with data.qfrc_bias."""
+import mujoco
+import numpy as np
+
+from panda_utils import load_panda
+
+model, data = load_panda(torque=True)        # actuator1..7 are now motors: ctrl = N m
+hand = model.body("hand").id
+
+for mode in ["zero torque", "gravity comp", "gravity comp + push"]:
+    mujoco.mj_resetDataKeyframe(model, data, model.key("home").id)
+    mujoco.mj_forward(model, data)
+    start = data.body("hand").xpos.copy()
+    while data.time &lt; 2.0:
+        mujoco.mj_step1(model, data)          # positions, velocities, M, qfrc_bias are now fresh
+        if mode == "zero torque":
+            data.ctrl[:7] = 0.0
+        else:
+            data.ctrl[:7] = data.qfrc_bias[:7]    # cancel gravity (+ Coriolis) exactly
+        data.xfrc_applied[hand] = 0.0
+        if mode.endswith("push") and 0.5 &lt; data.time &lt; 0.6:
+            data.xfrc_applied[hand, :3] = [0, 20, 0]  # 20 N sideways shove for 0.1 s
+        mujoco.mj_step2(model, data)          # finish the step with our torques
+    moved = data.body("hand").xpos - start
+    print(f"{mode:20s} hand moved {np.round(moved, 3)} m, "
+          f"speed now {np.linalg.norm(data.qvel[:7]):.3f} rad/s")</code></pre>
+<pre class="output">zero torque          hand moved [ 0.024  0.041 -0.537] m, speed now 0.204 rad/s
+gravity comp         hand moved [-0. -0. -0.] m, speed now 0.000 rad/s
+gravity comp + push  hand moved [-0.214  0.436  0.003] m, speed now 0.327 rad/s</pre>
+
+<ul>
+<li><strong>Zero torque:</strong> the arm collapses; the hand falls 54 cm.</li>
+<li><strong>Gravity compensation:</strong> the arm floats exactly where it is. Not a micrometre of sag — compare the 6.7 mm of
+the position servos.</li>
+<li><strong>Compensation + push:</strong> a 20 N sideways shove of 0.1 s sends the arm drifting half a metre, still moving
+after 2 s. A gravity-compensated arm is "weightless" but has no stiffness: nothing pulls it back. This is how robots
+are put into "hand-guiding" mode for teaching by demonstration.</li>
+</ul>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div>
+<p>Gravity compensation is a <em>feed-forward</em> term: it doesn't react to errors, it predicts the load and cancels
+it in advance. Feedback (like PD) is then only needed for what the prediction can't know. Almost every real arm
+controller has a gravity term, and so does every drone controller — the hover thrust m·g is the drone's gravity
+compensation.</p></div>
+
+<h2>Three controllers compared</h2>
+
+<p>Now track a 1.5 s minimum-jerk move with three torque controllers, all with the same gains K<sub>p</sub> = 100,
+K<sub>d</sub> = 20 (with e = q<sub>des</sub> − q):</p>
+
+<ol>
+<li><strong>PD:</strong> τ = K<sub>p</sub> e + K<sub>d</sub> ė — what you wrote in <a href="05-03-pd-controller.html">lesson 5.3</a>.</li>
+<li><strong>PD + gravity compensation:</strong> τ = K<sub>p</sub> e + K<sub>d</sub> ė + c(q, q̇).</li>
+<li><strong>Computed torque</strong> (also called inverse-dynamics control):
+τ = M(q) (q̈<sub>des</sub> + K<sub>p</sub> e + K<sub>d</sub> ė) + c(q, q̇) − τ<sub>passive</sub>.</li>
+</ol>
+
+<p>The third one deserves an explanation. Substitute it into the equation of motion (no contacts): M q̈ + c = M(q̈<sub>des</sub>
++ K<sub>p</sub> e + K<sub>d</sub> ė) + c. Cancel c and multiply by M<sup>−1</sup>: q̈ = q̈<sub>des</sub> + K<sub>p</sub> e + K<sub>d</sub> ė,
+i.e. ë + K<sub>d</sub> ė + K<sub>p</sub> e = 0. Every joint now behaves like an independent, identical mass-spring-damper on
+its error, whatever the arm's configuration — the nonlinear robot has been turned into seven simple linear systems.
+K<sub>d</sub> = 2√K<sub>p</sub> makes them critically damped (fastest return without overshoot). The −τ<sub>passive</sub> term
+cancels the model's joint damping too, since the controller knows about it.</p>
+
+<p>The dense mass matrix comes from <code>mj_fullM</code>:</p>
+
+<pre data-file="examples/ch10/joint_control_compare.py"><code class="language-python">"""Track a joint trajectory with three torque controllers: PD, PD + gravity, computed torque."""
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import mujoco
+import numpy as np
+
+from panda_utils import load_panda
+
+model, data = load_panda(torque=True)
+HOME = model.key("home").qpos[:7].copy()
+GOAL = np.array([0.6, 0.5, -0.3, -1.6, 0.4, 2.0, 0.0])
+T = 1.5                                      # move duration (s); then hold until 2.5 s
+KP, KD = 100.0, 20.0                         # same gains for every controller (KD = 2 sqrt(KP))
+M = np.zeros((model.nv, model.nv))
+
+
+def reference(t):
+    """Min-jerk position, velocity and acceleration at time t."""
+    s = min(t / T, 1.0)
+    pos = 10 * s**3 - 15 * s**4 + 6 * s**5
+    vel = (30 * s**2 - 60 * s**3 + 30 * s**4) / T if t &lt; T else 0.0
+    acc = (60 * s - 180 * s**2 + 120 * s**3) / T**2 if t &lt; T else 0.0
+    d = GOAL - HOME
+    return HOME + d * pos, d * vel, d * acc
+
+
+fig, ax = plt.subplots(2, 1, figsize=(6.4, 4.8), sharex=True)
+for name in ["PD", "PD + gravity comp", "computed torque"]:
+    mujoco.mj_resetDataKeyframe(model, data, model.key("home").id)
+    log_t, log_err = [], []
+    while data.time &lt; 2.5:
+        mujoco.mj_step1(model, data)              # fresh M and qfrc_bias for this state
+        q_d, qd_d, qdd_d = reference(data.time)
+        e, e_dot = q_d - data.qpos[:7], qd_d - data.qvel[:7]
+        if name == "PD":
+            tau = KP * e + KD * e_dot
+        elif name == "PD + gravity comp":
+            tau = KP * e + KD * e_dot + data.qfrc_bias[:7]
+        else:                     # tau = M(q) (qdd_d + KP e + KD e_dot) + bias - passive
+            mujoco.mj_fullM(model, data, M)       # dense 9x9 mass matrix (MuJoCo &gt;= 3.10 signature)
+            tau = M[:7, :7] @ (qdd_d + KP * e + KD * e_dot) + data.qfrc_bias[:7]
+            tau -= data.qfrc_passive[:7]          # the model's joint damping is known too
+        data.ctrl[:7] = tau                       # clipped to +-87 / +-12 N m by ctrlrange
+        mujoco.mj_step2(model, data)
+        log_t.append(data.time)
+        log_err.append(e.copy())
+    err = np.array(log_err)
+    print(f"{name:18s} max |error| {np.abs(err).max():.4f} rad, "
+          f"final |error| {np.abs(err[-1]).max():.5f} rad")
+    ax[0].plot(log_t, err[:, 1], label=name)
+    ax[1].plot(log_t, err[:, 3], label=name)
+ax[0].set_ylabel("joint2 error (rad)")
+ax[1].set_ylabel("joint4 error (rad)")
+ax[1].set_xlabel("time (s)")
+ax[0].legend(fontsize=8)
+fig.tight_layout()
+fig.savefig(Path(__file__).resolve().parents[2] / "site/img/ch10/joint_control_compare.png", dpi=110)</code></pre>
+<pre class="output">PD                 max |error| 0.4295 rad, final |error| 0.31042 rad
+PD + gravity comp  max |error| 0.0362 rad, final |error| 0.00149 rad
+computed torque    max |error| 0.0002 rad, final |error| 0.00000 rad</pre>
+
+<figure><img src="../img/ch10/joint_control_compare.png" alt="Tracking errors of joints 2 and 4 over 2.5 s: PD drifts to -0.31 and 0.13 rad, PD plus gravity compensation stays within a few hundredths, computed torque is a flat line at zero" width="640">
+<figcaption>Tracking error of joints 2 and 4 under the three controllers.</figcaption></figure>
+
+<ul>
+<li><strong>PD alone</strong> with these modest gains can't hold the arm up: 0.31 rad of steady-state sag. You'd need gains
+like the Menagerie servos' (kp = 4500) to make it small, and high gains amplify noise and excite vibrations on a real
+robot.</li>
+<li><strong>PD + gravity</strong> removes the sag (final error 0.0015 rad); what remains during the move is the inertia
+the PD terms have to fight.</li>
+<li><strong>Computed torque</strong> tracks to 0.0002 rad — because the controller's model is <em>exactly</em> the simulated
+robot. On a real robot, masses and friction are only approximately known; the 10.x quiz shows what a 20 % model error
+does.</li>
+</ul>
+
+<div class="callout mj4"><div class="callout-title">MuJoCo 4 note</div>
+<p>Two API changes from late 3.x matter here. <code>mj_fullM</code> takes <code>data</code> since 3.10:
+<code>mujoco.mj_fullM(model, data, M)</code> (old tutorials write <code>mj_fullM(model, M, data.qM)</code>). And
+<code>data.qM</code>, the packed mass matrix that old code passed around, was removed in 3.11. Use <code>mj_fullM</code> for a
+dense matrix, or functions like <code>mj_mulM</code> / <code>mj_solveM</code> to multiply or solve with M without forming it.</p></div>
+
+<h2>Inverse dynamics: <code>mj_inverse</code></h2>
+
+<p>Computed torque answers the question "what τ produces this q̈?". MuJoCo has a function for exactly that:
+set <code>data.qacc</code>, call <code>mj_inverse</code>, and read the generalized force from <code>data.qfrc_inverse</code>.
+It accounts for everything the forward dynamics does (gravity, Coriolis, passive forces, constraints):</p>
+
+<pre data-file="examples/ch10/inverse_dynamics.py"><code class="language-python">"""mj_inverse: 'which forces produce this acceleration?' -- and a check with mj_forward."""
+import mujoco
+import numpy as np
+
+from panda_utils import load_panda
+
+model, data = load_panda(torque=True)
+np.set_printoptions(precision=3, suppress=True)
+data.qpos[:7] = [0.2, 0.3, -0.1, -1.8, 0.1, 1.9, 0.5]
+data.qvel[:7] = [0.5, -0.3, 0.2, 0.4, -0.6, 0.3, 1.0]      # moving, so Coriolis terms matter
+qacc_wanted = np.zeros(model.nv)
+qacc_wanted[:7] = [1.0, -2.0, 0.5, 1.5, 0.0, -1.0, 2.0]
+
+# 1) by hand:  tau = M qacc + qfrc_bias - qfrc_passive
+mujoco.mj_forward(model, data)                 # fills M, qfrc_bias, qfrc_passive for this state
+M = np.zeros((model.nv, model.nv))
+mujoco.mj_fullM(model, data, M)
+tau_hand = M @ qacc_wanted + data.qfrc_bias - data.qfrc_passive
+
+# 2) with mj_inverse (set qacc first!)
+data.qacc[:] = qacc_wanted
+mujoco.mj_inverse(model, data)
+print("by hand   :", tau_hand[:7])
+print("mj_inverse:", data.qfrc_inverse[:7])
+
+# 3) apply those torques and let forward dynamics compute the acceleration
+data.ctrl[:7] = data.qfrc_inverse[:7]
+mujoco.mj_forward(model, data)
+print("resulting qacc:", data.qacc[:7])
+print("wanted qacc   :", qacc_wanted[:7])</code></pre>
+<pre class="output">by hand   : [  3.421 -46.125   1.972  25.895   0.178   2.432   1.204]
+mj_inverse: [  3.421 -46.125   1.972  25.895   0.178   2.432   1.204]
+resulting qacc: [ 1.  -2.   0.5  1.5  0.  -1.   2. ]
+wanted qacc   : [ 1.  -2.   0.5  1.5  0.  -1.   2. ]</pre>
+
+<p>Our hand-made M q̈ + c − τ<sub>passive</sub> and <code>mj_inverse</code> agree, and feeding those torques into the forward
+dynamics reproduces the requested acceleration exactly. So a computed-torque controller can also be written as
+"set <code>qacc</code> to q̈<sub>des</sub> + K<sub>p</sub>e + K<sub>d</sub>ė, call <code>mj_inverse</code>, send
+<code>qfrc_inverse</code>" — on a scratch <code>MjData</code>, since <code>mj_inverse</code> overwrites fields.
+<code>mj_inverse</code> is also how you'd compute the torques a recorded human or animal motion requires.</p>
+
+<h2>Letting MuJoCo compensate gravity: <code>gravcomp</code></h2>
+
+<p>Sometimes you want gravity compensation without writing a torque controller — for example to keep using Menagerie's
+position servos, but without the sag. MJCF has two attributes for that:</p>
+
+<ul>
+<li><a href="https://mujoco.readthedocs.io/en/latest/XMLreference.html#body-gravcomp">body <code>gravcomp</code></a>: an
+upward force on the body's centre of mass, as a fraction of its weight. <code>gravcomp="1"</code> cancels gravity exactly
+(values above 1 make it buoyant).</li>
+<li><a href="https://mujoco.readthedocs.io/en/latest/XMLreference.html#body-joint-actuatorgravcomp">joint
+<code>actuatorgravcomp</code></a>: if true, the compensation force on that joint is counted as an <em>actuator</em> force
+(<code>qfrc_actuator</code>) instead of a passive one (<code>qfrc_passive</code>). That is closer to reality — on a real robot the
+motors produce it — and lets joint-level actuator force limits (<code>actuatorfrcrange</code>) include it.</li>
+</ul>
+
+<pre data-file="examples/ch10/gravcomp_attribute.py"><code class="language-python">"""Let MuJoCo cancel gravity for you: the body 'gravcomp' and joint 'actuatorgravcomp' attributes."""
+import mujoco
+import numpy as np
+
+from panda_utils import panda_spec
+
+
+def hold_home(spec, seconds=2.0):
+    """Hold the 'home' pose with Menagerie's position servos; return sag and joint2 forces."""
+    model = spec.compile()
+    data = mujoco.MjData(model)
+    mujoco.mj_resetDataKeyframe(model, data, model.key("home").id)
+    mujoco.mj_forward(model, data)
+    z0 = data.site("ee").xpos[2]
+    while data.time &lt; seconds:
+        mujoco.mj_step(model, data)
+    j2 = model.joint("joint2").dofadr[0]
+    return ((z0 - data.site("ee").xpos[2]) * 1000, data.qfrc_gravcomp[j2],
+            data.qfrc_passive[j2], data.qfrc_actuator[j2])
+
+
+spec = panda_spec()
+print("plain Menagerie Panda : sag %.2f mm | joint2 gravcomp %.2f passive %.2f actuator %.2f"
+      % hold_home(spec))
+
+for body in spec.bodies:                      # every body: upward force = 1 x its weight
+    if body.name != "world":
+        body.gravcomp = 1.0
+print("gravcomp=1 on bodies  : sag %.2f mm | joint2 gravcomp %.2f passive %.2f actuator %.2f"
+      % hold_home(spec))
+
+for joint in spec.joints:                     # route that force through the actuators
+    joint.actgravcomp = True                  # XML: &lt;joint actuatorgravcomp="true"&gt;
+print("+ actuatorgravcomp    : sag %.2f mm | joint2 gravcomp %.2f passive %.2f actuator %.2f"
+      % hold_home(spec))</code></pre>
+<pre class="output">plain Menagerie Panda : sag 6.72 mm | joint2 gravcomp 0.00 passive -0.00 actuator -29.62
+gravcomp=1 on bodies  : sag -0.00 mm | joint2 gravcomp -29.36 passive -29.36 actuator 0.00
++ actuatorgravcomp    : sag -0.00 mm | joint2 gravcomp -29.36 passive 0.00 actuator -29.36</pre>
+
+<p>The plain Menagerie Panda sags 6.72 mm because its servo has to produce −29.6 N·m on joint 2 through an angle error.
+With <code>gravcomp = 1</code> on every body, <code>qfrc_gravcomp</code> supplies those −29.4 N·m as a passive force, the servo
+has nothing left to do, and the sag is gone. With <code>actuatorgravcomp</code> the same force shows up as an actuator force
+instead. In XML you'd write <code>&lt;body name="link1" gravcomp="1"&gt;</code> and
+<code>&lt;joint actuatorgravcomp="true"/&gt;</code> (typically in a default class).</p>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p><code>gravcomp</code> is a convenience that makes a model easier to control, not a free lunch: it compensates gravity
+<em>perfectly</em> and for free. If you are developing a controller you will run on a real robot, compensate gravity in
+your controller (with <code>qfrc_bias</code> or your own model), so that you learn how it behaves with imperfect
+compensation and torque limits.</p></div>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>Your hover controller in <a href="11-03-hover.html">lesson 11.3</a> will be "PD + gravity compensation" in one
+dimension: thrust = m·g + K<sub>p</sub> e<sub>z</sub> + K<sub>d</sub> ė<sub>z</sub>. And the attitude controllers of advanced
+drones are computed-torque controllers: τ = J ω̇<sub>des</sub> + ω × Jω, with J the inertia matrix — the drone version of
+M q̈ + c.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>The robot is at rest (q̇ = 0). What physical quantity does
+<code>data.qfrc_bias</code> contain?</p>
+<details class="solution"><summary>Show Solution</summary><p>The generalized gravity force: the joint torques needed to hold
+the robot still against gravity. (Coriolis/centrifugal terms vanish at zero velocity.)</p></details></div>
+<div class="question"><p><strong>Question #2</strong></p><p>Why would writing <code>data.ctrl[:7] = data.qfrc_bias[:7]</code>
+be wrong for the original Menagerie Panda?</p>
+<details class="solution"><summary>Show Solution</summary><p>Its actuators are position servos: <code>ctrl</code> is a target
+angle, so you'd be commanding angles like −29.6 rad (clamped to the ctrlrange). Convert the actuators to motors first, or
+add the torques to <code>qfrc_applied</code>.</p></details></div>
+<div class="question"><p><strong>Question #3</strong></p><p>With computed torque and K<sub>p</sub> = 100, what K<sub>d</sub> gives
+critical damping, and what is the time constant of the error dynamics?</p>
+<details class="solution"><summary>Show Solution</summary><p>K<sub>d</sub> = 2√100 = 20. The error obeys ë + 20ė + 100e = 0, a
+double pole at −10 rad/s, so errors decay like e<sup>−10t</sup> (time constant 0.1 s).</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

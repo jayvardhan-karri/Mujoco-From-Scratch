@@ -1,0 +1,273 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="10.2">
+<article class="lesson">
+
+<p>Forward kinematics tells you <em>where</em> the hand is. Almost everything else in manipulation — inverse kinematics,
+Cartesian control, force control — needs to know how the hand <em>moves</em> when the joints move. That relationship is
+captured by one matrix, the <strong>Jacobian</strong>, and it is the single most important object in this chapter.</p>
+
+<h2>What the Jacobian maps</h2>
+
+<p>Let q̇ be the vector of joint velocities (for the Panda, 9 numbers: 7 arm joints + 2 fingers — the length is
+<code>model.nv</code>). Let v be the linear velocity of the EE site (3 numbers, m/s) and ω its angular velocity (3 numbers,
+rad/s), both in world coordinates. For any configuration q there are matrices J<sub>p</sub> and J<sub>r</sub> such that</p>
+
+<p style="text-align:center">v = J<sub>p</sub>(q) · q̇ &nbsp;&nbsp;&nbsp;&nbsp; ω = J<sub>r</sub>(q) · q̇</p>
+
+<p>Each is 3 × nv. Stacked, J = [J<sub>p</sub>; J<sub>r</sub>] is 6 × nv. In words: <strong>column j of the Jacobian is the
+velocity the site would have if joint j alone turned at 1 rad/s</strong> (or slid at 1 m/s). Because velocities simply
+add up, the total motion is the sum of the columns weighted by the joint speeds — which is exactly what a matrix–vector
+product computes (<a href="01-04-vectors-matrices.html">lesson 1.4</a>).</p>
+
+<p>The Jacobian depends on q: the same joint motion moves the hand differently when the arm is folded than when it is
+stretched out. So you recompute it whenever the configuration changes.</p>
+
+<h2>Computing it: <code>mj_jacSite</code></h2>
+
+<p>MuJoCo computes Jacobians of bodies, geoms, sites or arbitrary points. For a site:
+<code>mujoco.mj_jacSite(model, data, jacp, jacr, site_id)</code>, where <code>jacp</code> and <code>jacr</code> are arrays of
+shape <code>(3, model.nv)</code> that MuJoCo fills in (pass <code>None</code> for one you don't need).</p>
+
+<pre data-file="examples/ch10/jacobian_basics.py"><code class="language-python">"""Compute the end-effector Jacobian with mj_jacSite and check what it means: v = J @ qdot."""
+import mujoco
+import numpy as np
+
+from panda_utils import load_panda
+
+model, data = load_panda()
+np.set_printoptions(precision=3, suppress=True)
+site_id = model.site("ee").id
+
+jacp = np.zeros((3, model.nv))      # linear part:  3 rows (vx, vy, vz), one column per DoF
+jacr = np.zeros((3, model.nv))      # angular part: 3 rows (wx, wy, wz)
+mujoco.mj_jacSite(model, data, jacp, jacr, site_id)
+print("nv =", model.nv, " jacp shape:", jacp.shape)
+print("jacp (arm columns):\n", jacp[:, :7])
+print("jacr (arm columns):\n", jacr[:, :7])
+
+# Column j answers: "if only joint j moves at 1 rad/s, how does the site move?"
+# So for any joint velocity vector qdot:  site velocity = J @ qdot.
+qdot = np.zeros(model.nv)
+qdot[:7] = [0.1, -0.2, 0.0, 0.3, 0.0, -0.1, 0.5]
+print("J @ qdot  (lin):", jacp @ qdot, " (ang):", jacr @ qdot)
+
+# Compare with MuJoCo's own velocity computation for the site.
+data.qvel[:] = qdot
+mujoco.mj_forward(model, data)
+vel6 = np.zeros(6)                  # [angular(3), linear(3)] in the WORLD frame (flg_local=0)
+mujoco.mj_objectVelocity(model, data, mujoco.mjtObj.mjOBJ_SITE, site_id, vel6, 0)
+print("mj_objectVelocity (lin):", vel6[3:], " (ang):", vel6[:3])</code></pre>
+<pre class="output">nv = 9  jacp shape: (3, 9)
+jacp (arm columns):
+ [[ 0.     0.188  0.     0.128  0.     0.21   0.   ]
+ [ 0.554  0.     0.554  0.     0.21   0.     0.   ]
+ [ 0.    -0.554  0.     0.472  0.     0.088  0.   ]]
+jacr (arm columns):
+ [[ 0.  0.  0.  0.  1.  0.  0.]
+ [ 0.  1.  0. -1.  0. -1.  0.]
+ [ 1.  0.  1.  0.  0.  0. -1.]]
+J @ qdot  (lin): [-0.02   0.055  0.244]  (ang): [ 0.  -0.4 -0.4]
+mj_objectVelocity (lin): [-0.02   0.055  0.244]  (ang): [ 0.  -0.4 -0.4]</pre>
+
+<p>You can read the physics off the numbers at the <code>home</code> pose:</p>
+<ul>
+<li><strong>Column 1 (joint1, the vertical base axis)</strong>: linear (0, 0.554, 0), angular (0, 0, 1). Spinning the base
+at 1 rad/s rotates everything about the world z axis, and the TCP, 0.554 m in front of the base, moves sideways at
+0.554 m/s.</li>
+<li><strong>Column 7 (joint7, the wrist axis through the fingers)</strong>: linear all zero, angular (0, 0, −1). Turning the
+last joint rotates the gripper in place — the TCP lies on that axis, so it doesn't move. (The −1: at home the hand points
+down, so its z axis is world −z.)</li>
+<li><strong>Columns 8–9</strong> (not printed) belong to the finger joints: moving a finger doesn't move the TCP site,
+which is on the hand body, so those columns are zero.</li>
+</ul>
+
+<p>The last two lines are the real test: we pick a joint velocity, compute <code>jacp @ qdot</code>, then give the robot
+that velocity, call <code>mj_forward</code>, and ask MuJoCo for the site's actual velocity with
+<code>mj_objectVelocity</code> (which returns [angular, linear], in the world frame when the last argument is 0). They
+agree.</p>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p><code>mj_jacSite</code> uses quantities that <code>mj_kinematics</code> does <em>not</em> compute: the "com-based" motion
+axes and subtree centres of mass made by <code>mj_comPos</code>. If you call only <code>mj_kinematics</code> after changing
+<code>qpos</code>, the Jacobian is silently wrong — in the next example the error was 0.4 when the author left
+<code>mj_comPos</code> out. Call <code>mj_kinematics</code> <em>and</em> <code>mj_comPos</code>, or simply
+<code>mj_forward</code>. Inside a simulation loop, <code>mj_step</code> (or <code>mj_step1</code>) has already done
+this.</p></div>
+
+<h2>Checking the Jacobian with finite differences</h2>
+
+<p>"Trust, but verify" is a good habit with any derivative. The Jacobian is the derivative of the site pose with respect
+to q, so we can approximate each column numerically: nudge joint j by a tiny ε, recompute FK, and divide the change by
+ε.</p>
+
+<pre data-file="examples/ch10/jacobian_check.py"><code class="language-python">"""Verify mj_jacSite numerically: nudge each joint a tiny bit and watch the site move."""
+import mujoco
+import numpy as np
+
+from panda_utils import load_panda
+
+model, data = load_panda()
+site_id = model.site("ee").id
+data.qpos[:7] = [0.3, -0.2, 0.4, -2.0, 0.5, 1.8, 0.8]     # some non-special pose
+mujoco.mj_kinematics(model, data)
+mujoco.mj_comPos(model, data)                  # mj_jac* also needs this (mj_forward does both)
+
+jacp, jacr = np.zeros((3, model.nv)), np.zeros((3, model.nv))
+mujoco.mj_jacSite(model, data, jacp, jacr, site_id)
+
+q0 = data.qpos.copy()
+p0 = data.site_xpos[site_id].copy()
+quat0 = data.site_xquat[site_id].copy()
+eps = 1e-6
+jacp_fd, jacr_fd = np.zeros((3, 7)), np.zeros((3, 7))
+for j in range(7):
+    data.qpos[:] = q0
+    data.qpos[j] += eps                               # nudge joint j
+    mujoco.mj_kinematics(model, data)
+    jacp_fd[:, j] = (data.site_xpos[site_id] - p0) / eps
+    # orientation change: dq = q_new * conj(q_old), turned into a rotation vector (world frame)
+    conj0, dq, omega = np.zeros(4), np.zeros(4), np.zeros(3)
+    mujoco.mju_negQuat(conj0, quat0)
+    mujoco.mju_mulQuat(dq, data.site_xquat[site_id], conj0)
+    mujoco.mju_quat2Vel(omega, dq, eps)               # = rotation vector / eps
+    jacr_fd[:, j] = omega
+
+print("max |jacp - finite diff| =", np.abs(jacp[:, :7] - jacp_fd).max())
+print("max |jacr - finite diff| =", np.abs(jacr[:, :7] - jacr_fd).max())</code></pre>
+<pre class="output">max |jacp - finite diff| = 2.0541586520650412e-07
+max |jacr - finite diff| = 4.033622325039232e-10</pre>
+
+<p>The position part is straightforward: (p(q + ε e<sub>j</sub>) − p(q)) / ε. For orientation we can't subtract
+quaternions, so we compute the <em>rotation</em> that takes the old orientation to the new one,
+Δq = q<sub>new</sub> · q<sub>old</sub><sup>−1</sup> (<code>mju_negQuat</code> gives the inverse of a unit quaternion,
+<code>mju_mulQuat</code> multiplies), and turn it into a rotation vector — axis times angle — with
+<code>mju_quat2Vel(omega, dq, eps)</code>, which also divides by ε. The agreement (10⁻⁷ for position, limited by the
+finite-difference approximation itself, and 10⁻¹⁰ for rotation) confirms both MuJoCo's Jacobian and our understanding of
+its frame: <strong>world coordinates</strong>, for both parts.</p>
+
+<div class="callout tip"><div class="callout-title">Tip</div>
+<p>This "rotation difference as a world-frame vector" will reappear in <a href="10-03-inverse-kinematics.html">lesson
+10.3</a> as the orientation error of inverse kinematics. Keep the three-function recipe in mind: negQuat, mulQuat,
+quat2Vel.</p></div>
+
+<h2>Singularities: when the Jacobian loses rank</h2>
+
+<p>The Panda's position Jacobian J<sub>p</sub> (arm columns only) is 3 × 7: seven joint speeds map onto three Cartesian
+speeds. Normally you can move the hand in <em>any</em> direction — the matrix has full rank 3. At special
+configurations, called <strong>singularities</strong>, some direction becomes impossible: no combination of joint
+speeds produces it, and the rank drops.</p>
+
+<p>The easiest singularity to picture is the edge of the workspace. When the arm is fully stretched, the hand can't
+move further outward no matter what the joints do. The next program blends from a bent pose to the most stretched-out
+pose (found with a small optimisation) and measures three things:</p>
+
+<ul>
+<li>the <strong>smallest singular value</strong> of J<sub>p</sub> — the singular value decomposition (SVD) describes how a
+matrix stretches vectors in different directions; the smallest stretch tells you the "weakest" direction, and 0 means a
+direction is lost;</li>
+<li><strong>Yoshikawa's manipulability</strong> w = √det(J J<sup>T</sup>), which is the product of all singular values — a
+single "how dexterous is this pose" number;</li>
+<li>the joint speed needed to move the hand <em>outward</em> at 0.1 m/s, computed with the pseudo-inverse
+<code>np.linalg.pinv</code> (the least-squares way to "invert" a non-square matrix).</li>
+</ul>
+
+<pre data-file="examples/ch10/singularity.py"><code class="language-python">"""Stretch the Panda out to the edge of its workspace and watch the Jacobian lose rank."""
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import mujoco
+import numpy as np
+
+from panda_utils import load_panda
+
+model, data = load_panda()
+site_id = model.site("ee").id
+shoulder = np.array([0, 0, 0.333])          # joint2 axis (link1 is 0.333 m above the base)
+jacp, jacr = np.zeros((3, model.nv)), np.zeros((3, model.nv))
+
+BENT = np.array([0, 0.3, 0, -2.2, 0, 2.5, 0])
+STRETCHED = np.array([0, 1.0, 0, -0.467, 0, 2.957, 0])   # hand as far from the shoulder as it gets
+
+blend = np.linspace(0, 1, 201)
+reach, manip, sigma_min, qdot_norm = [], [], [], []
+for s in blend:
+    data.qpos[:7] = BENT + s * (STRETCHED - BENT)
+    mujoco.mj_forward(model, data)          # kinematics + what mj_jacSite needs
+    mujoco.mj_jacSite(model, data, jacp, jacr, site_id)
+    Jp = jacp[:, :7]                        # position Jacobian of the 7 arm joints (3x7)
+    outward = data.site_xpos[site_id] - shoulder
+    reach.append(np.linalg.norm(outward))
+    manip.append(np.sqrt(np.linalg.det(Jp @ Jp.T)))          # Yoshikawa manipulability
+    sigma_min.append(np.linalg.svd(Jp, compute_uv=False).min())
+    v = 0.1 * outward / np.linalg.norm(outward)              # move outward at 0.1 m/s
+    qdot_norm.append(np.linalg.norm(np.linalg.pinv(Jp) @ v))  # joint speed this needs
+
+for k in [0, 100, 180, 195, 199, 200]:
+    print(f"s = {blend[k]:.3f}  reach = {reach[k]:.4f} m  manipulability = {manip[k]:.5f}  "
+          f"sigma_min = {sigma_min[k]:.5f}  |qdot| = {qdot_norm[k]:9.2f} rad/s")
+
+fig, ax = plt.subplots(2, 1, figsize=(6.4, 4.8), sharex=True)
+ax[0].plot(blend, manip, label="manipulability $\\sqrt{\\det(J J^T)}$")
+ax[0].plot(blend, sigma_min, label="smallest singular value")
+ax[0].legend(fontsize=8)
+ax[1].semilogy(blend, qdot_norm)
+ax[1].set_ylabel("|qdot| for 0.1 m/s\noutward (rad/s)")
+ax[1].set_xlabel("blend s   (0 = bent pose, 1 = fully stretched)")
+fig.tight_layout()
+fig.savefig(Path(__file__).resolve().parents[2] / "site/img/ch10/singularity.png", dpi=110)</code></pre>
+<pre class="output">s = 0.000  reach = 0.5880 m  manipulability = 0.17519  sigma_min = 0.25855  |qdot| =      0.37 rad/s
+s = 0.500  reach = 0.8496 m  manipulability = 0.20044  sigma_min = 0.17594  |qdot| =      0.56 rad/s
+s = 0.900  reach = 0.9434 m  manipulability = 0.04254  sigma_min = 0.03781  |qdot| =      2.64 rad/s
+s = 0.975  reach = 0.9472 m  manipulability = 0.01035  sigma_min = 0.00949  |qdot| =     10.54 rad/s
+s = 0.995  reach = 0.9474 m  manipulability = 0.00206  sigma_min = 0.00191  |qdot| =     52.48 rad/s
+s = 1.000  reach = 0.9474 m  manipulability = 0.00001  sigma_min = 0.00001  |qdot| =   7402.79 rad/s</pre>
+
+<figure><img src="../img/ch10/singularity_poses.png" alt="Left: the Panda with a bent elbow, gripper pointing down near the floor. Right: the Panda stretched almost horizontally, gripper pointing forward" width="640">
+<figcaption>The bent start pose (s = 0) and the fully stretched, singular pose (s = 1).</figcaption></figure>
+
+<figure><img src="../img/ch10/singularity.png" alt="Top: manipulability and smallest singular value both falling to zero as the blend goes to 1. Bottom: required joint speed on a log scale shooting up near s = 1" width="640">
+<figcaption>As the arm stretches out, the Jacobian loses rank and the joint speeds needed for an outward motion explode.</figcaption></figure>
+
+<p>Near the singularity the required joint speed goes from 0.37 rad/s to 52 rad/s at s = 0.995 and thousands of rad/s at
+s = 1 — physically impossible. This is why controllers that "invert" the Jacobian behave violently near singularities,
+and why lesson 10.3 uses a <em>damped</em> inverse. Other classic Panda singularities are internal: for example when two
+wrist axes line up, one rotation can be produced in two ways and another not at all.</p>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div>
+<p>A small singular value means a direction in which the robot is <em>weak</em>: it needs huge joint speeds to move that
+way, and conversely it can resist large forces in that direction with tiny torques (because τ = J<sup>T</sup> F, as lesson
+<a href="10-05-impedance-control.html">10.5</a> shows). Good motion planners keep robots away from singular poses;
+manipulability is a common cost term for that.</p></div>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>Drones have their own "Jacobians": the <em>mixer matrix</em> that maps the four rotor thrusts to total thrust and three
+body torques (<a href="11-04-attitude-mixer.html">lesson 11.4</a>) is exactly that kind of linear map, and the same SVD
+reasoning tells you which commands are hard to produce (yaw torque, typically, which comes only from rotor drag).</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>For the Panda, what are the shapes of <code>jacp</code>,
+<code>jacr</code>, and the stacked arm Jacobian you'd use for a 6-D pose task?</p>
+<details class="solution"><summary>Show Solution</summary><p>(3, 9), (3, 9) — one column per DoF in <code>qvel</code> — and
+(6, 7) after stacking and keeping only the 7 arm columns.</p></details></div>
+<div class="question"><p><strong>Question #2</strong></p><p>At the home pose, column 1 of <code>jacp</code> is (0, 0.554,
+0). If joint 1 turns at −0.5 rad/s and all other joints are still, what is the TCP's linear velocity?</p>
+<details class="solution"><summary>Show Solution</summary><p>−0.5 × (0, 0.554, 0) = (0, −0.277, 0) m/s: 0.28 m/s toward −y.</p></details></div>
+<div class="question"><p><strong>Question #3</strong></p><p>You compute a Jacobian after setting <code>qpos</code> and calling
+only <code>mj_kinematics</code>. It doesn't match finite differences. Why?</p>
+<details class="solution"><summary>Show Solution</summary><p>The Jacobian functions also need the output of
+<code>mj_comPos</code>. Call it after <code>mj_kinematics</code>, or use <code>mj_forward</code>.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

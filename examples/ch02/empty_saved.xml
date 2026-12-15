@@ -1,0 +1,5 @@
+<mujoco model="MuJoCo Model">
+  <compiler angle="radian"/>
+
+  <worldbody/>
+</mujoco>

@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="1.7">
+<article class="lesson">
+
+<p>Printed numbers are fine for ten values; a simulation produces thousands. A plot shows at a glance whether a
+controller overshoots, a contact chatters or a pendulum loses energy — things that are almost invisible in a column of
+numbers. <strong>Matplotlib</strong> is Python's standard plotting library. This lesson teaches the small subset you'll
+use throughout the course: line plots, labels, subplots and saving PNG files, ending with a plot of a real MuJoCo
+simulation.</p>
+
+<h2>Your first plot</h2>
+
+<pre data-file="examples/ch01/plot_line.py"><code class="language-python"># The smallest useful Matplotlib program: one line plot, labelled, saved as a PNG.
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import numpy as np
+
+OUT = Path(__file__).resolve().parents[2] / "site" / "img" / "ch01" / "plot_line.png"
+
+t = np.linspace(0.0, 1.0, 101)          # 101 time points from 0 to 1 s
+z = 1.0 - 0.5 * 9.81 * t**2             # free-fall height for each of them
+
+fig, ax = plt.subplots(figsize=(6, 3.5))   # a figure containing one set of axes
+ax.plot(t, z, label="free fall from 1 m")
+ax.axhline(0.0, color="gray", linewidth=1)  # a horizontal reference line at z = 0
+ax.set_xlabel("time t (s)")
+ax.set_ylabel("height z (m)")
+ax.set_title("Free fall")
+ax.grid(True, alpha=0.3)
+ax.legend()
+fig.tight_layout()                       # avoid labels being cut off
+fig.savefig(OUT, dpi=110)
+print("saved", OUT.name)
+# plt.show()   # uncomment to also open the plot in a window</code></pre>
+
+<pre class="output">saved plot_line.png</pre>
+
+<figure><img src="../img/ch01/plot_line.png" alt="Line plot of height against time for a free fall from 1 m, crossing zero at about 0.45 s, with a grey horizontal line at zero" width="600">
+<figcaption>The output of <code>plot_line.py</code>.</figcaption></figure>
+
+<p>The recipe, line by line:</p>
+<ol>
+<li><code>import matplotlib.pyplot as plt</code> — the conventional import.</li>
+<li>Make the data as NumPy arrays: <code>t</code> with <code>np.linspace</code>, and <code>z</code> computed from it
+elementwise (<a href="01-02-numpy-arrays.html">lesson 1.2</a>).</li>
+<li><code>fig, ax = plt.subplots(figsize=(6, 3.5))</code> creates a <strong>figure</strong> (the whole image; size in
+inches) containing one set of <strong>axes</strong> (the plotting area with its x and y axis). Almost everything you do
+is a method on <code>ax</code>.</li>
+<li><code>ax.plot(x, y, label=...)</code> draws a line through the points. The <code>label</code> is used by the
+legend.</li>
+<li><code>ax.set_xlabel</code>, <code>ax.set_ylabel</code>, <code>ax.set_title</code>, <code>ax.grid</code>,
+<code>ax.legend</code> — the details that make a plot readable. <strong>Always label axes with units.</strong></li>
+<li><code>fig.tight_layout()</code> adjusts spacing so labels aren't cut off.</li>
+<li><code>fig.savefig(path, dpi=110)</code> writes a PNG. <code>dpi</code> (dots per inch) × figure size gives the pixel
+size: 6 × 110 = 660 pixels wide here.</li>
+</ol>
+
+<h3>Showing a window</h3>
+<p><code>plt.show()</code> opens the plot in a window, where you can zoom and pan with the toolbar. It
+<strong>blocks</strong> until you close the window, so put it at the very end of a script. The course examples save PNGs
+instead so they can run without a screen; uncomment the <code>plt.show()</code> line to see the window as well.</p>
+
+<div class="callout tip"><div class="callout-title">Tip</div>
+<p>Call <code>savefig</code> <em>before</em> <code>show</code>. Once the window is closed, pyplot forgets the figure,
+so a later <code>plt.savefig(...)</code> saves a new, empty figure instead.</p></div>
+
+<h3>The useful options</h3>
+<table>
+<tr><th>Want</th><th>Write</th></tr>
+<tr><td>Colour, line width, style</td><td><code>ax.plot(t, z, color="tab:red", linewidth=2, linestyle="--")</code></td></tr>
+<tr><td>Markers at the data points</td><td><code>ax.plot(t, z, "o-", markersize=4)</code></td></tr>
+<tr><td>Several lines on one plot</td><td>call <code>ax.plot</code> several times, each with a <code>label</code>, then <code>ax.legend()</code></td></tr>
+<tr><td>Axis limits</td><td><code>ax.set_xlim(0, 2)</code>, <code>ax.set_ylim(-1, 1)</code></td></tr>
+<tr><td>A reference line</td><td><code>ax.axhline(0.5)</code> (horizontal), <code>ax.axvline(1.0)</code> (vertical)</td></tr>
+<tr><td>Equal scales on x and y (paths, trajectories)</td><td><code>ax.set_aspect("equal")</code></td></tr>
+<tr><td>Several settings at once</td><td><code>ax.set(xlabel="t (s)", ylabel="z (m)", title="...")</code></td></tr>
+</table>
+
+<div class="callout note"><div class="callout-title">Note</div>
+<p>You'll also see code like <code>plt.plot(...)</code>, <code>plt.xlabel(...)</code> without any <code>fig</code> or
+<code>ax</code>. That's Matplotlib's older "state-machine" style: it draws on the "current" axes. It works for one quick
+plot, but with several subplots the explicit <code>fig, ax = plt.subplots()</code> style is much clearer, so this course
+uses it everywhere.</p></div>
+
+<h2>Plotting a MuJoCo simulation</h2>
+
+<p>Now the real use case. The program below simulates a pendulum — a capsule on a hinge, starting horizontal — for
+4 seconds, <strong>logs</strong> its state into lists at every step, and draws four plots in a 2×2 grid of
+<strong>subplots</strong>:</p>
+
+<pre data-file="examples/ch01/plot_pendulum.py"><code class="language-python"># Simulate a pendulum in MuJoCo, log its state, and plot it with subplots.
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import mujoco
+import numpy as np
+
+OUT = Path(__file__).resolve().parents[2] / "site" / "img" / "ch01" / "pendulum.png"
+
+XML = """
+&lt;mujoco&gt;
+  &lt;worldbody&gt;
+    &lt;body name="arm"&gt;
+      &lt;joint name="hinge" type="hinge" axis="0 1 0" damping="0.05"/&gt;
+      &lt;geom type="capsule" fromto="0 0 0 0.5 0 0" size="0.02" mass="0.5"/&gt;
+      &lt;site name="tip" pos="0.5 0 0"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;
+"""
+model = mujoco.MjModel.from_xml_string(XML)
+data = mujoco.MjData(model)
+
+times, angles, speeds, tips = [], [], [], []
+for step in range(2000):                       # 2000 steps x 0.002 s = 4 s
+    mujoco.mj_step(model, data)
+    times.append(data.time)
+    angles.append(data.qpos[0])               # a single element: a plain number, safe to store
+    speeds.append(data.qvel[0])
+    tips.append(data.site("tip").xpos.copy())  # an array: COPY it (lesson 1.3)
+tips = np.array(tips)                          # list of 3-vectors -&gt; array of shape (N, 3)
+
+fig, axes = plt.subplots(2, 2, figsize=(8, 5.5))
+axes[0, 0].plot(times, np.degrees(angles))
+axes[0, 0].set(xlabel="time (s)", ylabel="angle (deg)", title="Joint angle")
+axes[1, 0].plot(times, speeds, color="tab:orange")
+axes[1, 0].set(xlabel="time (s)", ylabel="angular velocity (rad/s)", title="Joint velocity")
+axes[0, 1].plot(tips[:, 0], tips[:, 2], color="tab:green")
+axes[0, 1].set(xlabel="x (m)", ylabel="z (m)", title="Tip path (side view)", aspect="equal")
+axes[1, 1].plot(np.degrees(angles), speeds, color="tab:purple")
+axes[1, 1].set(xlabel="angle (deg)", ylabel="velocity (rad/s)", title="Phase portrait")
+for ax in axes.flat:
+    ax.grid(True, alpha=0.3)
+fig.tight_layout()
+fig.savefig(OUT, dpi=110)
+print(f"logged {len(times)} steps, final angle {np.degrees(angles[-1]):.1f} deg; saved {OUT.name}")</code></pre>
+
+<pre class="output">logged 2000 steps, final angle 90.0 deg; saved pendulum.png</pre>
+
+<figure><img src="../img/ch01/pendulum.png" alt="Four plots: joint angle oscillating around 90 degrees with decreasing amplitude; joint velocity oscillating and decaying; the tip path as an arc below the pivot; a spiral phase portrait converging towards 90 degrees and zero velocity" width="640">
+<figcaption>The pendulum's angle, velocity, tip path and phase portrait. Made by <code>examples/ch01/plot_pendulum.py</code>.</figcaption></figure>
+
+<p>How it works:</p>
+<ul>
+<li><strong>Logging.</strong> Before the loop, empty lists; inside the loop, <code>append</code> after every
+<code>mj_step</code>. The angle and velocity are single elements (<code>data.qpos[0]</code>), i.e. plain numbers, safe to
+store. The tip position is an <em>array</em>, so it must be <strong>copied</strong> — remember the flat-line bug from
+<a href="01-03-views-vs-copies.html">lesson 1.3</a>. After the loop, <code>np.array(tips)</code> turns the list of
+3-vectors into an <code>(N, 3)</code> array so we can slice columns: <code>tips[:, 0]</code> is x, <code>tips[:, 2]</code>
+is z.</li>
+<li><strong>Subplots.</strong> <code>plt.subplots(2, 2)</code> returns the figure and a 2×2 array of axes;
+<code>axes[0, 1]</code> is the top-right one. <code>axes.flat</code> loops over all four, handy for common settings like
+the grid.</li>
+<li><strong>Radians vs degrees.</strong> MuJoCo's hinge angle is in radians; <code>np.degrees</code> converts for a
+friendlier axis.</li>
+</ul>
+
+<p>And what do the plots say? The pendulum starts at 0° (horizontal) and swings down; it oscillates around 90°
+(hanging straight down — a positive rotation about +y turns the arm's +x direction towards −z), and the swings shrink
+because of the joint's <code>damping</code>. The tip path is an arc of radius 0.5 m below the pivot (thanks to
+<code>aspect="equal"</code> it looks like a real circle, not an ellipse). The <strong>phase portrait</strong> — velocity
+against angle — spirals inwards towards (90°, 0): the classic picture of a damped oscillator settling to rest. You'll use
+plots like these to tune controllers in chapter 5.</p>
+
+<div class="callout best-practice"><div class="callout-title">Best practice</div>
+<p>Separate <em>simulation</em> from <em>plotting</em>: run the loop, collect everything into lists or arrays, and only
+then plot. Plotting inside the simulation loop (one point per step) is extremely slow. If you'll analyse a run more than
+once, save the arrays to disk (<code>np.savez("run.npz", t=times, q=angles)</code>) and plot from the file. Lesson
+<a href="03-08-logging-plotting.html">3.8</a> builds a reusable logger.</p></div>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>The standard drone tuning plots are exactly this pattern: setpoint and measured altitude against time on the same
+axes (did it overshoot? how long to settle?), the four motor commands in a subplot below (are they saturating?), and an
+x–y top view of the flight path with <code>aspect="equal"</code>. You'll draw all three in chapter 11.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>A plot of your logged trajectory is a perfectly flat line,
+although the robot clearly moved in the viewer. You logged with <code>positions.append(data.xpos[1])</code>. What's
+wrong?</p>
+<details class="solution"><summary>Show Solution</summary><p><code>data.xpos[1]</code> is a view into MuJoCo's live
+array, so every list entry shows the final position. Log <code>data.xpos[1].copy()</code> (lesson 1.3).</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>How do you make a figure with three plots stacked
+vertically that share the same time axis, and draw on the bottom one?</p>
+<details class="solution"><summary>Show Solution</summary><p><code>fig, axes = plt.subplots(3, 1, sharex=True)</code>,
+then <code>axes[2].plot(t, y)</code>. With one column, <code>axes</code> is a 1D array, indexed with a single number.
+<code>sharex=True</code> links the x axes so zooming one zooms all.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>Your script calls <code>plt.show()</code> and then
+<code>plt.savefig("out.png")</code>. The saved image is blank. Why?</p>
+<details class="solution"><summary>Show Solution</summary><p><code>show()</code> blocks until the window is closed,
+and closing it removes the figure from pyplot; <code>plt.savefig</code> then saves a fresh, empty "current figure". Save first, then show.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

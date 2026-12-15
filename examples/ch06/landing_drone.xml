@@ -1,0 +1,43 @@
+<mujoco model="landing_drone">
+  <option timestep="0.001"/>
+  <visual><global offwidth="640" offheight="480"/></visual>
+  <asset>
+    <texture type="skybox" builtin="gradient" rgb1="0.95 0.95 0.97" rgb2="0.7 0.75 0.85" width="64" height="64"/>
+    <texture name="grid" type="2d" builtin="checker" rgb1="0.85 0.85 0.85" rgb2="0.75 0.75 0.75" width="256" height="256"/>
+    <material name="grid" texture="grid" texrepeat="8 8"/>
+  </asset>
+  <default>
+    <default class="leg">
+      <geom type="capsule" size="0.008" rgba="0.2 0.2 0.2 1" mass="0.02" contype="0" conaffinity="0"/>
+    </default>
+    <default class="foot">
+      <geom type="sphere" size="0.015" rgba="0.9 0.4 0.1 1" mass="0.01" solref="{foot_solref}"/>
+      <site type="sphere" size="0.02" rgba="0 0 0 0"/>
+    </default>
+    <default class="rotor">
+      <geom type="cylinder" size="0.07 0.004" rgba="0.6 0.6 0.6 0.6" mass="0.02" contype="0" conaffinity="0"/>
+    </default>
+  </default>
+  <worldbody>
+    <light pos="0 -1 2" dir="0 0.5 -1"/>
+    <geom name="floor" type="plane" size="2 2 0.1" material="grid"/>
+    <body name="drone" pos="0 0 0.4">
+      <freejoint/>
+      <geom name="body" type="box" size="0.08 0.08 0.03" rgba="0.2 0.5 0.9 1" mass="1.0"/>
+      <geom class="rotor" pos=" 0.14  0.14 0.04"/> <geom class="rotor" pos="-0.14  0.14 0.04"/>
+      <geom class="rotor" pos="-0.14 -0.14 0.04"/> <geom class="rotor" pos=" 0.14 -0.14 0.04"/>
+      <geom class="leg" fromto=" 0.06  0.06 -0.03  0.09  0.09 -0.12"/>
+      <geom class="leg" fromto="-0.06  0.06 -0.03 -0.09  0.09 -0.12"/>
+      <geom class="leg" fromto="-0.06 -0.06 -0.03 -0.09 -0.09 -0.12"/>
+      <geom class="leg" fromto=" 0.06 -0.06 -0.03  0.09 -0.09 -0.12"/>
+      <geom name="foot1" class="foot" pos=" 0.09  0.09 -0.12"/> <site name="foot1" class="foot" pos=" 0.09  0.09 -0.12"/>
+      <geom name="foot2" class="foot" pos="-0.09  0.09 -0.12"/> <site name="foot2" class="foot" pos="-0.09  0.09 -0.12"/>
+      <geom name="foot3" class="foot" pos="-0.09 -0.09 -0.12"/> <site name="foot3" class="foot" pos="-0.09 -0.09 -0.12"/>
+      <geom name="foot4" class="foot" pos=" 0.09 -0.09 -0.12"/> <site name="foot4" class="foot" pos=" 0.09 -0.09 -0.12"/>
+    </body>
+  </worldbody>
+  <sensor>
+    <touch name="foot1" site="foot1"/> <touch name="foot2" site="foot2"/>
+    <touch name="foot3" site="foot3"/> <touch name="foot4" site="foot4"/>
+  </sensor>
+</mujoco>

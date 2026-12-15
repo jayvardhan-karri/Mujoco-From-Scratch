@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="11.x">
+<article class="lesson">
+
+<p>This chapter took you from "a box that falls" to a drone that flies an obstacle course on its own. Along the way
+you built every layer of a real multirotor flight stack: the rotor model, the mixer, attitude, altitude and position
+control, trajectory generation, state estimation and disturbance handling. Here is the whole chapter on one page.</p>
+
+<h2>Chapter recap</h2>
+<ul>
+<li><a href="11-01-quadrotor-modelling.html">11.1 How a quadrotor is modelled in MuJoCo</a>: a rigid body with a free
+joint plus one site actuator per rotor. <code>gear="0 0 1 0 0 ±k"</code> applies the thrust along the site's z axis and
+a reaction torque k·T (T = k_f ω², Q = k_m ω², so Q = (k_m/k_f)·T). CCW rotors get −k, CW rotors +k. Propellers are
+not simulated, only drawn (no mass, no contacts). Motor lag: <code>dyntype="filterexact" dynprm="τ"</code>.</li>
+<li><a href="11-02-build-quadrotor.html">11.2 Building a quadrotor from scratch</a>: a 0.914 kg X-frame with sites for
+rotors, IMU and rangefinder, FPV/down/chase cameras, IMU and ground-truth sensors, and a hover keyframe with
+ctrl = act = m·g/4. Open-loop hover holds only for a perfectly symmetric model; 1 % motor mismatch flips it within
+three seconds.</li>
+<li><a href="11-03-hover.html">11.3 Hovering: altitude control</a>: on a MjSpec-built test rail, PD plus gravity
+feed-forward beats every other combination; the integral term handles model errors. Saturation causes windup
+(fixed with conditional integration). Motor lag and control rate limit how stiff the gains can be.</li>
+<li><a href="11-04-attitude-mixer.html">11.4 Attitude control and the motor mixer</a>: the allocation matrix A
+(built from the model) maps thrusts to [T, τ]; its inverse is the mixer. Attitude errors come from quaternions
+(<code>mju_subQuat</code>), never from subtracting Euler angles. Cascaded angle-P → rate-PI → τ = Jα + ω×Jω. A priority
+mixer keeps roll/pitch first and sacrifices yaw. Keyboard flight via <code>key_callback</code>.</li>
+<li><a href="11-05-position-waypoints.html">11.5 Position control and waypoints</a>: F = m(a_des + g e₃) fixes the
+thrust direction and magnitude; yaw is free. A PX4-style position-P → velocity-PI cascade with speed and tilt limits.
+Waypoints with an acceptance radius; min-jerk trajectories with feed-forward; minimum snap and Lee's geometric
+controller as next steps.</li>
+<li><a href="11-06-menagerie-drones.html">11.6 Menagerie drones</a>: the Skydio X2 (per-rotor thrust actuators) flies
+with our unchanged FlightController. The Crazyflie 2 (thrust + body moments, negative gears) needs no mixer, but its
+shipped moment range is far too small to fly anything but a hover.</li>
+<li><a href="11-07-drone-sensors.html">11.7 Drone sensors</a>: a 1 kHz IMU with noise and bias, a quaternion
+complementary filter (and why the accelerometer is a poor tilt sensor in accelerated flight), terrain following with the
+rangefinder (−1 means no hit), FPV/depth/down cameras, and flying on estimated state: 4× larger hover error than on
+ground truth.</li>
+<li><a href="11-08-wind-drag.html">11.8 Wind, drag and the fluid model</a>: <code>&lt;option density viscosity
+wind&gt;</code>, the inertia-based and ellipsoid (<code>fluidshape</code>/<code>fluidcoef</code>) models, steady wind
+and 1-cosine gusts (the integral removes the steady error), custom rotor drag and ground effect via
+<code>xfrc_applied</code>.</li>
+<li><a href="11-09-obstacle-course.html">11.9 Project: flying an obstacle course</a>: a MjSpec arena with gates and
+pillars, a spline through gate entry/centre/exit points flown with a min-jerk time scaling, a strict contact-based
+referee, a chase-camera video and a top-down plot. The run succeeds in 19.45 s.</li>
+</ul>
+
+<h2>Glossary</h2>
+<div class="table-wrap"><table>
+<tr><th>Term</th><th>Meaning</th></tr>
+<tr><td>Thrust / reaction torque</td><td>The force a rotor pushes along its axis / the opposite twist on the body from spinning the propeller (Q = k·T).</td></tr>
+<tr><td>X configuration</td><td>Arms at 45°, "front" between two rotors. Diagonal rotors spin the same way.</td></tr>
+<tr><td>Thrust-to-weight ratio</td><td>Maximum total thrust divided by weight; our drone 2.68, the X2 4.0.</td></tr>
+<tr><td>Hover thrust</td><td>Thrust per rotor that exactly balances weight: m·g/n.</td></tr>
+<tr><td>Motor lag (τ)</td><td>Time constant of the first-order response of rotor thrust to a command.</td></tr>
+<tr><td>Feed-forward</td><td>A control term computed from a model or plan (gravity m·g, planned acceleration) rather than from an error.</td></tr>
+<tr><td>Integrator windup / anti-windup</td><td>The integral growing while the output is saturated / logic that stops it.</td></tr>
+<tr><td>Wrench</td><td>A force and a torque together; here [T, τx, τy, τz].</td></tr>
+<tr><td>Allocation matrix / mixer</td><td>A maps rotor thrusts to the wrench; the mixer (A⁻¹ plus saturation logic) maps a desired wrench to rotor thrusts.</td></tr>
+<tr><td>Cascaded control</td><td>Nested loops, each giving the setpoint of the next faster one: position → velocity → attitude → rate → motors.</td></tr>
+<tr><td>Attitude error (quaternion)</td><td>The rotation from the current to the desired attitude, as a rotation vector; short way round, no wrapping problems.</td></tr>
+<tr><td>Tilt compensation</td><td>Dividing the collective thrust by cos(tilt) so a tilted drone doesn't sink.</td></tr>
+<tr><td>Acceptance radius</td><td>Distance at which a waypoint counts as reached.</td></tr>
+<tr><td>Minimum jerk / minimum snap</td><td>Smooth polynomial trajectories that minimise the 3rd / 4th derivative of position.</td></tr>
+<tr><td>Differential flatness</td><td>Property that a quadrotor's full state and inputs follow from x, y, z, yaw and their derivatives.</td></tr>
+<tr><td>Complementary filter</td><td>Estimator that combines a fast, drifting sensor (gyro) with a slow, drift-free one (accelerometer).</td></tr>
+<tr><td>Bias</td><td>A constant (or slowly changing) sensor offset; it integrates into drift.</td></tr>
+<tr><td>Ground truth</td><td>The exact simulator state, which a real drone never has.</td></tr>
+<tr><td>Fluid model</td><td>MuJoCo's drag/lift computation from <code>density</code>, <code>viscosity</code> and <code>wind</code> (inertia-based or ellipsoid).</td></tr>
+<tr><td>1-cosine gust</td><td>A smooth gust profile (1 − cos) used in aircraft gust analysis.</td></tr>
+<tr><td>Rotor drag, ground effect</td><td>In-plane drag of a translating rotor; extra thrust close to the ground. Not built into MuJoCo.</td></tr>
+<tr><td>PX4 SITL</td><td>PX4 autopilot firmware running on a PC against a simulator; the standard ROS 2 drone setup together with Gazebo.</td></tr>
+</table></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>What is wrong with this rotor actuator for rotor 2 of our
+drone (front-left, spinning CW)?</p>
+<pre data-label="snippet"><code class="language-xml">&lt;general name="motor2" site="rotor2" gear="0 0 1 0 0 -0.016" ctrlrange="-6 6"/&gt;</code></pre>
+<details class="solution"><summary>Show Solution</summary><p>Two problems. (1) A CW rotor pushes the body CCW, so its
+reaction torque is +k: the gear should end in <code>+0.016</code>. With the wrong sign the model no longer matches
+the physical drone: three rotors now twist the body the same way, so in an open-loop hover the reaction torques add up to
+about −0.07 Nm instead of cancelling and the drone spins. (Our model-based mixer would even compensate for it, which is
+exactly why such a bug can hide until you fly real hardware.)
+(2) <code>ctrlrange="-6 6"</code> allows negative thrust, which a fixed-pitch propeller cannot produce; use
+<code>0 6</code> so the controller sees the real limits. It also lacks the motor-lag dynamics, but that is a modelling
+choice, not an error.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>A drone hovers perfectly on ground truth but oscillates
+when flown on estimated state. Name three things in the estimation chain to check.</p>
+<details class="solution"><summary>Show Solution</summary><p>Any three of: the delay introduced by the filters (slow
+position fixes, low-pass filtering); filter gains that are too high and pass noise into the velocity estimate; gyro bias
+not being removed from the rate used by the rate loop; frame errors (accelerometer rotated with the wrong quaternion
+or not having gravity removed); wrong sensor rates in the code (e.g. integrating with the wrong dt); yaw drift rotating
+the position error. Lesson 11.7 showed that both attitude and position estimation errors contribute.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>Order these loops from slowest to fastest in a typical
+flight stack, and say which sensor mainly feeds each: position, rate, attitude, velocity.</p>
+<details class="solution"><summary>Show Solution</summary><p>Position (GPS / mocap / vision) → velocity (GPS velocity,
+accelerometer integration) → attitude (attitude estimate from gyro + accelerometer + heading) → rate (gyro). Each loop
+should be several times slower than the loop inside it.</p></details></div>
+
+<div class="question"><p><strong>Question #4</strong></p><p>Why does flying through a gate with a spline through the
+gate centre only risk a collision, while our 11.9 path does not?</p>
+<details class="solution"><summary>Show Solution</summary><p>A curve through the centre alone can cross the gate at a
+steep angle; the drone's arms then sweep sideways through the plane and can hit a post. Adding points before and after
+along the gate normal forces a perpendicular crossing (lesson 11.9).</p></details></div>
+
+<div class="question"><p><strong>Question #5 (programming: a heavier payload)</strong></p><p>Glue a 300 g box under
+the hub of <code>quadrotor.xml</code> with MjSpec (a geom on the <code>quad</code> body, so no new joints). Fly it with
+a <code>FlightController</code> that was built from the <em>original</em> model, i.e. one that believes the drone still
+weighs 0.914 kg, once with and once without the velocity-loop integral. Report the lowest height, the height after 8 s
+and the new hover thrust. Is the new thrust-to-weight ratio still comfortable?</p>
+<details class="solution"><summary>Show Solution</summary>
+<pre data-file="examples/ch11/ex_heavy_payload.py"><code class="language-python">&quot;&quot;&quot;Exercise solution: a 300 g payload the controller does not know about.&quot;&quot;&quot;
+import mujoco
+
+import quadlib as ql
+
+spec = mujoco.MjSpec.from_file(str(ql.HERE / &quot;quadrotor.xml&quot;))
+spec.body(&quot;quad&quot;).add_geom(name=&quot;payload&quot;, type=mujoco.mjtGeom.mjGEOM_BOX,
+                           size=[0.04, 0.04, 0.03], pos=[0, 0, -0.08], mass=0.3,
+                           rgba=[0.9, 0.8, 0.2, 1])
+model = spec.compile()          # adding a geom keeps nq the same: the keyframe still fits
+data = mujoco.MjData(model)
+
+nominal, _ = ql.load_quadrotor()            # the model WITHOUT payload
+for use_integral in [False, True]:
+    mujoco.mj_resetDataKeyframe(model, data, model.key(&quot;hover&quot;).id)
+    ctrl = ql.FlightController(nominal, use_integral=use_integral)   # thinks m = 0.914 kg
+    z_log = []
+    while data.time &lt; 8.0:
+        data.ctrl[:] = ctrl.update(ql.read_state(data), [0, 0, 1.0])
+        mujoco.mj_step(model, data, 2)
+        z_log.append(data.qpos[2])
+    print(f&quot;integral {&#x27;on &#x27; if use_integral else &#x27;off&#x27;}: lowest z {min(z_log):.3f} m, &quot;
+          f&quot;z after 8 s {z_log[-1]:.3f} m, thrust per motor {data.ctrl.mean():.2f} N&quot;)
+
+mass = ql.total_mass(model)
+print(f&quot;true mass {mass:.3f} kg -&gt; hover thrust {mass * ql.G / 4:.2f} N per motor, &quot;
+      f&quot;thrust-to-weight {4 * 6.0 / (mass * ql.G):.2f}&quot;)</code></pre>
+<pre class="output">integral off: lowest z 0.661 m, z after 8 s 0.678 m, thrust per motor 2.98 N
+integral on : lowest z 0.735 m, z after 8 s 0.978 m, thrust per motor 2.98 N
+true mass 1.214 kg -&gt; hover thrust 2.98 N per motor, thrust-to-weight 2.02</pre>
+<p>Without integral action the drone settles 32 cm low: the controller's gravity feed-forward is computed for 0.914 kg,
+so only a position error can supply the missing thrust. With the integral it sags 27 cm at first and then climbs back
+(to within 2 cm after 8 s; the integral is deliberately slow). In both cases the motors end up at 2.98 N, the true hover
+thrust of the 1.214 kg drone, because physics doesn't care what the controller believes. The thrust-to-weight ratio
+drops to 2.02: still flyable, but at the low end, so aggressive manoeuvres will saturate the motors much earlier. The
+proper fix is of course to build the controller from the <em>new</em> model (<code>FlightController(model)</code>),
+which reads the correct mass, inertia and hover thrust automatically.</p></details></div>
+
+<div class="question"><p><strong>Question #6 (programming: a swinging payload)</strong></p><p>Hang a 100 g ball under
+the drone on a 0.6 m "rope". Hint: a spatial tendon between a site on the drone and a site on the ball, with
+<code>limited=True, range=[0, 0.6]</code>, behaves like a rope: it can go slack but never longer than 0.6 m. The ball
+needs its own free joint. Command a jump from (0, 0, 1) to (2, 0, 1.5) and report the maximum swing angle. Then think
+about how to reduce it.</p>
+<details class="solution"><summary>Show Solution</summary>
+<pre data-file="examples/ch11/ex_rope_payload.py"><code class="language-python">&quot;&quot;&quot;Exercise solution: a 100 g ball hanging from the drone on a 0.6 m rope (a limited tendon).&quot;&quot;&quot;
+import mujoco
+import numpy as np
+
+import quadlib as ql
+
+spec = mujoco.MjSpec.from_file(str(ql.HERE / &quot;quadrotor.xml&quot;))
+spec.body(&quot;quad&quot;).add_site(name=&quot;hook&quot;, pos=[0, 0, -0.04])
+ball = spec.worldbody.add_body(name=&quot;payload&quot;, pos=[0, 0, 0.4])      # 0.6 m below the hook at z = 1
+ball.add_freejoint()
+ball.add_geom(type=mujoco.mjtGeom.mjGEOM_SPHERE, size=[0.04], mass=0.1, rgba=[0.9, 0.2, 0.2, 1])
+ball.add_site(name=&quot;eye&quot;)
+rope = spec.add_tendon(name=&quot;rope&quot;, limited=True, range=[0, 0.6])   # length may not exceed 0.6 m
+rope.wrap_site(&quot;hook&quot;)
+rope.wrap_site(&quot;eye&quot;)
+spec.delete(spec.key(&quot;hover&quot;))     # the old keyframe has the wrong number of qpos
+model = spec.compile()
+data = mujoco.MjData(model)
+data.qpos[2] = 1.0                  # drone at 1 m (its free joint comes first in qpos)
+data.ctrl[:] = data.act[:] = ql.hover_thrust(model)
+mujoco.mj_forward(model, data)
+
+ctrl = ql.FlightController(model)   # total_mass(&#x27;quad&#x27;) does not include the ball!
+max_swing, touched = 0.0, False
+while data.time &lt; 10.0:
+    s = ql.read_state(data)
+    target = [2.0, 0.0, 1.5] if data.time &gt; 1.0 else [0.0, 0.0, 1.0]
+    data.ctrl[:] = ctrl.update(s, target)
+    mujoco.mj_step(model, data, 2)
+    hook, eye = data.site(&quot;hook&quot;).xpos, data.site(&quot;eye&quot;).xpos
+    swing = np.degrees(np.arccos(np.clip((hook[2] - eye[2]) / np.linalg.norm(hook - eye), -1, 1)))
+    max_swing = max(max_swing, swing)
+    touched = touched or data.ncon &gt; 0
+print(f&quot;drone at {data.qpos[:3].round(3)}, payload at {data.body(&#x27;payload&#x27;).xpos.round(3)}&quot;)
+print(f&quot;rope length now {data.ten_length[0]:.3f} m, max swing angle {max_swing:.1f} deg, &quot;
+      f&quot;touched anything: {touched}&quot;)</code></pre>
+<pre class="output">drone at [ 1.99  -0.     1.499], payload at [ 1.952 -0.     0.859]
+rope length now 0.600 m, max swing angle 84.1 deg, touched anything: False</pre>
+<p>The tendon with a length limit is a one-sided constraint: exactly what a rope does. Because the ball gets its own
+free joint, the old keyframe (7 qpos values) no longer fits the model (now 14), so we delete it and set the initial
+state by hand, including <code>act</code>. The step command makes the ball swing up to 84° from vertical, almost
+horizontal: the drone accelerates hard, the ball lags behind and then overshoots. Replacing the step by a 4 s min-jerk
+trajectory (<code>ref = ql.min_jerk([0, 0, 1], [2, 0, 1.5], 4.0, data.time - 1.0)</code> and
+<code>ctrl.update(s, *ref)</code>) reduced the maximum swing to 8.5° in the author's run. Smooth references are the
+simplest form of payload-swing control.</p></details></div>
+
+<div class="question"><p><strong>Question #7 (programming: switch to the X2)</strong></p><p>Fly the waypoints of lesson
+11.5 (<code>WAYPOINTS</code> in <code>waypoints.py</code>) with the Menagerie Skydio X2, using min-jerk segments at an
+average of 1.5 m/s (at least 1.5 s per segment) with feed-forward. Report the flight time and the tracking error.</p>
+<details class="solution"><summary>Show Solution</summary>
+<pre data-file="examples/ch11/ex_x2_waypoints.py"><code class="language-python">&quot;&quot;&quot;Exercise solution: fly the 11.5 waypoints with the Skydio X2 using min-jerk segments.&quot;&quot;&quot;
+from pathlib import Path
+
+import mujoco
+import numpy as np
+
+import quadlib as ql
+from waypoints import WAYPOINTS
+
+MENAGERIE = Path(__file__).resolve().parents[2] / &quot;third_party&quot; / &quot;mujoco_menagerie&quot;
+model, data = ql.load_quadrotor(MENAGERIE / &quot;skydio_x2&quot; / &quot;scene.xml&quot;)   # hover keyframe, z = 0.3
+ctrl = ql.FlightController(model, body=&quot;x2&quot;, dt=model.opt.timestep)
+
+points = np.vstack([data.qpos[:3], WAYPOINTS])
+durations = [max(1.5, np.linalg.norm(b - a) / 1.5) for a, b in zip(points[:-1], points[1:])]
+starts = np.concatenate([[0], np.cumsum(durations)])
+
+errors = []
+while data.time &lt; starts[-1] + 1.0:
+    k = min(np.searchsorted(starts, data.time, side=&quot;right&quot;) - 1, len(durations) - 1)
+    ref = ql.min_jerk(points[k], points[k + 1], durations[k], data.time - starts[k])
+    s = ql.state_from_freejoint(data)
+    data.ctrl[:] = ctrl.update(s, *ref)
+    mujoco.mj_step(model, data)
+    errors.append(np.linalg.norm(s[&quot;pos&quot;] - ref[0]))
+print(f&quot;flight time {starts[-1]:.2f} s, final position {data.qpos[:3].round(3)}&quot;)
+print(f&quot;tracking error: max {max(errors)*100:.1f} cm, mean {np.mean(errors)*100:.1f} cm&quot;)</code></pre>
+<pre class="output">flight time 12.43 s, final position [-0.002  0.008  0.998]
+tracking error: max 10.4 cm, mean 5.2 cm</pre>
+<p>Three changes from our own drone are all it takes: load the X2's <code>scene.xml</code>, create the controller with
+<code>body="x2"</code> and <code>dt=model.opt.timestep</code> (the X2 steps at 100 Hz, so we control every step), and
+read the state with <code>state_from_freejoint</code> because the X2 has no position sensor. The tracking error (mean
+5 cm, max 10 cm) is close to what our own drone achieved on the same route.
+<code>np.searchsorted(starts, t, side="right") - 1</code> finds which segment time t falls into.</p></details></div>
+</div>
+
+<h2>Where to go next</h2>
+<p>You now have a complete, hackable drone simulator and controller. Two directions build directly on it:</p>
+<ul>
+<li><strong>Reinforcement learning</strong> (chapter <a href="13-01-rl-in-one-page.html">13</a>): lesson
+<a href="13-03-custom-env.html">13.3</a> wraps the Skydio X2 in a Gymnasium hover environment. Your FlightController is
+the baseline a learned policy has to beat, and your wind and sensor-noise models are ready-made domain randomisation.</li>
+<li><strong>ROS 2</strong> (chapter <a href="14-01-big-picture.html">14</a>): publish the drone's state and camera
+images, and accept setpoints, exactly the interface PX4 offers in offboard mode.</li>
+</ul>
+
+</article>
+</body>
+</html>

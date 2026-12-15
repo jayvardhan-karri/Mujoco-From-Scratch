@@ -1,0 +1,503 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="11.5">
+<article class="lesson">
+
+<p>With attitude under control, the drone stays upright, but as you saw when flying it by hand, it drifts wherever its
+momentum takes it. This lesson closes the outermost loop: tell the drone <em>where</em> to be, and let it work out how
+to tilt to get there. We derive the key equation that turns a desired acceleration into a thrust and an attitude, build
+a PX4-style position controller, follow waypoints, and then make the flight smooth with minimum-jerk trajectories. An
+advanced box implements the well-known geometric controller of Lee et al.</p>
+
+<h2>From desired acceleration to thrust and attitude</h2>
+
+<p>Newton's law for the whole drone, with R the rotation matrix of the body (its third column R·e₃ is the body z axis
+expressed in the world frame):</p>
+<pre data-label="translational dynamics"><code class="language-python">m * a = T * (R @ e3) - m * g * e3          # e3 = [0, 0, 1]</code></pre>
+
+<p>Suppose an outer controller has decided on a desired acceleration a_des (world frame). Rearranging, the thrust
+<em>vector</em> we need is</p>
+<pre data-label="desired force"><code class="language-python">F = m * (a_des + g * e3)</code></pre>
+
+<p>A quadrotor can only push along its own z axis, so two things follow:</p>
+<ol>
+<li>The body z axis must point along F: <strong>z_des = F / |F|</strong>. That fixes roll and pitch.</li>
+<li>Yaw is free: spinning about z_des doesn't change where the thrust points. So we choose a heading ψ, take the
+horizontal direction x_c = (cos ψ, sin ψ, 0), and build a right-handed frame around z_des:
+y_des = z_des × x_c (normalised), x_des = y_des × z_des. Then R_des = [x_des y_des z_des].</li>
+</ol>
+<p>The collective thrust is the part of F along the <em>current</em> body z axis, T = F · (R e₃). If the drone is still
+rotating towards the desired attitude, it doesn't waste thrust pushing in the wrong direction. This is the
+construction used by Mellinger &amp; Kumar and by Lee et al. (references below), and in essence by PX4.</p>
+
+<pre data-label="examples/ch11/quadlib.py (excerpt)"><code class="language-python">def thrust_and_attitude(acc_des, yaw_des, mass, quat):
+    &quot;&quot;&quot;Desired acceleration (world) + yaw -&gt; (collective thrust, desired quat).
+
+    The rotors can only push along body z, so the body z axis must point
+    along  F = m (acc_des + g e_z).
+    &quot;&quot;&quot;
+    F = mass * (np.asarray(acc_des) + [0.0, 0.0, G])
+    z_des = F / np.linalg.norm(F)
+    x_yaw = np.array([np.cos(yaw_des), np.sin(yaw_des), 0.0])  # heading we want
+    y_des = np.cross(z_des, x_yaw)
+    y_des /= np.linalg.norm(y_des)
+    x_des = np.cross(y_des, z_des)
+    R_des = np.column_stack([x_des, y_des, z_des])
+    quat_des = np.zeros(4)
+    mujoco.mju_mat2Quat(quat_des, R_des.flatten())
+    # project F on the *current* body z axis: tilted thrust is wasted thrust
+    R = np.zeros(9)
+    mujoco.mju_quat2Mat(R, quat)
+    thrust = max(F @ R.reshape(3, 3)[:, 2], 0.0)
+    return thrust, quat_des</code></pre>
+
+<p>Note the special case the formula hides: if a_des = −g·e₃ (free fall), F = 0 and z_des is undefined. Our position
+controller never asks for more than 0.7 g downward, which avoids that singularity.</p>
+
+<h2>The position controller</h2>
+
+<p>We use the same structure as PX4's multicopter position controller: a P loop on position that outputs a velocity
+setpoint, then a PI loop on velocity that outputs an acceleration.</p>
+<ul>
+<li><strong>Position P → velocity</strong>: v_sp = K_p·(p_ref − p) + v_ref. Clamping v_sp gives a <em>maximum
+speed</em> for free: a far-away setpoint no longer means a huge acceleration (remember the windup in lesson
+<a href="11-03-hover.html">11.3</a>).</li>
+<li><strong>Velocity PI → acceleration</strong>: a = K_v·(v_sp − v) + K_i·∫(v_sp − v) + a_ref. The integral learns
+constant forces such as wind or a wrong mass.</li>
+<li><strong>Tilt limit</strong>: the horizontal acceleration is limited to tan(35°)·(g + a_z) so the drone never tilts
+more than about 35°.</li>
+</ul>
+<p><code>v_ref</code> and <code>a_ref</code> are <em>feed-forward</em> terms from a planned trajectory; they are zero
+for a plain setpoint.</p>
+
+<pre data-label="examples/ch11/quadlib.py (excerpt)"><code class="language-python">class PositionController:
+    &quot;&quot;&quot;PX4-style cascade: position error -&gt; velocity setpoint -&gt; acceleration.
+
+    Outer loop:  v_sp = kp_pos * (p_ref - p) + v_ref      (clamped to max speed)
+    Inner loop:  a    = kp_vel * (v_sp - v) + ki_vel * integral + a_ref
+    The result is a desired acceleration in the world frame, tilt-limited.
+    &quot;&quot;&quot;
+
+    def __init__(self, kp_pos=(1.5, 1.5, 2.0), kp_vel=(4.0, 4.0, 5.0), ki_vel=(0.8, 0.8, 2.0),
+                 max_speed=(3.0, 3.0, 1.5), max_tilt_deg=35.0, use_integral=True):
+        self.kp_pos, self.kp_vel = np.array(kp_pos), np.array(kp_vel)
+        self.ki_vel = np.array(ki_vel) if use_integral else np.zeros(3)
+        self.max_speed = np.array(max_speed)
+        self.tan_tilt = np.tan(np.radians(max_tilt_deg))
+        self.integral = np.zeros(3)
+
+    def acceleration(self, pos, vel, pos_ref, vel_ref=(0, 0, 0), acc_ref=(0, 0, 0), dt=0.004):
+        vel_sp = self.kp_pos * (np.asarray(pos_ref) - pos)
+        vel_sp = np.clip(vel_sp, -self.max_speed, self.max_speed) + np.asarray(vel_ref)
+        vel_err = vel_sp - vel
+        self.integral = np.clip(self.integral + vel_err * dt, -1.5, 1.5)
+        acc = self.kp_vel * vel_err + self.ki_vel * self.integral + np.asarray(acc_ref)
+        acc[2] = np.clip(acc[2], -0.7 * G, 0.7 * G)
+        # limit the horizontal part so the drone never tilts more than max_tilt
+        horiz = np.linalg.norm(acc[:2])
+        horiz_max = self.tan_tilt * (G + acc[2])
+        if horiz &gt; horiz_max:
+            acc[:2] *= horiz_max / horiz
+        return acc</code></pre>
+
+<p>Here is the whole stack, outer to inner, flying to a point 3 m forward, 2 m left and 1 m up, while turning to face
+45°:</p>
+
+<pre data-file="examples/ch11/position_step.py"><code class="language-python">&quot;&quot;&quot;Position control: fly from (0, 0, 1) to (3, 2, 2) and turn to face 45 degrees.&quot;&quot;&quot;
+import matplotlib.pyplot as plt
+import mujoco
+import numpy as np
+
+import plotstyle
+import quadlib as ql
+
+model, data = ql.load_quadrotor()
+mass = ql.total_mass(model)
+mixer = ql.Mixer(ql.allocation_matrix(model), 0.0, 6.0)
+attitude = ql.AttitudeController(ql.body_inertia(model))
+position = ql.PositionController()
+dt = 0.004
+target, yaw_target = np.array([3.0, 2.0, 2.0]), np.radians(45)
+
+log = []
+while data.time &lt; 6.0:
+    s = ql.read_state(data)
+    acc_des = position.acceleration(s[&quot;pos&quot;], s[&quot;vel&quot;], target, dt=dt)    # outer loops
+    thrust, quat_des = ql.thrust_and_attitude(acc_des, yaw_target, mass, s[&quot;quat&quot;])
+    torque = attitude.torque(s[&quot;quat&quot;], s[&quot;omega&quot;], quat_des, dt)        # inner loops
+    data.ctrl[:] = mixer.mix(thrust, torque)
+    mujoco.mj_step(model, data, round(dt / model.opt.timestep))
+    tilt = np.degrees(np.arccos(data.xmat[model.body(&quot;quad&quot;).id][8]))
+    log.append([data.time, *s[&quot;pos&quot;], tilt, np.linalg.norm(s[&quot;vel&quot;])])
+
+log = np.array(log)
+err = np.linalg.norm(log[:, 1:4] - target, axis=1)
+print(f&quot;max speed {log[:, 5].max():.2f} m/s, max tilt {log[:, 4].max():.1f} deg&quot;)
+print(f&quot;within 5 cm of the target after {log[np.nonzero(err &gt; 0.05)[0][-1], 0]:.2f} s&quot;)
+print(f&quot;final position {log[-1, 1:4].round(3)}, final yaw &quot;
+      f&quot;{np.degrees(ql.yaw_from_quat(data.sensor(&#x27;quat&#x27;).data)):.1f} deg&quot;)
+
+plotstyle.use()
+fig, (ax1, ax2, ax3) = plt.subplots(3, 1, figsize=(8, 6), sharex=True)
+for i, name in enumerate(&quot;xyz&quot;):
+    ax1.plot(log[:, 0], log[:, 1 + i], label=name)
+    ax1.axhline(target[i], ls=&quot;--&quot;, lw=1, color=plotstyle.COLORS[i])
+ax1.set_ylabel(&quot;position [m]&quot;)
+ax1.legend(ncol=3)
+ax2.plot(log[:, 0], log[:, 4], color=plotstyle.COLORS[3])
+ax2.set_ylabel(&quot;tilt [deg]&quot;)
+ax3.plot(log[:, 0], log[:, 5], color=plotstyle.COLORS[4])
+ax3.set_ylabel(&quot;speed [m/s]&quot;)
+ax3.set_xlabel(&quot;time [s]&quot;)
+fig.savefig(plotstyle.IMG / &quot;position_step.png&quot;)</code></pre>
+<pre class="output">max speed 3.99 m/s, max tilt 36.2 deg
+within 5 cm of the target after 2.20 s
+final position [3.01  2.019 2.   ], final yaw 45.0 deg</pre>
+
+<figure><img src="../img/ch11/position_step.png" alt="Three stacked plots: x, y, z positions rising smoothly to 3, 2 and 2 m within about 2 seconds; tilt angle peaking around 36 degrees twice (accelerate, then brake); speed peaking at 4 m/s." width="640">
+<figcaption>Position, tilt and speed for the 3D step. The drone tilts to accelerate, then tilts the other way to brake.</figcaption></figure>
+
+<p>The tilt plot shows the physics nicely: a first peak while accelerating, a dip as the drone passes through level,
+a second peak while braking. The maximum tilt (36.2°) slightly exceeds the 35° limit because the attitude loop is not
+infinitely fast. The 2 cm overshoot in y slowly disappears thanks to the integral.</p>
+
+<h2>Putting the controller in one object</h2>
+
+<p>From now on we don't want to wire up three controllers in every script, so <code>quadlib</code> wraps them in a
+<code>FlightController</code>: give it the state and a reference, get back four motor commands.</p>
+
+<pre data-label="examples/ch11/quadlib.py (excerpt)"><code class="language-python">class FlightController:
+    &quot;&quot;&quot;Everything from 11.3-11.5 in one object: position -&gt; attitude -&gt; mixer.
+
+    Works for any model whose rotors are site actuators on `body`
+    (our quadrotor, the Skydio X2, ...). Call update() at the control rate.
+    &quot;&quot;&quot;
+
+    def __init__(self, model, body=&quot;quad&quot;, dt=0.004, **position_gains):
+        self.dt = dt
+        self.mass = total_mass(model, body)
+        f_min, f_max = model.actuator_ctrlrange[0]
+        self.mixer = Mixer(allocation_matrix(model, body), f_min, f_max)
+        self.attitude = AttitudeController(body_inertia(model, body))
+        self.position = PositionController(**position_gains)
+
+    def update(self, state, pos_ref, vel_ref=(0, 0, 0), acc_ref=(0, 0, 0), yaw_ref=0.0):
+        acc = self.position.acceleration(state[&quot;pos&quot;], state[&quot;vel&quot;], pos_ref,
+                                         vel_ref, acc_ref, self.dt)
+        thrust, quat_des = thrust_and_attitude(acc, yaw_ref, self.mass, state[&quot;quat&quot;])
+        torque = self.attitude.torque(state[&quot;quat&quot;], state[&quot;omega&quot;], quat_des, self.dt)
+        return self.mixer.mix(thrust, torque)</code></pre>
+
+<p>It reads the mass, inertia, allocation matrix and thrust limits from the model, which is what will let us fly the
+Skydio X2 with it in the next lesson.</p>
+
+<h2>Following waypoints</h2>
+
+<p>The simplest mission: a list of points. Fly to the first; once within an <em>acceptance radius</em> of it, switch
+to the next. We also turn the nose towards the next waypoint, so the FPV camera looks where the drone is going.</p>
+
+<pre data-file="examples/ch11/waypoints.py"><code class="language-python">&quot;&quot;&quot;Waypoint following: jump the setpoint to the next waypoint once we are close.&quot;&quot;&quot;
+import mujoco
+import numpy as np
+
+import quadlib as ql
+
+WAYPOINTS = np.array([[0, 0, 1.5], [4, 0, 1.5], [4, 4, 2.5], [0, 4, 2.5], [0, 0, 1.0]])
+ACCEPT_RADIUS = 0.3   # [m] &quot;close enough&quot; to count a waypoint as reached
+
+
+def fly_waypoints(waypoints=WAYPOINTS, radius=ACCEPT_RADIUS, max_time=30.0):
+    model, data = ql.load_quadrotor()
+    ctrl = ql.FlightController(model, dt=0.004)
+    n_sub = round(ctrl.dt / model.opt.timestep)
+    index, yaw_ref, log, reached = 0, 0.0, [], []
+    while data.time &lt; max_time:
+        s = ql.read_state(data)
+        target = waypoints[index]
+        if np.linalg.norm(target - s[&quot;pos&quot;]) &lt; radius:
+            reached.append((index, data.time))
+            if index == len(waypoints) - 1:
+                break                                   # last waypoint: done
+            index += 1
+            target = waypoints[index]
+            # face the direction of travel (only if the move is mostly horizontal)
+            step = target - s[&quot;pos&quot;]
+            if np.linalg.norm(step[:2]) &gt; 0.5:
+                yaw_ref = np.arctan2(step[1], step[0])
+        data.ctrl[:] = ctrl.update(s, target, yaw_ref=yaw_ref)
+        mujoco.mj_step(model, data, n_sub)
+        log.append([data.time, *s[&quot;pos&quot;], *target])
+    return np.array(log), reached
+
+
+if __name__ == &quot;__main__&quot;:       # only runs when this file is executed directly
+    log, reached = fly_waypoints()
+    for index, t in reached:
+        print(f&quot;reached waypoint {index} {WAYPOINTS[index]} at t = {t:5.2f} s&quot;)</code></pre>
+<pre class="output">reached waypoint 0 [0.  0.  1.5] at t =  0.39 s
+reached waypoint 1 [4.  0.  1.5] at t =  2.06 s
+reached waypoint 2 [4.  4.  2.5] at t =  3.71 s
+reached waypoint 3 [0.  4.  2.5] at t =  5.37 s
+reached waypoint 4 [0. 0. 1.] at t =  7.06 s</pre>
+
+<p>The <code>if __name__ == "__main__":</code> line at the bottom deserves a word. Every Python file has a variable
+<code>__name__</code>; it equals <code>"__main__"</code> only when you run the file directly. When another script does
+<code>from waypoints import fly_waypoints</code> (as the next program does), the code under that line is skipped, so
+importing the function doesn't also run the flight.</p>
+
+<p>The acceptance radius is a trade-off. Too small (a few cm) and the drone wastes time hovering into every
+waypoint; too large and it cuts corners. 0.3 m lets the drone switch targets while still moving, so it sweeps around
+the corners in curves, as you will see in the plot below.</p>
+
+<h2>Smooth trajectories: minimum jerk</h2>
+
+<p>Jumping the setpoint from waypoint to waypoint asks for a step in position, which the controller turns into large
+accelerations and tilts. A better approach is to <em>plan</em> a smooth path in time and feed the controller the
+position, velocity and acceleration it should have at every instant. The classic smooth curve between two rest points is
+the <strong>minimum-jerk</strong> polynomial (jerk = derivative of acceleration). With s = t / T going from 0 to 1:</p>
+
+<pre data-label="minimum-jerk profile"><code class="language-python">p(t) = p0 + (p1 - p0) * (10 s^3 - 15 s^4 + 6 s^5)
+# velocity and acceleration are zero at both ends; peak speed = 1.875 * distance / T</code></pre>
+
+<pre data-label="examples/ch11/quadlib.py (excerpt)"><code class="language-python">def min_jerk(p0, p1, duration, t):
+    &quot;&quot;&quot;Minimum-jerk path from p0 to p1 (rest to rest). Returns pos, vel, acc.&quot;&quot;&quot;
+    p0, p1 = np.asarray(p0, float), np.asarray(p1, float)
+    s = np.clip(t / duration, 0.0, 1.0)
+    shape = 10 * s**3 - 15 * s**4 + 6 * s**5            # goes 0 -&gt; 1
+    dshape = (30 * s**2 - 60 * s**3 + 30 * s**4) / duration
+    ddshape = (60 * s - 180 * s**2 + 120 * s**3) / duration**2
+    if t &gt;= duration:
+        dshape = ddshape = 0.0
+    return p0 + (p1 - p0) * shape, (p1 - p0) * dshape, (p1 - p0) * ddshape</code></pre>
+
+<p>The next program flies the same waypoints as straight min-jerk segments at an average of 1.5 m/s, passing the
+trajectory's velocity and acceleration to the controller as feed-forward. It also records a chase-camera video and
+draws the planned path as small yellow spheres, using the scene-geom trick from lesson
+<a href="04-09-vis-options-markers.html">4.9</a> (<code>mjv_initGeom</code> on <code>renderer.scene</code> after
+<code>update_scene</code>):</p>
+
+<pre data-file="examples/ch11/min_jerk_flight.py"><code class="language-python">&quot;&quot;&quot;Smooth trajectories: min-jerk segments with velocity/acceleration feed-forward.
+
+Flies the same waypoints as waypoints.py, records a chase-camera video and
+plots both flights for comparison.
+&quot;&quot;&quot;
+import matplotlib.pyplot as plt
+import mediapy
+import mujoco
+import numpy as np
+
+import plotstyle
+import quadlib as ql
+from waypoints import WAYPOINTS, fly_waypoints
+
+START = np.array([0.0, 0.0, 1.0])            # where the hover keyframe puts us
+POINTS = np.vstack([START, WAYPOINTS])
+SPEED = 1.5                                  # average speed per segment [m/s]
+
+# each segment: (start time, duration, from, to)
+segments, t0 = [], 0.0
+for p0, p1 in zip(POINTS[:-1], POINTS[1:]):
+    duration = max(1.0, np.linalg.norm(p1 - p0) / SPEED)
+    segments.append((t0, duration, p0, p1))
+    t0 += duration
+T_END = t0
+
+
+def reference(t):
+    &quot;&quot;&quot;Position, velocity and acceleration we want at time t.&quot;&quot;&quot;
+    for start, duration, p0, p1 in segments:
+        if t &lt; start + duration:
+            return ql.min_jerk(p0, p1, duration, t - start)
+    return ql.min_jerk(POINTS[-2], POINTS[-1], 1.0, 1.0)   # stay at the end
+
+
+model, data = ql.load_quadrotor()
+ctrl = ql.FlightController(model, dt=0.004)
+n_sub = round(ctrl.dt / model.opt.timestep)
+renderer = mujoco.Renderer(model, height=360, width=640)
+opt = mujoco.MjvOption()
+opt.flags[mujoco.mjtVisFlag.mjVIS_RANGEFINDER] = False
+trail = np.array([reference(t)[0] for t in np.arange(0, T_END, 0.05)])
+
+frames, log, yaw_ref = [], [], 0.0
+while data.time &lt; T_END + 1.5:
+    s = ql.read_state(data)
+    p_ref, v_ref, a_ref = reference(data.time)
+    if np.linalg.norm(v_ref[:2]) &gt; 0.3:                 # face where we are going
+        yaw_ref = np.arctan2(v_ref[1], v_ref[0])
+    data.ctrl[:] = ctrl.update(s, p_ref, v_ref, a_ref, yaw_ref)
+    mujoco.mj_step(model, data, n_sub)
+    log.append([data.time, *s[&quot;pos&quot;], *p_ref])
+    if len(frames) &lt; data.time * 30:                    # 30 frames per second
+        renderer.update_scene(data, camera=&quot;chase&quot;, scene_option=opt)
+        for p in trail:                                 # draw the planned path
+            g = renderer.scene.geoms[renderer.scene.ngeom]
+            mujoco.mjv_initGeom(g, mujoco.mjtGeom.mjGEOM_SPHERE, [0.015, 0, 0], p,
+                                np.eye(3).flatten(), [1, 0.85, 0.2, 0.8])
+            renderer.scene.ngeom += 1
+        frames.append(renderer.render())
+
+log = np.array(log)
+track_err = np.linalg.norm(log[:, 1:4] - log[:, 4:7], axis=1)
+print(f&quot;trajectory time {T_END:.2f} s, max tracking error {track_err.max()*100:.1f} cm, &quot;
+      f&quot;mean {track_err.mean()*100:.1f} cm&quot;)
+mediapy.write_video(plotstyle.IMG / &quot;min_jerk_flight.mp4&quot;, frames, fps=30)
+mediapy.write_image(plotstyle.IMG / &quot;min_jerk_flight_poster.png&quot;, frames[len(frames) // 3])
+
+wp_log, _ = fly_waypoints()
+plotstyle.use()
+fig = plt.figure(figsize=(10, 4.2))
+ax3d = fig.add_subplot(1, 2, 1, projection=&quot;3d&quot;)
+ax3d.plot(*log[:, 1:4].T, label=&quot;min-jerk flight&quot;)
+ax3d.plot(*wp_log[:, 1:4].T, label=&quot;waypoint jumps&quot;)
+ax3d.scatter(*POINTS.T, color=&quot;k&quot;, s=15)
+ax3d.set_xlabel(&quot;x [m]&quot;); ax3d.set_ylabel(&quot;y [m]&quot;); ax3d.set_zlabel(&quot;z [m]&quot;)
+ax3d.legend(loc=&quot;upper left&quot;)
+ax2 = fig.add_subplot(1, 2, 2)
+ax2.plot(log[:, 1], log[:, 2], label=&quot;min-jerk flight&quot;)
+ax2.plot(wp_log[:, 1], wp_log[:, 2], label=&quot;waypoint jumps&quot;)
+ax2.scatter(POINTS[:, 0], POINTS[:, 1], color=&quot;k&quot;, s=15, zorder=3, label=&quot;waypoints&quot;)
+ax2.set_aspect(&quot;equal&quot;); ax2.set_xlabel(&quot;x [m]&quot;); ax2.set_ylabel(&quot;y [m]&quot;)
+ax2.set_title(&quot;top view&quot;)
+ax2.legend(loc=&quot;center&quot;)
+fig.savefig(plotstyle.IMG / &quot;min_jerk_vs_waypoints.png&quot;)</code></pre>
+<pre class="output">trajectory time 11.93 s, max tracking error 11.1 cm, mean 5.5 cm</pre>
+
+<figure>
+<video controls muted loop playsinline poster="../img/ch11/min_jerk_flight_poster.png" width="640">
+<source src="../img/ch11/min_jerk_flight.mp4" type="video/mp4">
+Your browser cannot play this video.
+</video>
+<figcaption>Chase-camera video of the min-jerk flight. Yellow dots: the planned path.</figcaption></figure>
+
+<figure><img src="../img/ch11/min_jerk_vs_waypoints.png" alt="Left: 3D plot of both flights around a 4 by 4 metre square with altitude changes. Right: top view; the min-jerk flight follows straight lines between waypoints, the waypoint-jump flight swings wide around the corners, up to 35 cm outside the square." width="640">
+<figcaption>Min-jerk flight (blue) follows the straight segments within about 10 cm; the waypoint-jump flight (orange)
+swings up to 35 cm outside the square.</figcaption></figure>
+
+<p>Tracking error stays around 5 cm on average and 11 cm at worst, because the controller knows in advance what
+acceleration is coming. The price is time: 11.9 s versus 7.1 s for the waypoint jumps, because each min-jerk segment
+stops at its end point. That is where <strong>minimum-snap</strong> trajectories come in: Mellinger and Kumar showed
+that a quadrotor's position and yaw are <em>differentially flat</em> outputs, which means any sufficiently smooth path
+in (x, y, z, ψ) can be flown, and that piecewise polynomials minimising snap (the 4th derivative) give smooth paths that
+<em>pass through</em> waypoints at speed. Lesson <a href="11-09-obstacle-course.html">11.9</a> uses a simpler cousin of
+that idea, a spline through the gates.</p>
+
+<div class="callout tip"><div class="callout-title">Tip</div>
+<p>Video files: <code>mediapy.write_video(path, frames, fps=30)</code> worked out of the box here (H.264 MP4, about
+1.7 MB for 13 s at 640×360). If you need smaller files, pass <code>crf=30</code> (higher = smaller, lower quality) or
+lower the frame rate.</p></div>
+
+<h2>Further reading</h2>
+<ul>
+<li>D. Mellinger and V. Kumar, "Minimum snap trajectory generation and control for quadrotors", ICRA 2011,
+<a href="https://doi.org/10.1109/ICRA.2011.5980409">doi:10.1109/ICRA.2011.5980409</a>.</li>
+<li>T. Lee, M. Leok and N. H. McClamroch, "Geometric tracking control of a quadrotor UAV on SE(3)", CDC 2010; extended
+version on arXiv: <a href="https://arxiv.org/abs/1003.2005">arXiv:1003.2005</a>.</li>
+<li>R. Mahony, V. Kumar and P. Corke, "Multirotor Aerial Vehicles", IEEE RAM 2012,
+<a href="https://doi.org/10.1109/MRA.2012.2206474">doi:10.1109/MRA.2012.2206474</a>.</li>
+<li><a href="https://docs.px4.io/main/en/flight_stack/controller_diagrams.html">PX4 controller diagrams</a>: compare
+their multicopter position and attitude diagrams with our <code>FlightController</code>.</li>
+</ul>
+
+<div class="callout advanced"><div class="callout-title">For advanced readers: geometric control on SE(3)</div>
+<p>Lee, Leok and McClamroch's controller computes the attitude error directly on rotation matrices:
+e_R = ½ vee(R_dᵀR − RᵀR_d), where vee turns a skew-symmetric matrix into a vector. It is defined for almost all
+attitudes (no Euler angles, no quaternion sign ambiguity) and comes with a stability proof. The position part is a PD
+law on position and velocity with feed-forward, followed by the same "thrust along F" construction as above. Here it
+is in about 25 lines, flying a 3 s min-jerk move to (3, 2, 2) while turning to 45°:</p>
+<pre data-file="examples/ch11/geometric_control.py"><code class="language-python">&quot;&quot;&quot;Geometric tracking control on SE(3) (Lee, Leok &amp; McClamroch 2010), compactly.
+
+Same job as quadlib.FlightController, but the attitude error is computed
+directly on rotation matrices: e_R = 1/2 vee(R_d^T R - R^T R_d).
+&quot;&quot;&quot;
+import mujoco
+import numpy as np
+
+import quadlib as ql
+
+
+def vee(S):
+    &quot;&quot;&quot;Inverse of the hat map: skew-symmetric matrix -&gt; 3-vector.&quot;&quot;&quot;
+    return np.array([S[2, 1], S[0, 2], S[1, 0]])
+
+
+def lee_controller(s, p_ref, v_ref, a_ref, yaw_ref, m, J,
+                   kx=9.0, kv=5.0, kR=60.0, kW=12.0):
+    R = np.zeros(9)
+    mujoco.mju_quat2Mat(R, s[&quot;quat&quot;])
+    R = R.reshape(3, 3)
+    e_x, e_v = s[&quot;pos&quot;] - p_ref, s[&quot;vel&quot;] - v_ref
+    F = m * (-kx * e_x - kv * e_v + a_ref + [0, 0, ql.G])   # desired force (world)
+    b3 = F / np.linalg.norm(F)
+    b1c = np.array([np.cos(yaw_ref), np.sin(yaw_ref), 0.0])
+    b2 = np.cross(b3, b1c) / np.linalg.norm(np.cross(b3, b1c))
+    R_d = np.column_stack([np.cross(b2, b3), b2, b3])
+    thrust = F @ R[:, 2]                                     # f = F . (R e3)
+    e_R = 0.5 * vee(R_d.T @ R - R.T @ R_d)
+    e_W = s[&quot;omega&quot;]                                         # we want omega_d = 0
+    W = s[&quot;omega&quot;]
+    torque = J @ (-kR * e_R - kW * e_W) + np.cross(W, J @ W)
+    return thrust, torque
+
+
+model, data = ql.load_quadrotor()
+m, J = ql.total_mass(model), ql.body_inertia(model)
+mixer = ql.Mixer(ql.allocation_matrix(model), 0.0, 6.0)
+p0, p1, T = np.array([0, 0, 1.0]), np.array([3, 2, 2.0]), 3.0
+errors = []
+while data.time &lt; 5.0:
+    s = ql.read_state(data)
+    p_ref, v_ref, a_ref = ql.min_jerk(p0, p1, T, data.time)
+    thrust, torque = lee_controller(s, p_ref, v_ref, a_ref, np.radians(45), m, J)
+    data.ctrl[:] = mixer.mix(thrust, torque)
+    mujoco.mj_step(model, data, 2)
+    errors.append(np.linalg.norm(s[&quot;pos&quot;] - p_ref))
+print(f&quot;max tracking error {max(errors)*100:.1f} cm, final error {errors[-1]*100:.2f} cm&quot;)
+print(f&quot;final yaw {np.degrees(ql.yaw_from_quat(data.sensor(&#x27;quat&#x27;).data)):.1f} deg&quot;)</code></pre>
+<pre class="output">max tracking error 10.6 cm, final error 0.75 cm
+final yaw 45.0 deg</pre>
+<p>With these hand-picked gains it tracks within about 11 cm (our cascaded <code>FlightController</code> manages about
+7 cm on the same trajectory, partly because its velocity loop has an integral and is tuned for this drone). The point
+is not which is better; it is that both share the same skeleton: desired force → desired attitude → torque → mixer.</p></div>
+
+<div class="callout ros2"><div class="callout-title">Looking ahead to ROS 2</div>
+<p>In a PX4-based ROS 2 system, your node usually sends exactly the kind of reference we built here (position,
+velocity, acceleration and yaw setpoints, e.g. PX4's <code>TrajectorySetpoint</code> message in offboard mode) and
+PX4's own position/attitude/rate cascade does the rest. See
+<a href="https://docs.px4.io/main/en/ros2/offboard_control.html">PX4's ROS 2 offboard control guide</a>.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>The drone (m = 0.914 kg) should accelerate at 3 m/s²
+towards +x while holding altitude. What are |F| and the tilt angle?</p>
+<details class="solution"><summary>Show Solution</summary><p>F = m·(3, 0, 9.81) = (2.74, 0, 8.97) N, |F| = 9.38 N.
+The body z axis must point along F: tilt = atan(3/9.81) = 17.0°, nose down (pitch forward). The thrust per rotor rises
+from 2.24 N to 2.35 N.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>Why does clamping the velocity setpoint
+(<code>max_speed</code>) help with large position steps, compared with a plain PID on position?</p>
+<details class="solution"><summary>Show Solution</summary><p>With PID on position, the commanded acceleration grows
+with the distance to the target, so a far setpoint saturates the tilt limit and winds up the integral, causing
+overshoot. With the cascade, a far target just means "fly at max speed towards it"; the velocity loop stays in its
+linear range and the drone decelerates smoothly when the position error becomes small.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>Modify <code>waypoints.py</code>'s call so the drone
+counts a waypoint as reached only within 5 cm. What do you expect to happen to the total time and the path shape?</p>
+<details class="solution"><summary>Show Solution</summary><p>Call <code>fly_waypoints(radius=0.05)</code>. The drone
+must now get very close to each waypoint before it turns, so the path hugs the square more tightly (when the author
+tried it, the largest excursion outside the 4 m square dropped from 0.35 m to 0.20 m), and the total time grows
+(the last waypoint was reached at 8.66 s instead of 7.06 s) because each approach ends with a slow creep into the
+5 cm ball.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

@@ -1,0 +1,410 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="4.8">
+<article class="lesson">
+
+<p>A colour image tells you what things look like. Robots often need something more direct: <em>how far away</em> is
+each thing I see (a depth camera, LiDAR, a stereo pair), and <em>which object</em> is in each pixel (the "ground truth"
+that perception networks are trained on). In simulation both come for free, with perfect accuracy. The same
+<code>mujoco.Renderer</code> produces them: switch it into <strong>depth</strong> mode or <strong>segmentation</strong>
+mode and <code>render()</code> returns a different kind of array.</p>
+
+<h2>Depth images</h2>
+
+<pre data-file="examples/ch04/depth_image.py"><code class="language-python">"""Render a depth image (metres) and show it next to the colour image."""
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import mujoco
+import numpy as np
+
+HERE = Path(__file__).parent
+OUT = HERE.parents[1] / "site" / "img" / "ch04" / "depth.png"
+
+model = mujoco.MjModel.from_xml_path(str(HERE / "demo_scene.xml"))
+data = mujoco.MjData(model)
+mujoco.mj_forward(model, data)
+
+with mujoco.Renderer(model, 240, 320) as renderer:
+    renderer.update_scene(data, camera="overview")
+    rgb = renderer.render()
+
+    renderer.enable_depth_rendering()
+    renderer.update_scene(data, camera="overview")
+    depth = renderer.render()
+    renderer.disable_depth_rendering()
+
+extent = model.stat.extent
+print("depth:", depth.shape, depth.dtype)
+print(f"clipping planes: near = {model.vis.map.znear:g} x {extent:.2f} = {model.vis.map.znear * extent:.3f} m, "
+      f"far = {model.vis.map.zfar:g} x {extent:.2f} = {model.vis.map.zfar * extent:.1f} m")
+print(f"nearest pixel: {depth.min():.2f} m, farthest pixel: {depth.max():.1f} m")
+print(f"depth at image centre: {depth[120, 160]:.2f} m")
+
+fig, axes = plt.subplots(1, 2, figsize=(8, 3))
+axes[0].imshow(rgb)
+axes[0].set_title("RGB")
+shown = np.clip(depth, 0, 8)                 # sky is very far: clip it for display
+im = axes[1].imshow(shown, cmap="viridis")
+axes[1].set_title("depth (m), clipped at 8 m")
+fig.colorbar(im, ax=axes[1], fraction=0.035)
+for ax in axes:
+    ax.axis("off")
+fig.tight_layout()
+fig.savefig(OUT, dpi=110)</code></pre>
+<pre class="output">depth: (240, 320) float32
+clipping planes: near = 0.01 x 3.21 = 0.032 m, far = 50 x 3.21 = 160.7 m
+nearest pixel: 2.19 m, farthest pixel: 160.7 m
+depth at image centre: 4.25 m</pre>
+
+<figure><img src="../img/ch04/depth.png" alt="Left: colour image of the demo scene. Right: the same view as a depth map, dark purple near, yellow far" width="720">
+<figcaption>Colour and depth from the same camera. In the depth map, near is dark and far is bright; the sky is at the
+far clipping distance and appears saturated yellow because the display is clipped at 8&nbsp;m.</figcaption></figure>
+
+<p>What changed compared to a colour render:</p>
+<ul>
+<li><code>renderer.enable_depth_rendering()</code> switches the mode; <code>disable_depth_rendering()</code> switches
+back to colour. Call <code>update_scene</code> and <code>render</code> as usual.</li>
+<li>The result has shape <strong>(height, width)</strong> — one number per pixel, no channels — and dtype
+<strong>float32</strong>.</li>
+<li>The values are <strong>metres</strong>. The renderer has already converted the GPU's internal depth buffer (a
+nonlinear number between 0 and 1) into real distances.</li>
+</ul>
+
+<p>Which distance exactly? Depth is measured along the camera's viewing axis — the distance from the camera
+<em>plane</em>, not along the ray to each pixel. For the centre pixel the two are the same: the overview camera sits
+1.7&nbsp;m high looking 23.4° down, so its central ray hits the floor 1.7 / sin(23.4°) ≈ 4.28&nbsp;m away, and the
+output says 4.25&nbsp;m (pixel (120, 160) is half a pixel off-centre). Towards the image corners, depth is smaller than
+the straight-line distance. The point-cloud box below relies on this.</p>
+
+<h3>Near and far clipping</h3>
+
+<p>A camera only sees things between a <em>near</em> and a <em>far</em> clipping plane. In MuJoCo these are set in
+<code>&lt;visual&gt;&lt;map znear="..." zfar="..."/&gt;&lt;/visual&gt;</code>, and — this surprises everyone — they are
+<strong>relative to the model's size</strong>, <code>model.stat.extent</code>:</p>
+
+<p style="text-align:center">near = <code>znear</code> × extent &nbsp;&nbsp;&nbsp; far = <code>zfar</code> × extent</p>
+
+<p>With the defaults (0.01 and 50) and our scene's extent of 3.21&nbsp;m, the camera sees from 3.2&nbsp;cm to
+160.7&nbsp;m. Pixels where nothing is hit (the sky) get the far distance — that's the 160.7&nbsp;m maximum in the output.
+When you process depth images, treat values at (or very near) the far distance as "nothing here", not as a real
+measurement.</p>
+
+<div class="callout warning"><div class="callout-title">Warning</div><p>Because clipping scales with
+<code>extent</code>, the same camera behaves differently in different models. A huge arena (large extent) pushes the
+near plane out, so objects close to a drone's camera can get clipped away. A tiny model (small extent) brings the far
+plane in. If you need fixed limits — say, a depth sensor with a 0.1–10&nbsp;m range — set <code>znear</code> and
+<code>zfar</code> in the XML so that <em>value × extent</em> gives those distances, and clip the result in NumPy.</p></div>
+
+<h3>Showing depth</h3>
+
+<p>Depth arrays aren't images: <code>Image.fromarray</code> can't save float metres meaningfully. To <em>look</em> at
+one, map it to colours with a Matplotlib colormap (<code>plt.imshow(depth, cmap="viridis")</code> with a colorbar), as
+the script does. Clip the far values first (<code>np.clip(depth, 0, 8)</code>), otherwise the 160&nbsp;m sky stretches
+the colour scale and everything interesting ends up the same dark colour. To <em>store</em> depth for later processing,
+save the array itself: <code>np.save("depth.npy", depth)</code>.</p>
+
+<h2>Segmentation images</h2>
+
+<p>Segmentation answers "what object is this pixel?". MuJoCo renders every object in a unique flat colour that encodes
+its id, then decodes it for you:</p>
+
+<pre data-file="examples/ch04/segmentation.py"><code class="language-python">"""Segmentation images: which object is visible in each pixel?"""
+from pathlib import Path
+
+import mujoco
+import numpy as np
+from PIL import Image
+
+HERE = Path(__file__).parent
+OUT = HERE.parents[1] / "site" / "img" / "ch04" / "segmentation.png"
+
+model = mujoco.MjModel.from_xml_path(str(HERE / "demo_scene.xml"))
+data = mujoco.MjData(model)
+mujoco.mj_forward(model, data)
+
+with mujoco.Renderer(model, 240, 320) as renderer:
+    renderer.update_scene(data, camera="overview")
+    rgb = renderer.render()
+    renderer.enable_segmentation_rendering()
+    renderer.update_scene(data, camera="overview")
+    seg = renderer.render()
+
+print("seg:", seg.shape, seg.dtype)
+obj_ids, obj_types = seg[:, :, 0], seg[:, :, 1]
+
+# Every distinct (id, type) pair that appears, with its name and pixel count.
+pairs, counts = np.unique(seg.reshape(-1, 2), axis=0, return_counts=True)
+for (obj_id, obj_type), n in zip(pairs, counts):
+    if obj_id == -1:
+        print(f"  id -1  (background)          {n:6d} px")
+    else:
+        kind = mujoco.mjtObj(obj_type).name          # e.g. mjOBJ_GEOM
+        name = mujoco.mj_id2name(model, obj_type, obj_id)
+        print(f"  id {obj_id:2d}  {kind:&lt;10} {name:&lt;14} {n:6d} px")
+
+# A boolean mask: True where the ball geom is visible.
+ball_id = model.geom("ball").id
+ball_mask = (obj_types == mujoco.mjtObj.mjOBJ_GEOM) &amp; (obj_ids == ball_id)
+rows, cols = np.nonzero(ball_mask)
+print(f"ball: {ball_mask.sum()} pixels, centre at row {rows.mean():.0f}, column {cols.mean():.0f}")
+
+# Picture: colour image | one random colour per geom | ball mask.
+rng = np.random.default_rng(0)
+palette = rng.integers(40, 255, size=(model.ngeom + 1, 3), dtype=np.uint8)
+palette[-1] = 0                                     # index -1 (background) -&gt; black
+colored = palette[obj_ids]
+mask_img = np.repeat(ball_mask[:, :, None] * 255, 3, axis=2).astype(np.uint8)
+Image.fromarray(np.hstack([rgb, colored, mask_img])).save(OUT)</code></pre>
+<pre class="output">seg: (240, 320, 2) int32
+  id -1  (background)           21624 px
+  id  0  mjOBJ_GEOM floor           49117 px
+  id  1  mjOBJ_GEOM ramp             3398 px
+  id  2  mjOBJ_GEOM ball              252 px
+  id  3  mjOBJ_GEOM red_box           956 px
+  id  4  mjOBJ_GEOM green_cyl         540 px
+  id  5  mjOBJ_GEOM blue_capsule      775 px
+  id  6  mjOBJ_GEOM drone_body         88 px
+  id  7  mjOBJ_GEOM rotor_fl           10 px
+  id  8  mjOBJ_GEOM rotor_fr           15 px
+  id  9  mjOBJ_GEOM rotor_bl            8 px
+  id 10  mjOBJ_GEOM rotor_br           12 px
+  id 11  mjOBJ_GEOM nose                5 px
+ball: 252 pixels, centre at row 97, column 40</pre>
+
+<figure><img src="../img/ch04/segmentation.png" alt="Left: colour image. Middle: every geom in a random flat colour, sky black. Right: a white disc where the ball is, black elsewhere" width="720">
+<figcaption>Colour image, segmentation with one random colour per geom (background black), and the boolean mask of the
+ball.</figcaption></figure>
+
+<p>The segmentation output has shape <strong>(height, width, 2)</strong> and dtype <strong>int32</strong>:</p>
+<ul>
+<li><code>seg[:, :, 0]</code> is the <strong>object id</strong>, and</li>
+<li><code>seg[:, :, 1]</code> is the <strong>object type</strong>, a value of <code>mujoco.mjtObj</code> —
+here always <code>mjOBJ_GEOM</code> (5), because everything we see is a geom.</li>
+<li>Background pixels (sky) are <strong>−1</strong> in both channels.</li>
+</ul>
+
+<p>You need both numbers because ids are only unique within a type: geom 2 and site 2 are different things. With the id
+and type, <code>mujoco.mj_id2name(model, type, id)</code> gives the name. Note that it's the <em>geom</em> that is
+identified, not the body: a body with three geoms shows up as three ids.</p>
+
+<h3>From ids to masks</h3>
+
+<p>A <strong>mask</strong> is a boolean image: <code>True</code> where some condition holds. Comparing the whole id
+array with one number does it in a single NumPy expression:</p>
+
+<pre data-label="snippet"><code class="language-python">ball_mask = (obj_types == mujoco.mjtObj.mjOBJ_GEOM) &amp; (obj_ids == model.geom("ball").id)</code></pre>
+
+<p>From a mask you get everything a perception pipeline wants: the number of pixels (<code>mask.sum()</code>, how big the
+object looks), its centre in the image (<code>np.nonzero(mask)</code> then the mean of rows and columns), a bounding box
+(min/max rows and columns), or the depth of just that object (<code>depth[mask]</code>). To mask a whole <em>body</em>,
+compare with all of its geom ids, e.g. <code>np.isin(obj_ids, ids)</code> with
+<code>ids = np.nonzero(model.geom_bodyid == model.body("drone").id)[0]</code>.</p>
+
+<p>The colourised middle image uses another NumPy trick: <code>palette[obj_ids]</code> indexes a (ngeom + 1, 3) colour
+table with the whole id image at once. The background id −1 picks the <em>last</em> row of the table (negative indices
+count from the end), which we set to black.</p>
+
+<div class="callout warning"><div class="callout-title">Warning: wrong ids at object edges</div><p>By default the
+offscreen buffer uses multisampling (anti-aliasing): edge pixels are blends of neighbouring colours. For normal images
+that looks nicer, but blending two id colours produces the id of some <em>third</em> object. In our scene, three pixels
+along the bottom edge of the green cylinder were labelled "ball". The fix is to turn multisampling off for the offscreen buffer,
+<code>&lt;visual&gt;&lt;quality offsamples="0"/&gt;&lt;/visual&gt;</code> or, before creating the renderer,
+<code>model.vis.quality.offsamples = 0</code>:</p>
+<pre data-file="examples/ch04/segmentation_offsamples.py"><code class="language-python">"""Anti-aliasing blends ID colours at object edges. offsamples=0 fixes it."""
+from pathlib import Path
+
+import mujoco
+import numpy as np
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "demo_scene.xml"))
+data = mujoco.MjData(model)
+mujoco.mj_forward(model, data)
+ball_id = model.geom("ball").id
+
+for samples in [4, 0]:
+    model.vis.quality.offsamples = samples      # must be set BEFORE creating the Renderer
+    with mujoco.Renderer(model, 240, 320) as renderer:
+        renderer.enable_segmentation_rendering()
+        renderer.update_scene(data, camera="overview")
+        seg = renderer.render()
+    rows, cols = np.nonzero(seg[:, :, 0] == ball_id)
+    stray = np.sum(np.abs(cols - np.median(cols)) &gt; 20)   # "ball" pixels far from the ball
+    print(f"offsamples={samples}: {rows.size} ball pixels, {stray} of them in the wrong place")</code></pre>
+<pre class="output">offsamples=4: 252 ball pixels, 3 of them in the wrong place
+offsamples=0: 249 ball pixels, 0 of them in the wrong place</pre>
+<p>Use <code>offsamples="0"</code> whenever segmentation masks feed an algorithm. (It makes colour images slightly more
+jagged, so you may want a separate model copy or renderer for pretty pictures.)</p></div>
+
+<div class="callout note"><div class="callout-title">Note</div><p>A renderer is in exactly one mode at a time:
+<code>enable_segmentation_rendering()</code> turns depth mode off and vice versa. To get colour, depth and segmentation of
+the same instant, call <code>update_scene</code> + <code>render</code> three times, switching modes in between (or use
+three renderers).</p></div>
+
+<div class="callout advanced"><div class="callout-title">For advanced readers: from depth to a point cloud</div>
+<p>With depth and the camera's field of view, every pixel becomes a 3D point. The pinhole model says a pixel at column
+<em>u</em>, row <em>v</em> with depth <em>d</em> sits at camera coordinates
+x = (u − c<sub>x</sub>) d / f, y = −(v − c<sub>y</sub>) d / f, z = −d, where c<sub>x</sub>, c<sub>y</sub> is the image centre
+and the focal length in pixels is f = (H / 2) / tan(fovy / 2). The minus signs come from MuJoCo's camera convention
+(looking along −Z, +Y up) versus image rows counting downward. Rotating by the camera's <code>xmat</code> and adding its
+<code>xpos</code> gives world coordinates.</p>
+<pre data-file="examples/ch04/depth_pointcloud.py"><code class="language-python">"""Turn a depth image into 3D points in the world frame (pinhole camera model)."""
+from pathlib import Path
+
+import mujoco
+import numpy as np
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "demo_scene.xml"))
+data = mujoco.MjData(model)
+model.vis.quality.offsamples = 0
+mujoco.mj_forward(model, data)
+
+H, W, CAM = 240, 320, "overview"
+with mujoco.Renderer(model, H, W) as renderer:
+    renderer.enable_depth_rendering()
+    renderer.update_scene(data, camera=CAM)
+    depth = renderer.render()
+    renderer.enable_segmentation_rendering()
+    renderer.update_scene(data, camera=CAM)
+    seg = renderer.render()
+
+# Focal length in pixels from the vertical field of view.
+fovy = np.radians(model.cam_fovy[model.camera(CAM).id])
+f = 0.5 * H / np.tan(fovy / 2)
+cx, cy = (W - 1) / 2, (H - 1) / 2
+
+# Pixel grid -&gt; camera-frame points. MuJoCo cameras look along -Z, +Y is up.
+rows, cols = np.indices((H, W))
+x_cam = (cols - cx) * depth / f
+y_cam = -(rows - cy) * depth / f
+z_cam = -depth
+points_cam = np.stack([x_cam, y_cam, z_cam], axis=-1).reshape(-1, 3)
+
+# Camera frame -&gt; world frame: p_world = cam_pos + R @ p_cam
+R = data.cam(CAM).xmat.reshape(3, 3)
+points_world = data.cam(CAM).xpos + points_cam @ R.T
+print("point cloud:", points_world.shape)
+
+# Check: the visible surface of the ball should sit about one radius from its centre.
+ball = seg[:, :, 0].reshape(-1) == model.geom("ball").id
+dist = np.linalg.norm(points_world[ball] - data.body("ball").xpos, axis=1)
+print(f"{ball.sum()} ball points, distance to ball centre: "
+      f"mean {dist.mean():.3f} m, min {dist.min():.3f} m, max {dist.max():.3f} m (radius 0.1)")</code></pre>
+<pre class="output">point cloud: (76800, 3)
+249 ball points, distance to ball centre: mean 0.099 m, min 0.099 m, max 0.100 m (radius 0.1)</pre>
+<p>The check at the end proves the maths: every 3D point reconstructed from the ball's pixels lies 0.099–0.100&nbsp;m
+from the ball's true centre — on its surface. Point clouds like this are what a LiDAR or an RGB-D camera driver
+publishes; in ROS 2 the message type is <code>sensor_msgs/PointCloud2</code>.</p></div>
+
+<h2>Drone corner: depth as an obstacle sensor</h2>
+
+<p>A simple obstacle-avoidance idea for a drone: look at the depth image from the FPV camera and check whether
+anything in the middle of the picture is closer than a safety distance. Let's fly the demo drone straight at the green
+cylinder at 0.5&nbsp;m/s, 0.45&nbsp;m above the floor, and read its depth camera four times per second:</p>
+
+<pre data-file="examples/ch04/drone_depth_obstacle.py"><code class="language-python">"""Drone corner: use the FPV depth image as a crude obstacle sensor."""
+from pathlib import Path
+
+import mujoco
+import numpy as np
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "demo_scene.xml"))
+data = mujoco.MjData(model)
+model.vis.quality.offsamples = 0     # clean segmentation edges (lesson 4.8)
+
+SPEED = 0.5            # m/s, flying straight along +x toward the green cylinder
+SAFE_DISTANCE = 0.8    # m: closer than this counts as "obstacle ahead"
+floor_id = model.geom("floor").id
+cyl_front_x = model.body("green_cyl").pos[0] - model.geom("green_cyl").size[0]
+
+with mujoco.Renderer(model, 120, 160) as renderer:
+    while data.time &lt; 3.0:
+        data.mocap_pos[0] = [-1.5 + SPEED * data.time, 0.6, 0.45]   # same y as the cylinder
+        data.mocap_quat[0] = [1, 0, 0, 0]                          # nose along +x
+        mujoco.mj_step(model, data)
+
+        if round(data.time / model.opt.timestep) % 125 == 0:       # every 0.25 s
+            renderer.enable_depth_rendering()
+            renderer.update_scene(data, camera="fpv")
+            depth = renderer.render()
+            renderer.enable_segmentation_rendering()               # (switches depth off)
+            renderer.update_scene(data, camera="fpv")
+            geom_ids = renderer.render()[:, :, 0]
+
+            obstacle = (geom_ids != floor_id) &amp; (geom_ids != -1)    # not floor, not sky
+            obstacle[:, :60] = obstacle[:, 100:] = False             # keep a central corridor
+            nearest = depth[obstacle].min() if obstacle.any() else np.inf
+            naive = depth.min()                                     # includes the floor!
+            gap = cyl_front_x - data.cam("fpv").xpos[0]
+            warn = "&lt;- OBSTACLE" if nearest &lt; SAFE_DISTANCE else ""
+            print(f"t={data.time:.2f}  true gap {gap:4.2f} m  naive min {naive:4.2f} m  "
+                  f"obstacle min {nearest:4.2f} m {warn}")</code></pre>
+<pre class="output">t=0.25  true gap 2.10 m  naive min 0.23 m  obstacle min 0.92 m 
+t=0.50  true gap 1.97 m  naive min 0.23 m  obstacle min 0.92 m 
+t=0.75  true gap 1.85 m  naive min 0.23 m  obstacle min 1.76 m 
+t=1.00  true gap 1.72 m  naive min 0.23 m  obstacle min 1.64 m 
+t=1.25  true gap 1.60 m  naive min 0.23 m  obstacle min 1.52 m 
+t=1.50  true gap 1.47 m  naive min 0.24 m  obstacle min 1.40 m 
+t=1.75  true gap 1.35 m  naive min 0.28 m  obstacle min 1.29 m 
+t=2.00  true gap 1.22 m  naive min 0.32 m  obstacle min 1.17 m 
+t=2.25  true gap 1.10 m  naive min 0.35 m  obstacle min 1.05 m 
+t=2.50  true gap 0.97 m  naive min 0.35 m  obstacle min 0.93 m 
+t=2.75  true gap 0.85 m  naive min 0.35 m  obstacle min 0.81 m 
+t=3.00  true gap 0.72 m  naive min 0.35 m  obstacle min 0.70 m &lt;- OBSTACLE</pre>
+
+<p>This little experiment teaches three real lessons about depth sensing:</p>
+<ol>
+<li><strong>The floor is the nearest thing.</strong> The "naive" minimum over the whole image is 0.23–0.35&nbsp;m the
+whole time: the bottom of the tilted FPV image sees the floor right under the drone. A detector based on
+<code>depth.min()</code> would brake forever. We use the segmentation image to ignore floor and sky pixels.</li>
+<li><strong>Only the flight corridor matters.</strong> The FPV camera has a wide 90° field of view, and the drone
+starts right next to the ramp. Using the whole image width (floor removed), the ramp beside the drone reads as close as
+0.23&nbsp;m; keeping only the central 40 columns (the corridor ahead) leaves just the far end of the ramp in view
+(0.92&nbsp;m) for the first half second, and after that only the cylinder. How wide the corridor should be depends on
+the drone's size and speed — a design decision, not a constant.</li>
+<li><strong>Depth isn't the same as the gap.</strong> The obstacle distance tracks the true horizontal gap, a few
+centimetres short: depth is measured along the tilted camera axis, and the nearest visible point of a cylinder isn't
+exactly at its front-most x. Real perception code has to model the camera's geometry.</li>
+</ol>
+
+<p>Here the warning fires at t = 3.0&nbsp;s, 0.70&nbsp;m from the cylinder. In chapter 11 you'll close the loop: when the
+check fires, the position controller changes the drone's waypoint.</p>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div><p>Perfect depth is a gift that real sensors
+don't give you. Before trusting a simulated obstacle detector, make it more realistic: lower the resolution (real
+depth cameras on small drones are often below 100 × 100), clip to the sensor's range, add noise, and drop random pixels
+(lesson <a href="05-05-noise-imu.html">5.5</a> covers sensor noise). An RL policy trained on clean simulated depth
+images often fails on a real sensor for exactly these reasons.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>A depth image of your arena shows a maximum value of
+250.0&nbsp;m. Your arena is 5&nbsp;m wide. What are those pixels?</p>
+<details class="solution"><summary>Show Solution</summary><p>Pixels where the camera hit nothing (sky/background). They
+get the far clipping distance, <code>model.vis.map.zfar × model.stat.extent</code> — here the extent must be 5 and
+zfar the default 50. Treat them as "no measurement".</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>What do <code>seg[10, 20]</code> = <code>[3, 5]</code>
+and <code>seg[0, 0]</code> = <code>[-1, -1]</code> mean?</p>
+<details class="solution"><summary>Show Solution</summary><p>Pixel (row 10, column 20) shows object id 3 of type 5,
+<code>mjOBJ_GEOM</code>: geom 3 (<code>mujoco.mj_id2name(model, 5, 3)</code> gives its name). Pixel (0, 0) shows
+nothing: background.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>Your segmentation masks have a few wrong pixels scattered
+along object outlines. What is the likely cause and fix?</p>
+<details class="solution"><summary>Show Solution</summary><p>Multisampling anti-aliasing blends id colours at edges.
+Set <code>&lt;visual&gt;&lt;quality offsamples="0"/&gt;&lt;/visual&gt;</code> (or
+<code>model.vis.quality.offsamples = 0</code> before creating the renderer).</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

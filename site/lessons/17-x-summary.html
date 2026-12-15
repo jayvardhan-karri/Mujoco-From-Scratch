@@ -1,0 +1,392 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="17.x">
+<article class="lesson">
+
+<p>This chapter took you from <em>using</em> MuJoCo's viewers to <em>building</em> your own on top of them: a cockpit in
+the classic viewer, figures and videos without any window, weather for camera tests, and the new MuJoCo Studio from
+Python, as a plugin host and in the browser. Here is the chapter in one page, the new words, and a quiz with two
+programming exercises.</p>
+
+<h2>Chapter recap</h2>
+<ul>
+<li><a href="17-01-choosing-a-viewer.html">17.1 Choosing a viewer</a>: four foundations (classic
+<code>mujoco.viewer</code>, notebook style with <code>mujoco.Renderer</code>, Studio native, Studio in the browser) run
+on one drone with <code>hover_any_viewer.py</code>. The deciding question is "who calls <code>mj_step</code>?", and
+for a drone it is nearly always you. A decision table per machine (Windows desktop, Ubuntu with ROS 2, headless box
+over SSH, notebook, CI, macOS), and a script that asks your machine what it can do.</li>
+<li><a href="17-02-custom-classic-viewer.html">17.2 A clean classic viewer with your own overlays</a>: every hook of the
+passive viewer, ending in a drone cockpit. Hidden side panels; <code>viewer.opt</code> flags; a key map whose callback
+(on the viewer's thread) only queues actions; camera modes driven from code; markers and a fading trail in
+<code>user_scn</code>; a HUD with <code>set_texts</code>, a live <code>set_figures</code> plot, onboard cameras with
+<code>set_images</code>; pacing around <code>sync()</code>. Gotchas found: join the viewer thread before exiting (or
+risk an access violation), an empty text tuple still draws a box, and the 3D scene can cover a
+<code>set_images</code> picture.</li>
+<li><a href="17-03-notebook-style.html">17.3 Notebook (Colab) style in depth</a>: a reusable render helper, camera grids,
+<code>scene_option</code>, eased fly-around cameras, depth with a fixed-range colour map, segmentation turned into
+per-object masks with <code>model.geom_bodyid</code>, Jupyter with <code>mediapy</code>, headless Linux and CI with
+<code>MUJOCO_GL</code>. One rule for speed: create one Renderer, reuse it, close it (creating one took about 380 ms,
+a frame about 1 ms).</li>
+<li><a href="17-04-fog-haze-light.html">17.4 Atmosphere: fog, haze and light for drone scenes</a>: fog distances are
+multiples of <code>model.stat.extent</code>, the fog flag is off by default, and fog settings are frozen into a renderer
+when it is created. Light for dawn, noon and overcast. Fog changes colour images only: physics, rangefinders, depth and
+segmentation are bit-for-bit identical. Studio's Filament renderer ignores the classic fog settings and has its own
+height fog (<code>filament.fog.*</code> numerics).</li>
+<li><a href="17-05-studio-from-python.html">17.5 MuJoCo Studio from Python</a>: Studio's two threads, each with its own
+copy of model and data, exchanging snapshots (latest wins) and events (in order). Blocking mode
+(<code>launch_native.run</code> with <code>App()</code> and <code>SIM_PLUGINS</code>; your code in plugins) and
+non-blocking mode (<code>launch_native.launch</code>; <code>sync()</code> never steps or sleeps, so you step and pace,
+and you always rebind <code>model, data = handle.sync(model, data)</code>). <code>ViewerConfig</code>'s fields, macOS
+and <code>mjpython</code>. In 4.1.0 the Python native viewer only works with <code>gfx="opengl_headless"</code>, which
+still opens a normal window.</li>
+<li><a href="17-06-studio-plugins.html">17.6 Studio plugins: a minimal viewport</a>: no <code>App</code>, only our own
+<code>ViewerPlugin</code>. What <code>self.viewer</code> offers, the lifecycle events, a follow camera on
+<code>viewer.camera</code>, markers in <code>viewer.extra_geoms</code>, mouse orbit with
+<code>inputs.handle_mouse_events</code> and a private <code>MjvPerturb</code>, and data handed over from the
+simulation thread as an immutable <code>OverlayFrame</code> through a lock-protected <code>SharedSlot</code>.
+Measured: 10 ms of Python per frame still fit, 40 ms dropped the window to 18 frames/s and slowed the physics by 9 %.</li>
+<li><a href="17-07-imgui-panels.html">17.7 Dear ImGui panels in Studio</a>: immediate-mode GUI; HUD windows with
+<code>WindowFlags</code> anchored to corners with a pivot; text, tables, progress bars for battery and mission; keys;
+the onboard camera rendered on the simulation thread and shown with <code>upload_image</code> and
+<code>imgui.Image</code>. Colour mistakes, all verified: hard-coded text colours on a light theme, pushing
+<code>Text</code> but not <code>FrameBg</code>, <code>SetNextWindowBgAlpha</code> overriding a pushed background.
+Studio's theme comes from its saved setting (light on a fresh install), not from the OS.</li>
+<li><a href="17-08-studio-web.html">17.8 Studio in the browser</a>: <code>gfx="web"</code> and
+<code>launch_web.launch</code>; the host streams state and GUI draw lists, the browser renders with WebAssembly and
+WebGL. Same plugins, unchanged. Viewing a headless Ubuntu or ROS 2 machine through <code>ssh -L</code>, which is also
+the only plain-HTTP way to get the secure context the client needs. Native versus browser, bandwidth (the camera feed
+cost ten times everything else), and security: <code>private=True</code>, never exposed to an untrusted network.</li>
+<li><a href="17-09-dashboard-project.html">17.9 Project: one dashboard, two viewers</a>: the simulation loop written
+once against a four-method interface (<code>alive</code>, <code>show</code>, <code>sync</code>, <code>close</code>),
+a factory with <code>--viewer classic|studio|studio-web</code>, a classic backend built from <code>user_scn</code>,
+<code>set_texts</code> and <code>set_images</code>, a thin Studio backend reusing the plugin of 17.7, and a recording
+backend that tests the loop without any window.</li>
+</ul>
+
+<h2>Glossary</h2>
+<table>
+<tr><th>Term</th><th>Meaning</th></tr>
+<tr><td>passive viewer</td><td><code>mujoco.viewer.launch_passive</code>: the classic window on a background thread; your
+loop steps and calls <code>sync()</code>.</td></tr>
+<tr><td><code>user_scn</code></td><td>The classic viewer's extra <code>MjvScene</code> for your own geoms (markers,
+trails), copied into the window at <code>sync()</code>.</td></tr>
+<tr><td>notebook style</td><td>No window: render with <code>mujoco.Renderer</code>, show with <code>mediapy</code> or
+save PNG/MP4.</td></tr>
+<tr><td>fog / haze</td><td>Rendering effects: linear fog between <code>fogstart</code> and <code>fogend</code>
+(multiples of the model extent; flag <code>mjRND_FOG</code>), haze at the horizon. Colour only.</td></tr>
+<tr><td>Filament</td><td>The physically based renderer MuJoCo Studio uses (the classic viewer uses MuJoCo's own OpenGL
+renderer).</td></tr>
+<tr><td>MuJoCo Studio</td><td>MuJoCo 4's new viewer: Filament rendering, Dear ImGui interface, Python plugins, native
+window or browser.</td></tr>
+<tr><td>blocking / non-blocking mode</td><td><code>launch_native.run</code>: Studio runs the loop, your code is in
+plugins. <code>launch_native.launch</code>: your loop, Studio only shows it.</td></tr>
+<tr><td><code>ViewerHandle</code></td><td>What <code>launch</code> returns: <code>sync()</code>,
+<code>is_running()</code>, <code>close()</code>, <code>set_model()</code>; a context manager.</td></tr>
+<tr><td>rebind</td><td><code>model, data = handle.sync(model, data)</code>: keep using the objects <code>sync</code>
+returns, since Studio may replace them.</td></tr>
+<tr><td>snapshot / event</td><td>Studio's two message kinds: snapshots keep only the latest value per type (state,
+settings); events are delivered in order (reset, load model, custom commands).</td></tr>
+<tr><td><code>SimPlugin</code> / <code>ViewerPlugin</code></td><td>Plugin base classes for the simulation thread
+(<code>self.handle</code>) and the viewer thread (<code>self.viewer</code>).</td></tr>
+<tr><td><code>@messages.handler</code></td><td>Marks a plugin method as handler for the message type in its
+annotation; returning <code>True</code> consumes the message.</td></tr>
+<tr><td><code>App</code>, <code>SIM_PLUGINS</code></td><td>Studio's full interface (a ViewerPlugin) and its standard
+simulation plugins, <code>StepControl</code> (stepping, pacing, pause) and <code>SimHistory</code> (timeline).</td></tr>
+<tr><td>minimal viewport</td><td>Studio without <code>App</code>: only your own ViewerPlugin draws anything.</td></tr>
+<tr><td><code>extra_geoms</code></td><td>The viewer's list of <code>MjvGeom</code>s drawn on top of the model each
+frame (Studio's <code>user_scn</code>).</td></tr>
+<tr><td><code>UpdateEvent</code> / <code>BuildGuiEvent</code></td><td>Per-frame viewer events: prepare (camera, geoms,
+textures) / submit Dear ImGui widgets.</td></tr>
+<tr><td>Dear ImGui, immediate mode</td><td>The GUI library of Studio: the whole interface is described again every
+frame; widgets are function calls, not objects.</td></tr>
+<tr><td>pivot</td><td>The point of a window, as a fraction of its size, that <code>SetNextWindowPos</code> puts at the
+given position: (0, 0) top-left, (1, 0) top-right.</td></tr>
+<tr><td>texture</td><td>An image on the GPU that a GUI can draw; <code>viewer.upload_image</code> makes or updates
+one.</td></tr>
+<tr><td>theme</td><td>The active Dear ImGui colour style (light, dark, classic); your panels inherit it unless they
+push their own colours.</td></tr>
+<tr><td>web viewer</td><td>Studio with <code>gfx="web"</code>: Python host plus a WebAssembly client in the browser.</td></tr>
+<tr><td>controller / spectator</td><td>The one browser tab that gets the GUI and the input / further tabs that only
+watch.</td></tr>
+<tr><td>secure context</td><td>A page from <code>https://</code> or <code>http://localhost</code>; only there may the web
+client use WebAssembly threads.</td></tr>
+<tr><td>SSH tunnel</td><td><code>ssh -L 8080:localhost:8080 you@host</code>: makes a remote port appear on your own
+localhost, encrypted.</td></tr>
+<tr><td><code>OverlayFrame</code></td><td>Our immutable bundle of overlay data (position, battery, waypoints, trail,
+camera image), made by the simulation side once per frame.</td></tr>
+<tr><td>backend / factory</td><td>Interchangeable implementations of one interface / the function that picks and
+creates one from a name (<code>make_backend</code>).</td></tr>
+<tr><td><code>typing.Protocol</code></td><td>Describes an interface by its methods; any class that has them fits, no
+inheritance needed.</td></tr>
+</table>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>Pick a foundation from lesson 17.1 for each, with one
+reason: (a) 200 training runs on a cloud machine, each should leave a 10 s MP4; (b) tuning a drone's PID gains on your
+laptop with sliders; (c) watching a simulation that runs inside a ROS 2 node on a headless Ubuntu box.</p>
+<details class="solution"><summary>Show Solution</summary><p>(a) Notebook style: no screen exists, and you want
+exactly the frames you render (<code>MUJOCO_GL=egl</code> for the GPU). (b) Studio, native: Dear ImGui sliders in a
+plugin, your controller in a <code>SimPlugin</code> or your own loop. (c) Studio's web viewer, kept
+<code>private</code>, reached through <code>ssh -L</code>; nothing on the robot needs a display.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>In a classic-viewer script, a student's
+<code>key_callback</code> calls <code>mujoco.mj_resetData(model, data)</code> directly when <kbd>Delete</kbd> is
+pressed. Now and then the drone explodes after a reset. Why, and how did lesson 17.2 avoid it?</p>
+<details class="solution"><summary>Show Solution</summary><p>The callback runs on the viewer's own thread, at any
+moment, possibly in the middle of <code>mj_step</code> on the main thread, which then continues with half-reset data.
+Lesson 17.2's callback only puts the action into a <code>queue.SimpleQueue</code>, and the main loop applies it between
+steps.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>You give a scene <code>fogstart="3" fogend="25"</code>,
+meaning metres, and the drone's forward rangefinder to detect the wall in the fog. Two surprises. Which?</p>
+<details class="solution"><summary>Show Solution</summary><p>Fog distances are multiples of
+<code>model.stat.extent</code>, not metres, so the fog probably starts far beyond the scene: fix the extent with
+<code>&lt;statistic extent="..."/&gt;</code> or divide your metres by it. And fog never affects the rangefinder (or
+physics, depth or segmentation): it measures the wall through any fog. Only the colour camera gets
+worse.</p></details></div>
+
+<div class="question"><p><strong>Question #4</strong></p><p>What does this non-blocking Studio loop do wrong? Name
+three problems.</p>
+<pre data-label="snippet"><code class="language-python">handle = launch_native.launch(viewer_protocol.ViewerConfig())
+while handle.is_running():
+    for _ in range(5):
+        mujoco.mj_step(model, data)
+    handle.sync(model, data)</code></pre>
+<details class="solution"><summary>Show Solution</summary><p>(1) It does not rebind
+<code>model, data = handle.sync(...)</code>, so Reload or a dropped file gets undone. (2) Nothing paces it:
+<code>sync()</code> never sleeps, so it runs as fast as the CPU allows. (3) On mujoco-studio 4.1.0 the default
+<code>gfx</code> crashes the native window with <code>ValueError: Target not found</code>; use
+<code>gfx="opengl_headless"</code>. (Also: without <code>with</code> or <code>handle.close()</code> the viewer is not
+closed cleanly if the loop raises.)</p></details></div>
+
+<div class="question"><p><strong>Question #5</strong></p><p>A HUD panel is perfect on your PC and unreadable on a
+colleague's: grey labels on an almost white panel. His Studio uses the light theme. What do you change, and which
+other two colour mistakes from lesson 17.7 should you check while you're at it?</p>
+<details class="solution"><summary>Show Solution</summary><p>Push your own <code>Col.WindowBg</code> and
+<code>Col.Text</code> around the window (and pop them after <code>End()</code>), or take the theme's colours with
+<code>GetStyleColorVec4</code> instead of hard-coded ones. Also push <code>FrameBg</code> and
+<code>PlotHistogram</code> if the panel has progress bars or sliders (otherwise their text sits on the theme's
+light frame), and don't combine a pushed background with <code>SetNextWindowBgAlpha</code>, which replaces its
+alpha.</p></details></div>
+
+<div class="question"><p><strong>Question #6</strong></p><p>Your <code>on_update</code> handler reads a 30 MB log file
+to look up the current wind, then sets the camera. The window stutters and, in the browser, a "disconnected" banner
+flickers. Explain both, and fix it.</p>
+<details class="solution"><summary>Show Solution</summary><p>The viewer thread must finish a frame in about 16 ms;
+file I/O there drops frames, and in the web viewer it also stalls the WebSocket heartbeats, which the browser shows as
+"disconnected". Read the file once, or on the simulation thread (or a worker thread), and hand the value over in the
+frame snapshot; the viewer plugin only reads it.</p></details></div>
+
+<div class="question"><p><strong>Question #7</strong></p><p>Why is <code>studio_web.py</code> safe to run on a robot on
+the lab Wi-Fi, and what single change would make it dangerous?</p>
+<details class="solution"><summary>Show Solution</summary><p>It uses <code>private=True</code>, so the server listens
+only on 127.0.0.1; nobody on the Wi-Fi can connect, and you reach it through an SSH tunnel. Setting
+<code>private=False</code> (or dropping <code>--private</code> on the command line) makes it listen on every network
+interface, with no password and no encryption: anyone on the network could take control, upload files and read logs
+and paths.</p></details></div>
+
+<div class="question"><p><strong>Question #8 (exercise)</strong></p><p>Make the dashboard's drone return home and land
+when the battery drops below 25 %: fly to (0, 0, 1), descend onto the pad, and switch the motors off once it has
+touched down. Subclass <code>studio_mission.Mission</code>, pass the class to <code>dashboard.run</code> through
+<code>mission_class</code>, and without <code>--viewer</code> just fly it without a window and print what
+happens.</p>
+<details class="solution"><summary>Show Solution</summary>
+<pre data-file="examples/ch17/dashboard_ex_return_home.py"><code class="language-python">"""Chapter 17 summary, exercise 1: return home and land when the battery runs low.
+
+    python dashboard_ex_return_home.py                    # no window: prints what happens
+    python dashboard_ex_return_home.py --viewer studio    # watch it, about a minute (classic, studio, studio-web)
+"""
+import argparse
+
+import numpy as np
+
+import dashboard
+import studio_mission as sm
+from dashboard_backends import KINDS, make_backend
+
+HOME, PAD = np.array([0.0, 0.0, 1.0]), np.array([0.0, 0.0, 0.0])
+
+
+class ReturnHome(sm.Mission):
+    """Fly the waypoint loop until the battery drops below `reserve` %, then go home and land."""
+
+    def __init__(self, model, data, reserve=25.0, **kw):
+        super().__init__(model, data, **kw)
+        self.reserve, self.phase = reserve, "mission"
+
+    @property
+    def target(self):
+        if self.phase == "mission":
+            return self.waypoints[self.index]
+        return HOME if self.phase == "return" else PAD
+
+    def control(self):
+        if self.phase == "mission":
+            if self.battery &gt;= self.reserve:
+                return super().control()                  # the normal waypoint logic
+            self.phase = "return"
+            message = f"t = {self.data.time:5.2f} s  battery {self.battery:.0f} %: returning home"
+        else:
+            message = None
+        s = sm.ql.read_state(self.data)
+        if self.phase == "return" and np.linalg.norm(HOME - s["pos"]) &lt; 0.2:
+            self.phase, message = "landing", f"t = {self.data.time:5.2f} s  over the pad: landing"
+        if self.phase == "landing" and s["pos"][2] &lt; 0.08 and np.linalg.norm(s["vel"]) &lt; 0.05:
+            self.phase, message = "landed", f"t = {self.data.time:5.2f} s  landed, motors off"
+        if self.phase == "landed":
+            self.data.ctrl[:] = 0.0
+            return message
+        self.data.ctrl[:] = self.ctrl.update(s, self.target, yaw_ref=self.yaw_ref)
+        self.energy += sm.rotor_power(self.data.actuator_force).sum() * self.dt
+        return message
+
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--viewer", choices=KINDS, default=None)
+ap.add_argument("--seconds", type=float, default=63, help="with --viewer: close after N s")
+args = ap.parse_args()
+model, data = sm.load_quadrotor()
+if args.viewer:                                           # watch it in real time
+    view = make_backend(args.viewer, model, data)
+    try:
+        dashboard.run(view, model, data, seconds=args.seconds, mission_class=ReturnHome)
+    finally:
+        view.close()
+else:                                                     # no window: fly until landed
+    mission = ReturnHome(model, data)
+    while mission.phase != "landed" and data.time &lt; 300:
+        for message in mission.advance(1 / 60):
+            if "reached" not in message:                  # skip the waypoint messages
+                print(message)
+    print(f"{mission.lap} laps flown, battery {mission.battery:.1f} %, "
+          f"drone at {data.qpos[:3].round(2)}")</code></pre>
+<pre class="output">t = 56.92 s  battery 25 %: returning home
+t = 57.47 s  over the pad: landing
+t = 58.54 s  landed, motors off
+8 laps flown, battery 23.3 %, drone at [ 0.04 -0.05  0.07]</pre>
+<p>After eight laps (57 s with the tiny 2 Wh battery) the drone heads home, needs half a second to get there, about a
+second to descend, and switches off at 7 cm, standing on its legs (the body origin sits 7.5 cm above the floor when it
+rests on them). Overriding the <code>target</code> property is enough for the controller; the overlay still shows
+the waypoint index, because <code>OverlayFrame</code> has no field for the phase. Adding one (and a row in
+<code>status_rows</code>) is the natural next step, and no backend would need to change. <code>--viewer classic</code>
+(or <code>studio</code>, <code>studio-web</code>) shows the same flight in real time, about a minute.
+Real autopilots keep a reserve that depends on the distance home, not a fixed 25 %.</p></details></div>
+
+<div class="question"><p><strong>Question #9 (exercise)</strong></p><p>Add a "Gust!" button to the full Studio UI. The
+button is a <code>ViewerPlugin</code>; a <code>SimPlugin</code> keeps the drone hovering at (0, 0, 1.5), applies a
+3 N push along x for 0.5 s when the button is pressed, and prints how far the drone was pushed and when it is back
+within 5 cm. Connect the two with your own <code>messages.Event</code> subclass and
+<code>self.viewer.send_to_sim(...)</code>. For testing, an <code>--auto</code> flag presses the button once.</p>
+<details class="solution"><summary>Show Solution</summary>
+<pre data-file="examples/ch17/studio_ex_gust.py"><code class="language-python"># check_site: skip   (opens a MuJoCo Studio window; run it with --auto --seconds 12)
+"""Chapter 17 summary, exercise 2: a "Gust!" button in Studio that pushes the hovering drone.
+
+The button lives in a ViewerPlugin (viewer thread); the push is applied by a
+SimPlugin (simulation thread). They talk through our own Event class, sent
+with self.viewer.send_to_sim(). --auto presses the button once, after 4 s.
+"""
+import argparse
+import dataclasses
+import time
+
+import numpy as np
+from mujoco.studio import app as studio_app
+from mujoco.studio import launch_native, messages, plugin, viewer_protocol
+from mujoco.studio.dear_imgui import dear_imgui as imgui
+
+import studio_mission as sm
+
+HOVER = np.array([0.0, 0.0, 1.5])
+
+
+@dataclasses.dataclass(frozen=True)
+class GustEvent(messages.Event):
+    force: float = 3.0          # [N] along world x
+    duration: float = 0.5       # [s]
+
+
+class GustButton(plugin.ViewerPlugin):
+    def __init__(self, auto_after=0.0):
+        self.auto_after, self.start = auto_after, time.perf_counter()
+
+    @messages.handler
+    def on_build_gui(self, _: messages.BuildGuiEvent) -&gt; None:
+        imgui.Begin("Wind")
+        if imgui.Button("Gust! (3 N for 0.5 s)"):
+            self.viewer.send_to_sim(GustEvent())
+        imgui.End()
+        if self.auto_after and time.perf_counter() - self.start &gt; self.auto_after:
+            self.auto_after = 0.0
+            self.viewer.send_to_sim(GustEvent())
+
+
+class HoverInGusts(plugin.SimPlugin):
+    def __init__(self, seconds=0.0):
+        self.seconds, self.start = seconds, time.perf_counter()
+        self.gust_end, self.force, self.worst, self.recovered = -1.0, 0.0, 0.0, True
+
+    @messages.handler
+    def on_post_model(self, event: messages.PostModelEvent) -&gt; None:
+        self.pilot, self.next_control = sm.ql.FlightController(event.model), 0.0
+        self.quad = event.model.body("quad").id
+
+    @messages.handler
+    def on_gust(self, event: GustEvent) -&gt; None:
+        t = self.handle.data.time
+        self.gust_end, self.force, self.worst, self.recovered = t + event.duration, event.force, 0.0, False
+        print(f"t = {t:5.2f} s  gust: {event.force:.0f} N for {event.duration} s")
+
+    @messages.handler
+    def on_pre_step(self, event: messages.PreStepEvent) -&gt; None:
+        d = event.data
+        if self.seconds and time.perf_counter() - self.start &gt; self.seconds:
+            self.handle.close()
+            return
+        d.xfrc_applied[self.quad, 0] = self.force if d.time &lt; self.gust_end else 0.0
+        if d.time &lt; self.next_control:
+            return
+        self.next_control = d.time + self.pilot.dt
+        s = sm.ql.read_state(d)
+        d.ctrl[:] = self.pilot.update(s, HOVER)
+        error = np.linalg.norm(s["pos"] - HOVER)
+        self.worst = max(self.worst, error)
+        if not self.recovered and d.time &gt; self.gust_end and error &lt; 0.05:
+            self.recovered = True
+            print(f"t = {d.time:5.2f} s  back within 5 cm (pushed up to {self.worst:.2f} m away)")
+
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--seconds", type=float, default=0, help="close after N seconds (0: never)")
+ap.add_argument("--auto", action="store_true", help="press the button once, after 4 s")
+args = ap.parse_args()
+model, data = sm.load_quadrotor()
+data.qpos[:3] = HOVER
+config = viewer_protocol.ViewerConfig(title="Gusts", width=1280, height=800, gfx="opengl_headless")
+launch_native.run(config, model=model, data=data,
+                  plugins=[studio_app.App(), *studio_app.SIM_PLUGINS,
+                           GustButton(4.0 if args.auto else 0.0), HoverInGusts(args.seconds)])</code></pre>
+<pre><code class="language-powershell">.venv\Scripts\python.exe examples\ch17\studio_ex_gust.py --auto --seconds 12</code></pre>
+<pre class="output">t =  3.80 s  gust: 3 N for 0.5 s
+t =  5.08 s  back within 5 cm (pushed up to 0.34 m away)</pre>
+<p>A 3 N push on a 0.91 kg drone is about a third of g sideways: it moved 34 cm before the controller caught it and
+was back within 5 cm 0.8 s after the gust ended. Things to notice: <code>GustEvent</code> is a frozen dataclass
+deriving from <code>messages.Event</code>, so it is delivered in order and never dropped (a <code>Snapshot</code>
+would suit a wind <em>slider</em> better, where only the latest value matters). Studio routes it by the annotation
+of <code>on_gust</code>, exactly like its own events. The force goes into <code>data.xfrc_applied</code> in
+<code>PreStepEvent</code>, after <code>App</code>'s own perturbation snapshot has been applied, so the mouse and the
+gust don't overwrite each other's work within a step. The "Wind" window appears as an extra floating window in the
+Studio UI.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

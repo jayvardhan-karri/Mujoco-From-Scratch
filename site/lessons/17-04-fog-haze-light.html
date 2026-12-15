@@ -1,0 +1,772 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="17.4">
+<article class="lesson">
+
+<p>Real drones fly in mist, at dawn, under grey skies. A vision pipeline that only ever saw a crisp blue sky and a
+sharp checkerboard will be surprised. MuJoCo can render fog, horizon haze and different light with a handful of
+<code>&lt;visual&gt;</code> attributes, which makes it easy to test how a camera-based detector or controller copes with
+bad visibility. This lesson stays deliberately small: one corridor for the drone, the few settings that matter, one
+important experiment, and an honest look at how MuJoCo Studio differs. Building whole outdoor environments is a topic
+of its own and not covered here.</p>
+
+<p>Materials, the skybox and lights were introduced in lessons <a href="02-08-materials-textures.html">2.8</a>, <a
+href="02-09-lights.html">2.9</a> and <a href="02-10-option-compiler.html">2.10</a>; this lesson only adds what is new
+for atmosphere.</p>
+
+<h2>A corridor with fog</h2>
+
+<p>The scene includes the chapter-11 quadrotor and adds six pillars and a wall 30&nbsp;m ahead:</p>
+
+<pre data-file="examples/ch17/fog_corridor.xml"><code class="language-xml">&lt;!-- Lesson 17.4: the chapter-11 quadrotor in a long corridor of pillars, with fog and haze.
+     fogstart / fogend are multiples of the model extent (model.stat.extent, 20 m here),
+     so fogstart="0.15" fogend="1.25" means fog from 3 m to 25 m in front of the camera. --&gt;
+&lt;mujoco model="fog corridor"&gt;
+  &lt;include file="../ch11/quadrotor.xml"/&gt;
+
+  &lt;statistic extent="20" center="15 0 1"/&gt;
+
+  &lt;visual&gt;
+    &lt;map fogstart="0.15" fogend="1.25" haze="0.6"/&gt;
+    &lt;rgba fog="0.72 0.76 0.8 1" haze="0.72 0.76 0.8 1"/&gt;
+  &lt;/visual&gt;
+
+  &lt;worldbody&gt;
+    &lt;!-- pillars every 4 m, alternating left and right of the flight line y = 0 --&gt;
+    &lt;geom name="p1" type="cylinder" pos=" 4  1.2 1.5" size="0.25 1.5" rgba="0.85 0.3 0.25 1"/&gt;
+    &lt;geom name="p2" type="cylinder" pos=" 8 -1.2 1.5" size="0.25 1.5" rgba="0.25 0.5 0.85 1"/&gt;
+    &lt;geom name="p3" type="cylinder" pos="12  1.2 1.5" size="0.25 1.5" rgba="0.95 0.75 0.2 1"/&gt;
+    &lt;geom name="p4" type="cylinder" pos="16 -1.2 1.5" size="0.25 1.5" rgba="0.3 0.75 0.4 1"/&gt;
+    &lt;geom name="p5" type="cylinder" pos="20  1.2 1.5" size="0.25 1.5" rgba="0.85 0.3 0.25 1"/&gt;
+    &lt;geom name="p6" type="cylinder" pos="24 -1.2 1.5" size="0.25 1.5" rgba="0.25 0.5 0.85 1"/&gt;
+    &lt;!-- a wall across the corridor: the forward rangefinder's target --&gt;
+    &lt;geom name="wall" type="box" pos="30 0 2" size="0.2 4 2" rgba="0.6 0.55 0.5 1"/&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;</code></pre>
+
+<p><code>&lt;include file="../ch11/quadrotor.xml"/&gt;</code> pastes the drone file in (lesson <a
+href="08-04-include.html">8.4</a>); its <code>&lt;visual&gt;</code> section and this file's are merged. The new
+parts:</p>
+
+<table>
+<tr><th>Setting</th><th>Meaning</th><th>Default</th></tr>
+<tr><td><code>&lt;map fogstart&gt;</code></td><td>where fog begins, in front of the camera</td><td>3</td></tr>
+<tr><td><code>&lt;map fogend&gt;</code></td><td>where everything has become the fog colour</td><td>10</td></tr>
+<tr><td><code>&lt;rgba fog&gt;</code></td><td>the fog colour that far pixels fade to</td><td>0 0 0 1 (black!)</td></tr>
+<tr><td><code>&lt;map haze&gt;</code></td><td>how much of the distance to the horizon is blended (needs a skybox and an
+infinite plane)</td><td>0.3</td></tr>
+<tr><td><code>&lt;rgba haze&gt;</code></td><td>the colour of that horizon band</td><td>1 1 1 1</td></tr>
+<tr><td><code>&lt;headlight&gt;</code></td><td>the light that moves with the camera: <code>ambient</code>,
+<code>diffuse</code>, <code>specular</code>, <code>active</code> (lesson 2.9)</td><td>0.1 / 0.4 / 0.5, <code>auto</code></td></tr>
+</table>
+
+<p>The fog distances are <strong>not metres</strong>: they are multiples of the model extent,
+<code>model.stat.extent</code>. MuJoCo normally computes the extent from the size of the scene, so adding a pillar
+would change how far the fog starts. The <code>&lt;statistic extent="20"/&gt;</code> line fixes the extent at 20,
+which makes <code>fogstart="0.15" fogend="1.25"</code> mean 3&nbsp;m to 25&nbsp;m. In Python it is simplest to think
+in metres and divide:</p>
+
+<pre data-label="snippet from fog_levels.py"><code class="language-python">def set_fog(model, start_m, end_m):
+    """Fog from start_m to end_m metres in front of the camera (XML uses multiples of extent)."""
+    model.vis.map.fogstart = start_m / model.stat.extent
+    model.vis.map.fogend = end_m / model.stat.extent</code></pre>
+
+<p>The fog is <em>linear</em>, as in classic OpenGL: a pixel at distance <em>d</em> between start and end is mixed
+with the fog colour in proportion (<em>d</em> − start)/(end − start). The fog colour should match the sky near the
+horizon, otherwise distant objects turn into silhouettes of the wrong colour. Here both fog and haze are a light
+blue-grey, 0.72&nbsp;0.76&nbsp;0.8.</p>
+
+<h2>Switching fog on</h2>
+
+<p>Defining fog in the XML is not enough: fog is a <em>rendering flag</em>, <code>mjRND_FOG</code>, and it is
+<strong>off by default</strong> (haze, <code>mjRND_HAZE</code>, is on). In the classic viewer press <kbd>G</kbd>, or set
+the flag from code through <code>user_scn.flags</code> (lesson <a href="17-02-custom-classic-viewer.html">17.2</a>):</p>
+
+<pre data-file="examples/ch17/fog_viewer.py"><code class="language-python">"""Fly the fog corridor in the classic passive viewer, fog switched on from code.
+
+Run:  python fog_viewer.py [--seconds 15]     (in the window, G toggles fog, / toggles haze)
+"""
+import argparse
+import time
+from pathlib import Path
+
+import mujoco
+import mujoco.viewer
+
+import dronescene as ds
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--seconds", type=float, default=15.0)
+args = parser.parse_args()
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "fog_corridor.xml"))
+data = mujoco.MjData(model)
+mujoco.mj_resetDataKeyframe(model, data, model.key("hover").id)
+ctrl = ds.ql.FlightController(model, dt=0.004)
+
+with mujoco.viewer.launch_passive(model, data, show_left_ui=False, show_right_ui=False) as viewer:
+    viewer.user_scn.flags[mujoco.mjtRndFlag.mjRND_FOG] = True          # copied on the next sync()
+    viewer.user_scn.flags[mujoco.mjtRndFlag.mjRND_REFLECTION] = False  # see lesson 17.4
+    with viewer.lock():
+        viewer.cam.type, viewer.cam.fixedcamid = mujoco.mjtCamera.mjCAMERA_FIXED, model.camera("chase").id
+    start = time.time()
+    while viewer.is_running() and time.time() - start &lt; args.seconds:
+        tic = time.time()
+        pos, vel, acc = ds.ql.min_jerk([0, 0, 1], [27, 0, 1.5], 13.0, data.time)
+        data.ctrl[:] = ctrl.update(ds.ql.read_state(data), pos, vel, acc)
+        mujoco.mj_step(model, data, 2)
+        viewer.sync()
+        time.sleep(max(0.0, 0.004 - (time.time() - tic)))
+ds.wait_for_viewer()
+print(f"fog flag after the run: {viewer.user_scn.flags[mujoco.mjtRndFlag.mjRND_FOG]}, "
+      f"drone at x = {data.qpos[0]:.1f} m")</code></pre>
+
+<pre class="output">fog flag after the run: 1, drone at x = 18.2 m</pre>
+
+<figure><img src="../img/ch17/fog_viewer.jpg" alt="The classic viewer behind the drone in the corridor: the near pillars clearly coloured, the far ones pale and fading into a grey-blue sky" width="640">
+<figcaption>The classic viewer with fog on: pillars fade with distance, and the sky turns into the fog colour.</figcaption></figure>
+
+<p>For the offscreen renderer the same flag lives in <code>renderer.scene.flags</code>, and (lesson 4.9) it survives
+<code>update_scene</code>, so you set it once.</p>
+
+<h2>Fog levels from the drone's camera</h2>
+
+<pre data-file="examples/ch17/fog_levels.py"><code class="language-python">"""The drone's FPV camera at four fog levels (classic renderer). Writes site/img/ch17/fog_levels.png."""
+from pathlib import Path
+
+import mediapy
+import mujoco
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+OUT = HERE.parents[1] / "site" / "img" / "ch17" / "fog_levels.png"
+
+
+def set_fog(model, start_m, end_m):
+    """Fog from start_m to end_m metres in front of the camera (XML uses multiples of extent)."""
+    model.vis.map.fogstart = start_m / model.stat.extent
+    model.vis.map.fogend = end_m / model.stat.extent
+
+
+model = mujoco.MjModel.from_xml_path(str(HERE / "fog_corridor.xml"))
+data = mujoco.MjData(model)
+data.qpos[:3] = [0, 0, 1.5]                     # hover 1.5 m up, nose along +x
+mujoco.mj_forward(model, data)
+print(f"extent {model.stat.extent:.0f} m; XML fog: {model.vis.map.fogstart * model.stat.extent:.0f}"
+      f"-{model.vis.map.fogend * model.stat.extent:.0f} m")
+
+levels = [("clear", None), ("light haze: 10-60 m", (10, 60)),
+          ("fog: 3-25 m", (3, 25)), ("thick fog: 1-8 m", (1, 8))]
+tiles = []
+for name, fog in levels:
+    if fog:
+        set_fog(model, *fog)
+    # The fog distances and colour are copied into the renderer's OpenGL context when it
+    # is created, so every fog setting needs a NEW Renderer (see "common mistakes").
+    with mujoco.Renderer(model, height=270, width=480) as renderer:
+        renderer.scene.flags[mujoco.mjtRndFlag.mjRND_FOG] = fog is not None   # off by default
+        renderer.scene.flags[mujoco.mjtRndFlag.mjRND_REFLECTION] = False      # see the warning
+        renderer.update_scene(data, camera="fpv")
+        img = renderer.render()
+    tiles.append(img)
+    print(f"{name:22s} mean brightness {img.mean():6.1f}, contrast (std) {img.std():5.1f}")
+
+grid = np.vstack([np.hstack(tiles[:2]), np.hstack(tiles[2:])])
+mediapy.write_image(OUT, grid)
+print("wrote", OUT.name, grid.shape)</code></pre>
+
+<pre class="output">extent 20 m; XML fog: 3-25 m
+clear                  mean brightness  105.5, contrast (std)  28.9
+light haze: 10-60 m    mean brightness  134.1, contrast (std)  48.7
+fog: 3-25 m            mean brightness  139.0, contrast (std)  47.4
+thick fog: 1-8 m       mean brightness  154.5, contrast (std)  40.6
+wrote fog_levels.png (540, 960, 3)</pre>
+
+<figure><img src="../img/ch17/fog_levels.png" alt="Four views from the drone's forward camera down the corridor: clear with blue sky; light haze where the far pillars are slightly paler and the sky grey; fog from 3 to 25 m where only the near pillars keep their colour; thick fog from 1 to 8 m where even the nearest red pillar is pale and the rest have vanished" width="800">
+<figcaption>Top: clear, light haze (10–60&nbsp;m). Bottom: fog 3–25&nbsp;m, thick fog 1–8&nbsp;m.</figcaption></figure>
+
+<p>As the fog thickens, the mean brightness rises (everything moves toward the light fog colour) and, after a first
+jump caused by the grey sky, the contrast falls: in thick fog only the nearest pillar is left. Notice also that with
+fog on, the skybox gradient disappears and the whole sky is the fog colour.</p>
+
+<div class="callout warning"><div class="callout-title">Warning: fog settings are frozen into the renderer</div><p>The
+first version of this script created one <code>Renderer</code> and changed <code>model.vis.map.fogstart</code> and
+<code>fogend</code> between pictures. The three foggy images came out pixel-for-pixel identical. The fog start, end and
+colour are copied into the renderer's OpenGL context (<code>MjrContext</code>, which stores them in metres as
+<code>fogStart</code>, <code>fogEnd</code>, <code>fogRGBA</code>) when the renderer is created; changing
+<code>model.vis</code> afterwards changes nothing, while a new <code>Renderer</code> immediately used the new values.
+So: set the fog before you create the renderer, or create a new one per setting, as the script now does. The same
+probably holds for a viewer window, which makes its context when it loads the model (not tested).</p></div>
+
+<div class="callout warning"><div class="callout-title">Warning: reflections and fog</div><p>With the floor's
+reflections on (the default whenever a material has <code>reflectance</code> &gt; 0, as the chapter-11 floor does),
+fog made the reflected copies of distant pillars glow pure white. Measured in thick fog: a far pillar region reached
+RGB 255&nbsp;255&nbsp;255 with reflections on and exactly the fog colour, 184&nbsp;194&nbsp;204, with them off, with
+or without shadows. Every fog script in this lesson therefore sets
+<code>scene.flags[mjRND_REFLECTION] = False</code>. In fog you would not see a reflection anyway.</p></div>
+
+<h2>Light for the time of day</h2>
+
+<p>Fog is half of the weather; light is the other half. Three settings already change the mood a lot: the direction and
+colour of the sun (a directional <code>&lt;light&gt;</code>), its shadows, and the colours of the gradient skybox.
+This script changes them with <code>MjSpec</code> before compiling:</p>
+
+<pre data-file="examples/ch17/time_of_day.py"><code class="language-python">"""Dawn, noon and overcast: the same corridor with a different sun, sky, headlight and fog.
+
+Writes site/img/ch17/time_of_day.png.
+"""
+from pathlib import Path
+
+import mediapy
+import mujoco
+import numpy as np
+
+from nbrender import label
+
+HERE = Path(__file__).resolve().parent
+LOOKS = {   # sun direction, sun colour, shadows, sky top/bottom, headlight, fog colour, fog m
+    "dawn":     ([-0.8, 0.4, -0.4], [1.0, 0.62, 0.35], True, [0.95, 0.6, 0.4], [0.2, 0.2, 0.35],
+                 0.3, [0.9, 0.7, 0.6], (15, 70)),
+    "noon":     ([0.3, 0.2, -1.0], [0.9, 0.9, 0.85], True, [0.45, 0.65, 0.9], [0.1, 0.15, 0.25],
+                 0.3, None, None),
+    "overcast": ([0, 0, -1.0], [0.25, 0.25, 0.25], False, [0.7, 0.72, 0.75], [0.55, 0.57, 0.6],
+                 0.6, [0.7, 0.72, 0.75], (2, 30)),
+}
+
+cam = mujoco.MjvCamera()
+cam.lookat[:] = [8, 0, 1.0]
+cam.distance, cam.azimuth, cam.elevation = 10.0, 20.0, -12.0
+tiles = []
+for name, (sun_dir, sun_rgb, shadows, sky_top, sky_bottom, head, fog_rgb, fog_m) in LOOKS.items():
+    spec = mujoco.MjSpec.from_file(str(HERE / "fog_corridor.xml"))
+    sun = spec.lights[0]                                  # the directional light of quadrotor.xml
+    sun.dir, sun.diffuse, sun.castshadow = sun_dir, sun_rgb, shadows
+    sky = next(t for t in spec.textures if t.type == mujoco.mjtTexture.mjTEXTURE_SKYBOX)
+    sky.rgb1, sky.rgb2 = sky_top, sky_bottom              # gradient: top colour, bottom colour
+    spec.visual.headlight.ambient = [head] * 3            # soft light from the camera
+    spec.visual.headlight.diffuse = [head] * 3
+    if fog_rgb:
+        spec.visual.rgba.fog = spec.visual.rgba.haze = fog_rgb + [1]
+    model = spec.compile()
+    if fog_m:
+        model.vis.map.fogstart, model.vis.map.fogend = np.array(fog_m) / model.stat.extent
+    data = mujoco.MjData(model)
+    mujoco.mj_resetDataKeyframe(model, data, model.key("hover").id)
+    mujoco.mj_forward(model, data)
+    with mujoco.Renderer(model, height=270, width=480) as renderer:   # new context: new fog
+        renderer.scene.flags[mujoco.mjtRndFlag.mjRND_FOG] = fog_m is not None
+        renderer.scene.flags[mujoco.mjtRndFlag.mjRND_REFLECTION] = fog_m is None
+        renderer.update_scene(data, cam)
+        img = renderer.render()
+    tiles.append(label(img, name))
+    print(f"{name:9s} mean colour {img.reshape(-1, 3).mean(0).round(0)}")
+mediapy.write_image(HERE.parents[1] / "site" / "img" / "ch17" / "time_of_day.png", np.hstack(tiles))</code></pre>
+
+<pre class="output">dawn      mean colour [117. 100.  76.]
+noon      mean colour [ 91. 116. 101.]
+overcast  mean colour [135. 145. 138.]</pre>
+
+<figure><img src="../img/ch17/time_of_day.png" alt="Three views down the corridor: dawn with a pinkish sky, a dark floor and warm pillars; noon with a blue sky, bright green floor and short shadows; overcast with a grey sky, no shadows and pillars fading into grey fog" width="900">
+<figcaption>Dawn: low warm sun, warm haze. Noon: high white sun, shadows. Overcast: no direct sun, flat light, grey fog.</figcaption></figure>
+
+<ul>
+<li><strong>Dawn</strong>: the sun's direction is nearly horizontal (<code>dir</code> z component −0.4), so the floor
+gets little light and stays dark while the pillars catch it from the side; orange diffuse colour, a pink-to-navy sky and
+a warm haze from 15&nbsp;m.</li>
+<li><strong>Noon</strong>: high white sun with shadows, the blue sky of <code>quadrotor.xml</code>, no fog.</li>
+<li><strong>Overcast</strong>: a weak sun without shadows (<code>castshadow = False</code>), a bright headlight for
+flat, even light, a grey sky and fog from 2&nbsp;m to 30&nbsp;m. Flat light and low contrast are hard for feature-based
+visual odometry, which is exactly why you want to test them.</li>
+</ul>
+<p>The sky is the first <code>skybox</code> texture; for a <code>gradient</code> skybox <code>rgb1</code> is the top
+colour and <code>rgb2</code> the bottom. Changing a texture needs a recompile (or <code>viewer.update_texture</code> in a
+running viewer), so this script builds one model per look.</p>
+
+<h2>A drone flying into fog</h2>
+
+<p>Now the experiment you actually care about: what does the onboard camera see while the drone flies toward an
+obstacle it cannot see yet? Two renderers, one with fog from 1 to 12&nbsp;m, watch the same flight; each frame also
+shows the forward rangefinder's reading.</p>
+
+<pre data-file="examples/ch17/fog_flight_video.py"><code class="language-python">"""The drone flies into fog: FPV camera clear (left) vs foggy (right), with the forward range reading.
+
+Writes site/img/ch17/fog_flight.mp4 and a poster frame.
+"""
+import shutil
+from pathlib import Path
+
+import imageio_ffmpeg
+import mediapy
+import mujoco
+import numpy as np
+
+import dronescene as ds
+from nbrender import label
+
+HERE = Path(__file__).resolve().parent
+FPS = 20
+
+spec = mujoco.MjSpec.from_file(str(HERE / "fog_corridor.xml"))
+spec.body("quad").add_site(name="range_fwd", pos=[0.09, 0, 0], euler=[0, 90, 0])
+spec.add_sensor(name="range_fwd", type=mujoco.mjtSensor.mjSENS_RANGEFINDER,
+                objtype=mujoco.mjtObj.mjOBJ_SITE, objname="range_fwd", intprm=[1, 0, 0])
+model = spec.compile()
+model.vis.map.fogstart, model.vis.map.fogend = 1 / model.stat.extent, 12 / model.stat.extent
+data = mujoco.MjData(model)
+mujoco.mj_resetDataKeyframe(model, data, model.key("hover").id)
+ctrl = ds.ql.FlightController(model, dt=0.004)
+no_props = mujoco.MjvOption()
+no_props.geomgroup[1] = False
+
+clear = mujoco.Renderer(model, height=180, width=320)
+foggy = mujoco.Renderer(model, height=180, width=320)
+for r, fog in ((clear, False), (foggy, True)):
+    r.scene.flags[mujoco.mjtRndFlag.mjRND_FOG] = fog
+    r.scene.flags[mujoco.mjtRndFlag.mjRND_REFLECTION] = False
+frames = []
+while data.time &lt; 14.0:
+    pos, vel, acc = ds.ql.min_jerk([0, 0, 1], [27, 0, 1.5], 13.0, data.time)
+    data.ctrl[:] = ctrl.update(ds.ql.read_state(data), pos, vel, acc)
+    mujoco.mj_step(model, data, 2)
+    if len(frames) &lt; data.time * FPS:
+        tiles = []
+        for r, name in ((clear, "clear"), (foggy, "fog 1-12 m")):
+            r.update_scene(data, camera="fpv", scene_option=no_props)
+            tiles.append(label(r.render(), f"{name}   range {data.sensor('range_fwd').data[0]:5.2f} m"))
+        frames.append(np.hstack(tiles))
+clear.close()
+foggy.close()
+
+if shutil.which("ffmpeg") is None:
+    mediapy.set_ffmpeg(imageio_ffmpeg.get_ffmpeg_exe())
+out = HERE.parents[1] / "site" / "img" / "ch17" / "fog_flight.mp4"
+mediapy.write_video(out, frames, fps=FPS, codec="h264", crf=28)
+mediapy.write_image(out.with_name("fog_flight_poster.jpg"), frames[len(frames) // 2])
+print(f"{len(frames)} frames, {out.stat().st_size / 1e6:.2f} MB, final x = {data.qpos[0]:.2f} m")</code></pre>
+
+<pre class="output">281 frames, 0.30 MB, final x = 27.00 m</pre>
+
+<video controls src="../img/ch17/fog_flight.mp4" poster="../img/ch17/fog_flight_poster.jpg" width="640"></video>
+
+<p>Halfway through the flight (the poster frame) the wall is 14&nbsp;m ahead. The clear camera shows it plainly; in the
+foggy picture it is gone, while the rangefinder reports 14.25&nbsp;m in both. The wall only appears in the foggy
+video in the last seconds, when it comes inside 12&nbsp;m.</p>
+
+<h2>Fog does not touch the physics or the ray sensors</h2>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div><p>Fog and haze are applied by the
+renderer when it colours pixels. They do not exist for the physics: they change no force, no contact, no state, and no
+sensor. A <code>rangefinder</code> casts a ray through the geometry with <code>mj_ray</code>, so it measures the same
+distance in thick fog as on a clear day. In the classic renderer even the depth and segmentation images are
+unchanged. Only <em>colour</em> images get worse.</p></div>
+
+<p>That is a strong statement, so here is the check. The script flies the same corridor twice, identical in every way
+except the fog flag of the renderer that films it, logs the forward and downward rangefinders, and compares
+everything:</p>
+
+<pre data-file="examples/ch17/fog_rangefinder.py"><code class="language-python">"""Does fog change the physics or the rangefinder? Fly the same corridor twice - clear and foggy.
+
+Each run flies toward the wall at x = 30 m while rendering the FPV camera every 0.1 s.
+The only difference between the runs is the renderer's fog flag.
+"""
+from pathlib import Path
+
+import mujoco
+import numpy as np
+
+import dronescene as ds
+
+HERE = Path(__file__).resolve().parent
+spec = mujoco.MjSpec.from_file(str(HERE / "fog_corridor.xml"))
+quad = spec.body("quad")
+quad.add_site(name="range_fwd", pos=[0.09, 0, 0], euler=[0, 90, 0])   # site z axis -&gt; body x
+spec.add_sensor(name="range_fwd", type=mujoco.mjtSensor.mjSENS_RANGEFINDER,
+                objtype=mujoco.mjtObj.mjOBJ_SITE, objname="range_fwd",
+                intprm=[1, 0, 0])              # output "dist" (the XML default; MjSpec needs it)
+model = spec.compile()
+model.vis.map.fogstart, model.vis.map.fogend = 1 / model.stat.extent, 8 / model.stat.extent
+
+
+def fly(fog):
+    data = mujoco.MjData(model)
+    mujoco.mj_resetDataKeyframe(model, data, model.key("hover").id)
+    ctrl = ds.ql.FlightController(model, dt=0.004)
+    log, images = [], []
+    with mujoco.Renderer(model, height=120, width=160) as renderer:
+        renderer.scene.flags[mujoco.mjtRndFlag.mjRND_FOG] = fog
+        renderer.scene.flags[mujoco.mjtRndFlag.mjRND_REFLECTION] = False
+        for step in range(3500):                                   # 14 s of control at 250 Hz
+            pos, vel, acc = ds.ql.min_jerk([0, 0, 1], [26, 0, 1.5], 13.0, data.time)
+            data.ctrl[:] = ctrl.update(ds.ql.read_state(data), pos, vel, acc)
+            mujoco.mj_step(model, data, 2)
+            if step % 25 == 0:                                     # every 0.1 s
+                renderer.update_scene(data, camera="fpv")
+                images.append(renderer.render())
+                log.append([data.time, data.qpos[0], data.sensor("range_fwd").data[0],
+                            data.sensor("range").data[0]])
+    return np.array(log), np.array(images), data.qpos.copy()
+
+
+clear_log, clear_img, clear_q = fly(fog=False)
+fog_log, fog_img, fog_q = fly(fog=True)
+
+print("   t     x   forward range   down range   (clear run | foggy run)")
+for row_c, row_f in list(zip(clear_log, fog_log))[::20]:
+    print(f"{row_c[0]:5.1f} {row_c[1]:5.1f}   {row_c[2]:6.3f} | {row_f[2]:6.3f}    "
+          f"{row_c[3]:5.3f} | {row_f[3]:5.3f}")
+print("max |difference| in sensor log :", np.abs(clear_log - fog_log).max())
+print("max |difference| in final qpos :", np.abs(clear_q - fog_q).max())
+print("mean |difference| in FPV pixels:", np.abs(clear_img.astype(int) - fog_img).mean().round(1),
+      "(0-255 scale)")
+
+# Depth and segmentation images of one frame, with and without fog
+data = mujoco.MjData(model)
+mujoco.mj_resetDataKeyframe(model, data, model.key("hover").id)
+mujoco.mj_forward(model, data)
+for mode in ("depth", "segmentation"):
+    out = []
+    for fog in (False, True):
+        with mujoco.Renderer(model, height=120, width=160) as renderer:
+            renderer.scene.flags[mujoco.mjtRndFlag.mjRND_FOG] = fog
+            getattr(renderer, f"enable_{mode}_rendering")()
+            renderer.update_scene(data, camera="fpv")
+            out.append(renderer.render())
+    print(f"{mode:12s} image identical with and without fog: {np.array_equal(*out)}")</code></pre>
+
+<pre class="output">   t     x   forward range   down range   (clear run | foggy run)
+  0.0   0.0   29.710 | 29.710    0.949 | 0.949
+  2.0   0.7   11.986 | 11.986    0.970 | 0.970
+  4.0   4.5   14.121 | 14.121    1.041 | 1.041
+  6.0  11.2   18.559 | 18.559    1.165 | 1.165
+  8.0  18.5   11.279 | 11.279    1.307 | 1.307
+ 10.0  23.8    5.919 |  5.919    1.414 | 1.414
+ 12.0  25.9    3.828 |  3.828    1.450 | 1.450
+max |difference| in sensor log : 0.0
+max |difference| in final qpos : 0.0
+mean |difference| in FPV pixels: 37.4 (0-255 scale)
+depth        image identical with and without fog: True
+segmentation image identical with and without fog: True</pre>
+
+<ul>
+<li>Every logged number and the final <code>qpos</code> are <strong>bitwise</strong> identical (difference 0.0), while
+the colour images differ by 37 grey levels on average.</li>
+<li>The depth and segmentation images of a frame are identical with and without fog.</li>
+<li>The forward rangefinder needed an extra site and sensor, added with <code>MjSpec</code>. The site's
+<code>euler="0 90 0"</code> turns its z axis (the ray direction) onto the body's x axis. <code>intprm=[1, 0, 0]</code>
+selects the "distance" output; in XML that is the default <code>data="dist"</code>, but <code>MjSpec</code> refused
+to compile without it (<code>Error: data spec (intprm[0]) must be positive, got 0</code>).</li>
+<li>Look at <em>t</em> = 2&nbsp;s and 4&nbsp;s: the forward range reads 12–14&nbsp;m although the wall is 25&nbsp;m
+away. While accelerating, the drone pitches nose-down, and the "forward" ray hits the floor. Real forward-facing
+range sensors on drones have exactly this problem.</li>
+</ul>
+
+<h3>What this means for testing drone perception</h3>
+
+<ul>
+<li><strong>Vision</strong> (colour cameras): fog is a real test. Detection range, feature tracking and visual
+odometry get worse in a way you can measure, as the exercise below does for the wall.</li>
+<li><strong>Depth cameras, lidar, rangefinders</strong>: MuJoCo's fog says nothing about them. They stay perfect.
+Real lidar and time-of-flight sensors <em>do</em> suffer in fog (shorter range, false returns from droplets), so if you
+want to test that, you must model it yourself in Python: add noise, drop readings beyond a reduced range, or inject
+false short returns (sensor noise in general is in lesson <a href="11-07-drone-sensors.html">11.7</a>).</li>
+<li><strong>Ground truth stays free</strong>: depth and segmentation render cleanly in fog, so you get perfect labels
+for the foggy colour images. That is a nice property for training a detector to see through fog.</li>
+</ul>
+
+<h2>Does MuJoCo Studio show fog?</h2>
+
+<p>Studio draws with a different renderer, Filament (lesson 17.1). Here is what I found on mujoco 4.1.0:</p>
+
+<ol>
+<li>Studio <strong>ignores</strong> <code>&lt;map fogstart fogend&gt;</code> and <code>&lt;rgba fog&gt;</code>.
+Reading Filament's settings for <code>fog_corridor.xml</code> with <code>mujoco.mjrf.model_render_opts</code> showed
+fog disabled, and the screenshot below confirms it.</li>
+<li>Studio <strong>does</strong> read <code>&lt;map haze&gt;</code> and <code>&lt;rgba haze&gt;</code> (they appear as
+Filament's haze ratio and colour), but the effect is a thin band at the horizon: comparing
+<code>haze="0"</code> with <code>haze="0.6"</code>, only two pixel rows of the FPV image changed.</li>
+<li>Filament has its own fog, switched on with <code>&lt;custom&gt;&lt;numeric&gt;</code> elements whose names start
+with <code>filament.fog.</code> (documented in <code>doc\programming\rendering.rst</code> of the package). It is
+exponential height fog (density, start distance, height falloff), not linear fog, so the numbers do not translate
+one-to-one.</li>
+</ol>
+
+<pre data-file="examples/ch17/studio_fog.py"><code class="language-python"># check_site: skip   (opens a MuJoCo Studio window; run it yourself, it closes after --seconds)
+"""Does MuJoCo Studio (Filament renderer) show fog? Open the fog corridor in Studio and look.
+
+  --fog classic    the &lt;visual&gt;&lt;map fogstart fogend&gt; of fog_corridor.xml only (what mujoco.viewer uses)
+  --fog filament   additionally the Filament fog switches, as &lt;custom&gt;&lt;numeric name="filament.fog.*"&gt;
+Run:  python studio_fog.py --fog filament [--seconds 15] [--gfx web]
+"""
+import argparse
+import time
+from pathlib import Path
+
+import mujoco
+from mujoco.studio import app as studio_app
+from mujoco.studio import launch_passive, viewer_protocol
+
+import dronescene as ds
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--fog", choices=["classic", "filament"], default="filament")
+parser.add_argument("--seconds", type=float, default=15.0)
+parser.add_argument("--gfx", default="opengl_headless", help="opengl_headless (window, see 17.5) or web")
+args = parser.parse_args()
+
+spec = mujoco.MjSpec.from_file(str(Path(__file__).parent / "fog_corridor.xml"))
+if args.fog == "filament":            # same as &lt;custom&gt;&lt;numeric name="filament.fog.enabled" data="1"/&gt;...
+    spec.add_numeric(name="filament.fog.enabled", data=[1])
+    spec.add_numeric(name="filament.fog.color", data=[0.72, 0.76, 0.8])
+    spec.add_numeric(name="filament.fog.distance", data=[1.0])       # fog starts 1 m from the camera
+    spec.add_numeric(name="filament.fog.density", data=[0.08])
+    spec.add_numeric(name="filament.fog.height_falloff", data=[0.0])  # same density at every height
+model = spec.compile()
+data = mujoco.MjData(model)
+mujoco.mj_resetDataKeyframe(model, data, model.key("hover").id)
+ctrl = ds.ql.FlightController(model, dt=0.004)
+
+config = viewer_protocol.ViewerConfig(title=f"Studio fog check ({args.fog})", width=1200, height=800,
+                                       gfx=args.gfx, http_port=8765, private=True)
+if args.gfx == "web":
+    print("open http://localhost:8765 in a browser")
+with launch_passive.launch(config, plugins=[studio_app.App()]) as handle:   # native or web
+    start = time.time()
+    while handle.is_running() and time.time() - start &lt; args.seconds:
+        tic = time.time()
+        model, data = handle.sync(model, data)          # Studio's handle: always rebind
+        data.ctrl[:] = ctrl.update(ds.ql.read_state(data), [0, 0, 1.5])
+        mujoco.mj_step(model, data, 2)
+        time.sleep(max(0.0, 0.004 - (time.time() - tic)))
+print(f"Studio closed after {time.time() - start:.1f} s, drone at {data.qpos[:3].round(2)}")</code></pre>
+
+<pre class="output">Studio closed after 11.1 s, drone at [0.  0.  1.5]</pre>
+
+<figure><img src="../img/ch17/studio_fog_compare.jpg" alt="Two Studio screenshots of the corridor: on the left sharp coloured pillars receding to a hazy horizon with no fog; on the right the same view almost completely grey, with faint pillars" width="800">
+<figcaption>The 3D view of Studio's window. Left: only the classic <code>&lt;map fog&gt;</code> settings, no fog. Right:
+with the <code>filament.fog.*</code> numerics.</figcaption></figure>
+
+<p>In XML the same Filament switches look like this:</p>
+
+<pre data-label="snippet"><code class="language-xml">&lt;custom&gt;
+  &lt;numeric name="filament.fog.enabled" data="1"/&gt;
+  &lt;numeric name="filament.fog.color" data="0.72 0.76 0.8"/&gt;
+  &lt;numeric name="filament.fog.distance" data="1"/&gt;
+  &lt;numeric name="filament.fog.density" data="0.08"/&gt;
+  &lt;numeric name="filament.fog.height_falloff" data="0"/&gt;
+&lt;/custom&gt;</code></pre>
+
+<p>A model can carry both: the classic renderer ignores the <code>filament.*</code> numerics, and Studio ignores
+<code>fogstart</code>/<code>fogend</code>. The screenshots were taken from Studio's native window (in the
+<code>opengl_headless</code> mode that lesson <a href="17-05-studio-from-python.html">17.5</a> explains); the same
+model in Studio's browser viewer (<code>--gfx web</code>, lesson <a href="17-08-studio-web.html">17.8</a>) was foggy
+too.</p>
+
+<h3>Depth and segmentation in Studio</h3>
+
+<p>Studio's Filament renderer can also draw depth and segmentation (they are options in its rendering settings). To
+check them without clicking, this script uses the same renderer pieces as Studio's window, offscreen, for the FPV
+camera with and without Filament fog:</p>
+
+<pre data-file="examples/ch17/filament_fog_check.py"><code class="language-python">"""Render the fog corridor offscreen with Studio's Filament renderer: no fog vs filament.fog.
+
+Colour, depth and segmentation for each, from the drone's FPV camera. Writes
+site/img/ch17/filament_fog_modes.png and prints which images fog changed.
+Uses the renderer pieces that MuJoCo Studio's NativeViewer uses (mujoco 4.1.0); these are
+lower-level, less documented APIs that may change in later versions.
+"""
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+OUT = HERE.parents[1] / "site" / "img" / "ch17"
+W, H = 480, 270
+
+
+def render_one(fog, npz):
+    """Child process: one Filament context per process (simplest clean teardown)."""
+    import mujoco
+    from mujoco import mjrf
+    from mujoco.rendering.filament import renderer
+    from mujoco.studio import native_viewer_cc, ux, window
+
+    spec = mujoco.MjSpec.from_file(str(HERE / "fog_corridor.xml"))
+    if fog:
+        for name, value in [("enabled", [1]), ("color", [0.72, 0.76, 0.8]), ("distance", [1.0]),
+                            ("density", [0.25]), ("height_falloff", [0.0])]:
+            spec.add_numeric(name=f"filament.fog.{name}", data=value)
+    model = spec.compile()
+    data = mujoco.MjData(model)
+    data.qpos[:3] = [0, 0, 1.5]
+    mujoco.mj_forward(model, data)
+
+    win = window.Window("offscreen", W, H, "opengl_headless")   # noqa: F841 (keeps GL alive)
+    ctx = mjrf.Context(mjrf.ContextConfig(graphics_api=mjrf.GraphicsApi.GRAPHICS_API_OPENGL))
+    rend = renderer.Renderer(ctx)
+    scene = native_viewer_cc.ModelScene(rend.context, rend.scene("scn"), model)
+    cam = mujoco.MjvCamera()
+    cam.type, cam.fixedcamid = mujoco.mjtCamera.mjCAMERA_FIXED, model.camera("fpv").id
+    out = {}
+    for mode, draw in [("rgb", mjrf.DrawMode.DRAW_MODE_DEFAULT), ("depth", mjrf.DrawMode.DRAW_MODE_DEPTH),
+                       ("seg", mjrf.DrawMode.DRAW_MODE_SEGMENTATION_BY_COLOR)]:
+        pixels = np.zeros((H, W, 3), np.uint8)
+        rend.target("out", pixels)
+        scene.sync(W, H, model, data, mujoco.MjvPerturb(), cam, mujoco.MjvOption(), [])
+        view = renderer.View(scene="scn", target="out", camera=ux.view_camera(model, data, cam, W / H),
+                             draw_mode=draw, headlight=True,
+                             headlight_color=tuple(model.vis.headlight.diffuse),
+                             headlight_intensity=scene.get_headlight_intensity())
+        for _ in range(3):                          # let Filament's frame pipeline settle
+            rend.render([view])
+        out[mode] = pixels.copy()
+    np.savez(npz, **out)
+    sys.stdout.flush()
+    os._exit(0)                                     # skip Filament teardown on exit
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 3:                          # child: python filament_fog_check.py &lt;fog&gt; &lt;file&gt;
+        render_one(sys.argv[1] == "1", sys.argv[2])
+    results = {}
+    for fog in (0, 1):
+        npz = OUT / f"_filament_{fog}.npz"
+        subprocess.run([sys.executable, __file__, str(fog), str(npz)], check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        results[fog] = dict(np.load(npz))
+        npz.unlink()
+    for mode in ("rgb", "depth", "seg"):
+        diff = np.abs(results[0][mode].astype(int) - results[1][mode]).mean()
+        print(f"{mode:5s}: mean |fog - no fog| = {diff:5.1f}  -&gt;  {'CHANGED' if diff else 'identical'}")
+    import mediapy
+    rows = [np.hstack([results[f][m] for m in ("rgb", "depth", "seg")]) for f in (0, 1)]
+    mediapy.write_image(OUT / "filament_fog_modes.png", np.vstack(rows))</code></pre>
+
+<pre class="output">rgb  : mean |fog - no fog| =  38.0  -&gt;  CHANGED
+depth: mean |fog - no fog| =   0.0  -&gt;  identical
+seg  : mean |fog - no fog| =   0.0  -&gt;  identical</pre>
+
+<figure><img src="../img/ch17/filament_fog_modes.png" alt="Two rows of three images from Studio's renderer: colour, depth and segmentation without fog on top, and with fog below; only the colour image differs, turning grey" width="900">
+<figcaption>Studio's renderer, top without fog, bottom with <code>filament.fog</code>: colour, depth, segmentation.
+Only colour changes.</figcaption></figure>
+
+<p>So the key insight holds in Studio as well: fog changes colour images only. The script runs each fog setting in a
+child process and ends it with <code>os._exit(0)</code>. Creating a second Filament scene in the same process, or
+letting Python tear the first one down, crashed with Filament errors such as <code>destroying MaterialInstance
+"unlit_segmentation" which is still in use</code>. These are lower-level APIs than the rest of the course; treat the
+script as a measurement tool, not a pattern to copy.</p>
+
+<div class="callout warning"><div class="callout-title">Common mistakes</div>
+<ul>
+<li>Fog defined in XML but <code>mjRND_FOG</code> never switched on: nothing changes.</li>
+<li>Fog distances written as metres: they are multiples of <code>model.stat.extent</code>. Fix the extent with
+<code>&lt;statistic extent&gt;</code> or divide in Python.</li>
+<li>Changing <code>model.vis.map.fog*</code> after creating the <code>Renderer</code>: no effect. Create a new
+renderer.</li>
+<li>Leaving the default black fog colour: distant objects turn into dark silhouettes in a black sky.</li>
+<li>Reflections on in fog: white ghosts.</li>
+<li>Expecting Studio to show the classic fog, or the classic renderer to show <code>filament.fog</code>.</li>
+<li>Testing a lidar or depth pipeline "in fog" and concluding it is robust: the fog never reached it.</li>
+</ul></div>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div><p>A cheap robustness test for a vision-based
+obstacle detector: render the same flights with fog end distances of, say, 60, 25 and 10&nbsp;m, and plot detection
+distance against fog. Because fog never changes the physics, the flights are identical and any difference is
+caused by the images alone.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>A model has <code>&lt;statistic extent="40"/&gt;</code> and
+<code>&lt;map fogstart="0.5" fogend="2"/&gt;</code>. Between which distances is the fog?</p>
+<details class="solution"><summary>Show Solution</summary><p>0.5 × 40 = 20&nbsp;m to 2 × 40 = 80&nbsp;m.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>You train a policy on depth images and want it to be
+"robust to fog". You add fog to the scene and the policy's success rate does not change at all. Why?</p>
+<details class="solution"><summary>Show Solution</summary><p>Fog only changes colour images. Depth images, the
+physics and ray sensors are identical with and without it, so the policy never saw any fog. Model the sensor
+degradation yourself (noise, reduced range, dropouts).</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>Your notebook makes one <code>Renderer</code>, then loops
+over five fog distances, setting <code>model.vis.map.fogend</code> each time. All five pictures look the same. Fix
+it.</p>
+<details class="solution"><summary>Show Solution</summary><p>The fog distances are copied into the renderer's OpenGL
+context when it is created. Create the renderer inside the loop, after setting the fog (or set all fog values first
+and make one renderer per setting).</p></details></div>
+
+<div class="question"><p><strong>Question #4</strong></p><p>The same model must look foggy in the classic viewer and
+in MuJoCo Studio. What does it need?</p>
+<details class="solution"><summary>Show Solution</summary><p>Both fog descriptions: <code>&lt;visual&gt;&lt;map
+fogstart fogend/&gt;&lt;rgba fog/&gt;</code> for the classic renderer (plus the <code>mjRND_FOG</code> flag at run
+time) and <code>&lt;custom&gt;&lt;numeric name="filament.fog.enabled" data="1"/&gt;…</code> for Studio's Filament
+renderer.</p></details></div>
+
+<div class="question"><p><strong>Question #5 (programming)</strong></p><p>With fog from 3 to 25&nbsp;m, from how far
+away can the FPV camera still tell the wall from the fog? Place the drone at several distances, use the segmentation
+image to find the wall's pixels, and call the wall visible if those pixels differ from the fog colour by at least 10
+grey levels on average. Print the forward rangefinder too.</p>
+<details class="solution"><summary>Show Solution</summary>
+<pre data-file="examples/ch17/ex_fog_visibility.py"><code class="language-python">"""Exercise 17.4: from how far away can the FPV camera still see the wall in fog? And the rangefinder?
+
+The drone is placed (not flown) at several distances in front of the wall at x = 29.8 m.
+"Visible" = the wall pixels differ from the fog colour by at least 10 grey levels on average.
+"""
+from pathlib import Path
+
+import mujoco
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+spec = mujoco.MjSpec.from_file(str(HERE / "fog_corridor.xml"))
+spec.body("quad").add_site(name="range_fwd", pos=[0.09, 0, 0], euler=[0, 90, 0])
+spec.add_sensor(name="range_fwd", type=mujoco.mjtSensor.mjSENS_RANGEFINDER,
+                objtype=mujoco.mjtObj.mjOBJ_SITE, objname="range_fwd", intprm=[1, 0, 0])
+model = spec.compile()
+model.vis.map.fogstart, model.vis.map.fogend = 3 / model.stat.extent, 25 / model.stat.extent
+data = mujoco.MjData(model)
+wall = model.geom("wall").id
+fog_rgb = 255 * model.vis.rgba.fog[:3]
+
+print(" distance  wall pixels  difference from fog  visible?  rangefinder")
+with mujoco.Renderer(model, height=120, width=160) as renderer:
+    renderer.scene.flags[mujoco.mjtRndFlag.mjRND_FOG] = True
+    renderer.scene.flags[mujoco.mjtRndFlag.mjRND_REFLECTION] = False
+    for distance in [2, 5, 10, 15, 20, 22, 24, 26]:
+        data.qpos[:7] = [29.8 - distance, 0, 1.5, 1, 0, 0, 0]
+        mujoco.mj_forward(model, data)
+        renderer.update_scene(data, camera="fpv")
+        rgb = renderer.render().astype(float)
+        renderer.enable_segmentation_rendering()
+        renderer.update_scene(data, camera="fpv")
+        seg = renderer.render()
+        renderer.disable_segmentation_rendering()
+        mask = (seg[:, :, 0] == wall) &amp; (seg[:, :, 1] == mujoco.mjtObj.mjOBJ_GEOM)
+        diff = np.abs(rgb[mask] - fog_rgb).mean() if mask.any() else 0.0
+        print(f"{distance:6.0f} m  {mask.sum():8d}  {diff:14.1f}        {'yes' if diff &gt;= 10 else 'NO '}"
+              f"      {data.sensor('range_fwd').data[0]:6.2f} m")</code></pre>
+<pre class="output"> distance  wall pixels  difference from fog  visible?  rangefinder
+     2 m     13591            63.8        yes        1.91 m
+     5 m      5873            58.8        yes        4.91 m
+    10 m      1152            44.2        yes        9.91 m
+    15 m       415            32.2        yes       14.91 m
+    20 m       201            20.6        yes       19.91 m
+    22 m       165            14.6        yes       21.91 m
+    24 m       125            12.5        yes       23.91 m
+    26 m        91             7.0        NO        25.91 m</pre>
+<p>The wall fades steadily and is lost between 24 and 26&nbsp;m, close to the 25&nbsp;m fog end (the remaining 7 grey
+levels at 26&nbsp;m come from anti-aliased edges). The rangefinder reads the exact distance minus its 9&nbsp;cm
+offset at every step. Segmentation is the perfect ground truth here precisely because fog does not change it.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

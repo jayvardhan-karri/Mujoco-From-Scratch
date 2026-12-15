@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="15.1">
+<article class="lesson">
+
+<p>Search the web for a MuJoCo question and you will land on answers from four different eras: forum posts about
+licence keys, GitHub repos that <code>import mujoco_py</code>, notebooks for MuJoCo 2.3, and code for 3.x. All of them
+are "MuJoCo", but they are not interchangeable. This lesson gives you the history in one page, so that when you meet an
+old resource you can place it on the timeline and know what to expect. The next lessons turn that into concrete porting
+rules.</p>
+
+<h2>Which version am I running?</h2>
+<p>First, the present. The Python package can tell you its version, and the C library inside it can tell you its
+own (they always match for the official wheels):</p>
+<pre data-file="examples/ch15/version_info.py"><code class="language-python">"""Three ways to ask 'which MuJoCo am I running?'"""
+import mujoco
+
+print("mujoco.__version__ :", mujoco.__version__)        # the Python package version
+print("mj_versionString() :", mujoco.mj_versionString())  # the C library inside it
+v = mujoco.mj_version()                                  # same, as one integer
+print("mj_version()       :", v)
+print("decoded            :", v // 1_000_000, (v // 1000) % 1000, v % 1000)
+print("is 4.x or newer?   :", v &gt;= 4_000_000)</code></pre>
+<pre class="output">mujoco.__version__ : 4.1.0
+mj_versionString() : 4.1.0
+mj_version()       : 4001000
+decoded            : 4 1 0
+is 4.x or newer?   : True</pre>
+<p><code>mj_version()</code> encodes the version as one integer, <code>major × 1 000 000 + minor × 1000 + patch</code>,
+which makes comparisons like "at least 4.0" a one-liner. That is handy in code that must support several versions.</p>
+
+<h2>The four eras</h2>
+
+<h3>1. Roboti: a commercial product (2012 – 2021)</h3>
+<p>MuJoCo ("Multi-Joint dynamics with Contact") was created by Emo Todorov and introduced in the 2012 IROS paper
+<em>MuJoCo: A physics engine for model-based control</em> (Todorov, Erez, Tassa). It was sold by
+<a href="https://www.roboti.us/">Roboti LLC</a>, whose site still lists the legacy releases: MuJoCo Pro 1.0 (July 2015)
+through 1.50 (April 2017) and MuJoCo 2.0 (October 2018). Using it required a <strong>licence and an activation key</strong>
+(the famous <code>mjkey.txt</code>), with free licences for students. The C library was closed source.</p>
+<p>The Python bindings of that era were not official: OpenAI's <strong>mujoco-py</strong> wrapped MuJoCo 1.50, 2.0 and
+finally 2.1. OpenAI Gym's original MuJoCo environments (Hopper, Ant, HalfCheetah, Humanoid...) were built on it, which
+is why so much RL code from 2016–2021 starts with <code>import mujoco_py</code>. Its README now says it is deprecated and
+"does not support versions of MuJoCo after 2.1.0". MuJoCo 2.0 also introduced the <code>composite</code> element for
+soft bodies (ropes, cloth), which survived until 4.0.</p>
+
+<h3>2. DeepMind: free, then open (2021 – 2023)</h3>
+<p>On <strong>18 October 2021</strong> DeepMind announced that it had acquired MuJoCo and was making it freely available
+(<a href="https://deepmind.google/discover/blog/opening-up-a-physics-simulator-for-robotics/">blog post</a>). MuJoCo 2.1.0,
+released the same day, removed the licence manager entirely. Then:</p>
+<ul>
+<li><strong>2.1.2 (March 2022)</strong>: the <strong>official Python bindings</strong>, <code>pip install mujoco</code> /
+<code>import mujoco</code> — the bindings this course uses.</li>
+<li><strong>2.2.0 (May 2022)</strong>: MuJoCo became <strong>fully open source</strong> (Apache 2.0) on GitHub.</li>
+<li>2.2.2 added the <code>autolimits</code> compiler option; 2.3.x followed through mid-2023.</li>
+</ul>
+<p>DeepMind's own <strong>dm_control</strong> library (control suite, the <code>mjcf</code> Python library, composer) predates
+the acquisition and continues to be maintained alongside MuJoCo.</p>
+
+<h3>3. MuJoCo 3: accelerators and model editing (2023 – 2026)</h3>
+<ul>
+<li><strong>3.0.0 (18 October 2023)</strong>: <strong>MJX</strong> (MuJoCo in JAX, running on GPU/TPU), signed-distance-field
+collisions, and the <code>flex</code> deformable objects. The default of <code>autolimits</code> changed to
+<code>true</code>.</li>
+<li><strong>3.2.0 (July 2024)</strong>: <strong>MjSpec</strong>, procedural model creation and editing (chapter
+<a href="07-01-why-mjspec.html">7</a>).</li>
+<li><strong>3.5.0 (February 2026)</strong>: <strong>MuJoCo Warp</strong> (NVIDIA-GPU simulation) officially released, a
+system-identification toolbox, and camera <code>orthographic</code> renamed to <code>projection</code>.</li>
+<li>Through 2026 the 3.x series moved fast — a new minor version every few weeks — with steady API clean-ups:
+<code>mj_fullM</code>'s new signature (3.10), removal of <code>data.qM</code> (3.11), the <code>pid</code> actuator and the
+<code>dcmotor</code> redesign (3.12), named MjSpec assets (3.16), and more. MuJoCo Studio, the new viewer, appeared during
+this period.</li>
+</ul>
+
+<h3>4. MuJoCo 4 (November 2026 – )</h3>
+<p><strong>4.0.0 (6 November 2026)</strong> split the Python distribution into <code>mujoco-core</code> and
+<code>mujoco-studio</code>, dropped Python 3.10, removed <code>composite</code>, and added speculative contacts and
+elasto-plasticity. <strong>4.1.0 (1 December 2026)</strong> is the version this course uses. Lesson
+<a href="15-02-whats-new.html">15.2</a> covers both in detail.</p>
+
+<h2>Timeline</h2>
+<table>
+<tr><th>Date</th><th>Version</th><th>What matters for you</th></tr>
+<tr><td>2012</td><td>—</td><td>IROS paper introducing MuJoCo</td></tr>
+<tr><td>Jul 2015 – Oct 2018</td><td>Pro 1.0 – 2.0</td><td>Roboti LLC, licence key; mujoco-py era begins; 2.0 adds <code>composite</code></td></tr>
+<tr><td>18 Oct 2021</td><td>2.1.0</td><td>DeepMind acquisition; free, no licence manager; last version mujoco-py supports</td></tr>
+<tr><td>15 Mar 2022</td><td>2.1.2</td><td>official <code>import mujoco</code> Python bindings</td></tr>
+<tr><td>23 May 2022</td><td>2.2.0</td><td>fully open source (Apache 2.0)</td></tr>
+<tr><td>18 Oct 2023</td><td>3.0.0</td><td>MJX, SDF collisions, flex; <code>autolimits</code> on by default</td></tr>
+<tr><td>15 Jul 2024</td><td>3.2.0</td><td>MjSpec model editing</td></tr>
+<tr><td>12 Feb 2026</td><td>3.5.0</td><td>MuJoCo Warp released; <code>orthographic</code> → <code>projection</code></td></tr>
+<tr><td>Jun – Jul 2026</td><td>3.10, 3.11</td><td><code>mj_fullM(m, d, dst)</code>; <code>data.qM</code> removed; <code>mjv_moveCamera</code> without scene</td></tr>
+<tr><td>20 Aug 2026</td><td>3.12.0</td><td><code>pid</code> actuator, <code>dcmotor</code> redesign; version vendored by mujoco_ros2_control</td></tr>
+<tr><td>Oct 2026</td><td>3.16, 3.17</td><td>MjSpec assets must be named; <code>settotalmass</code>, <code>meaninertia</code> deprecated</td></tr>
+<tr><td>6 Nov 2026</td><td>4.0.0</td><td>package split, Python ≥ 3.11, <code>composite</code> removed, speculative contacts, plasticity</td></tr>
+<tr><td>11 Nov 2026</td><td>4.0.1</td><td>Studio web viewer on Windows; sparse-Cholesky bug fix</td></tr>
+<tr><td>1 Dec 2026</td><td>4.1.0</td><td>~1.4× faster CPU stepping, <code>fricmix</code>/<code>solmix</code> options, disc geom, fisheye cameras</td></tr>
+</table>
+<p>All post-2021 dates are from the official
+<a href="https://mujoco.readthedocs.io/en/latest/changelog.html">changelog</a>; the Roboti dates are from roboti.us. The
+changelog is the single best document for this chapter: every breaking change has a "Migration" note.</p>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div>
+<p>The big conceptual model — <code>MjModel</code>/<code>MjData</code>, <code>mj_step</code>, MJCF bodies/joints/geoms,
+soft contacts — has been stable since the Roboti days. What changes between eras is the <em>packaging</em> (licence
+key → pip), the <em>Python API</em> (mujoco-py → official bindings) and a long tail of renamed attributes and removed
+features. That is why old tutorials are still valuable once you know how to translate them.</p></div>
+
+<div class="callout mj4"><div class="callout-title">MuJoCo 4 note</div>
+<p>MuJoCo follows the convention that a new <em>major</em> version (3 → 4) may break things, but in practice the 3.x
+minor releases also contained breaking changes, each listed under "Breaking API changes" in the changelog. So
+"written for MuJoCo 3" is not precise enough: a script for 3.3 and one for 3.12 can differ. Lesson
+<a href="15-04-older-tutorials.html">15.4</a> shows how to pin down which version a repository used.</p></div>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>Most published MuJoCo drone work you will find (Crazyflie and Skydio models in Menagerie, MJX/Playground training
+examples) is from the 3.x era and later, so it uses the official bindings and is easy to port. Older quadrotor RL code
+from the gym + mujoco-py era usually needs the full translation of lesson <a href="15-04-older-tutorials.html">15.4</a>.</p></div>
+
+<h2>Summary</h2>
+<ul>
+<li>Roboti era (≤ 2.0, until 2021): commercial, licence key, mujoco-py.</li>
+<li>October 2021: DeepMind makes MuJoCo free (2.1.0); March 2022: official bindings (2.1.2); May 2022: open source
+(2.2.0).</li>
+<li>3.x: MJX (3.0), MjSpec (3.2), MuJoCo Warp (3.5), many API clean-ups.</li>
+<li>4.0 (Nov 2026): package split and removals; 4.1 (Dec 2026): this course's version.</li>
+<li>Check your version with <code>mujoco.__version__</code> or <code>mujoco.mj_version()</code>.</li>
+</ul>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>A tutorial tells you to copy <code>mjkey.txt</code> into
+<code>~/.mujoco/</code>. Roughly when was it written, and what do you need to do today?</p>
+<details class="solution"><summary>Show Solution</summary><p>Before October 2021 (Roboti era, MuJoCo ≤ 2.0/2.1 with
+mujoco-py). Today there is no licence or key at all: <code>pip install mujoco</code> is the whole installation.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>Write an expression using <code>mujoco.mj_version()</code> that
+is <code>True</code> for MuJoCo 3.12 or newer.</p>
+<details class="solution"><summary>Show Solution</summary><p><code>mujoco.mj_version() &gt;= 3_012_000</code>. (For 4.1.0 the
+value is 4001000, so this is <code>True</code>.)</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>Which came first: MjSpec or MJX? And which version first had
+official Python bindings?</p>
+<details class="solution"><summary>Show Solution</summary><p>MJX came first (3.0.0, October 2023), MjSpec later (3.2.0, July
+2024). The official bindings arrived in 2.1.2 (March 2022).</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

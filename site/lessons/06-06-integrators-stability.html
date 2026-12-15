@@ -1,0 +1,309 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="6.6">
+<article class="lesson">
+
+<p>Every MuJoCo user eventually sees it: the robot twitches, flies off into space, and the console prints
+<em>"The simulation is unstable"</em>. This lesson explains why simulations explode, what the
+<strong>integrator</strong> has to do with it, how to read MuJoCo's warnings, and the handful of rules of thumb that
+prevent almost all explosions.</p>
+
+<h2>What an integrator does</h2>
+
+<p>Each <code>mj_step</code> first computes accelerations from the current state (forces, constraints, actuators) and
+then has to turn them into the <em>next</em> state: new velocities and positions one timestep later. That second part
+is <strong>numerical integration</strong>, and it is always an approximation, because the accelerations change during
+the step while the integrator only samples them at a few moments. Choose it with
+<code>&lt;option integrator="..."/&gt;</code>:</p>
+
+<table>
+<tr><th>Integrator</th><th>Idea</th><th>Cost</th></tr>
+<tr><td><code>Euler</code> (default)</td><td>semi-implicit Euler: update the velocity first, then the position with the
+<em>new</em> velocity. Joint damping is treated implicitly.</td><td>1 evaluation</td></tr>
+<tr><td><code>implicitfast</code></td><td>like Euler, but all velocity-dependent forces (damping, actuator
+<code>kv</code>, fluid drag…) are handled implicitly, so stiff damping is stable. Skips some expensive derivative
+terms.</td><td>1 evaluation + a matrix factorization</td></tr>
+<tr><td><code>implicit</code></td><td>the same, including the Coriolis/centrifugal derivative terms</td><td>a bit more
+than implicitfast</td></tr>
+<tr><td><code>RK4</code></td><td>4th-order Runge–Kutta: four evaluations per step, combined for high accuracy</td>
+<td>~4 evaluations</td></tr>
+</table>
+
+<p>MuJoCo 4.1 also accepts <code>integrator="discrete"</code>, a newer velocity-stepping scheme that solves the
+constraints and the implicit update together; it is documented in the XML reference, but we stick to the four classic
+choices in this course.</p>
+
+<h2>Experiment 1: energy conservation</h2>
+
+<p>An undamped pendulum should keep its energy forever. MuJoCo can report the energy if you enable it with
+<code>&lt;flag energy="enable"/&gt;</code>; then <code>data.energy</code> holds [potential, kinetic]. We use a fairly
+large 10 ms timestep to make errors visible:</p>
+
+<pre data-file="examples/ch06/energy_drift.py"><code class="language-python">"""Energy conservation of an undamped pendulum under each integrator."""
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import mujoco
+import numpy as np
+
+XML = """
+&lt;mujoco&gt;
+  &lt;option timestep="0.01" integrator="{integrator}"&gt;
+    &lt;flag energy="enable"/&gt;          &lt;!-- ask MuJoCo to fill data.energy --&gt;
+  &lt;/option&gt;
+  &lt;worldbody&gt;
+    &lt;body name="pole" pos="0 0 1"&gt;
+      &lt;joint name="hinge" type="hinge" axis="0 1 0"/&gt;
+      &lt;geom type="capsule" fromto="0 0 0 0 0 -0.5" size="0.015" mass="0.1"/&gt;
+      &lt;geom type="sphere" pos="0 0 -0.5" size="0.05" mass="1"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;
+"""
+fig, ax = plt.subplots(figsize=(6.4, 3.8))
+styles = {"Euler": ("#ec4647", "-", 4), "implicit": ("#f47230", "--", 2.5),
+          "implicitfast": ("#00b894", ":", 1.5), "RK4": ("#257de0", "-", 2)}
+for integrator, (color, style, width) in styles.items():
+    model = mujoco.MjModel.from_xml_string(XML.format(integrator=integrator))
+    data = mujoco.MjData(model)
+    data.qpos[0] = np.pi / 2                       # start horizontal, at rest
+    mujoco.mj_forward(model, data)
+    e0 = data.energy.sum()                         # potential + kinetic
+    t, err = [], []
+    while data.time &lt; 20.0:
+        mujoco.mj_step(model, data)
+        t.append(data.time)
+        err.append(1000 * (data.energy.sum() - e0))      # error in millijoules
+    print(f"{integrator:12s}: energy error after 20 s = {err[-1]:+9.4f} mJ,"
+          f" largest |error| = {np.abs(err).max():8.4f} mJ")
+    ax.plot(t, err, color=color, ls=style, lw=width, label=integrator)
+ax.set_xlabel("time [s]")
+ax.set_ylabel("energy error [mJ]")
+ax.grid(color="#e7e7e7")
+ax.legend(fontsize=8)
+fig.tight_layout()
+fig.savefig(Path(__file__).parents[2] / "site" / "img" / "ch06" / "energy_drift.png", dpi=110)</code></pre>
+<pre class="output">Euler       : energy error after 20 s =   -6.6150 mJ, largest |error| = 102.0989 mJ
+implicit    : energy error after 20 s =   -6.6150 mJ, largest |error| = 102.0989 mJ
+implicitfast: energy error after 20 s =   -6.6150 mJ, largest |error| = 102.0989 mJ
+RK4         : energy error after 20 s =   -0.0006 mJ, largest |error| =   0.0270 mJ</pre>
+
+<figure><img src="../img/ch06/energy_drift.png" alt="Energy error vs time over 20 seconds: Euler, implicit and implicitfast lie on top of each other, oscillating between minus 100 and plus 100 millijoules without growing; RK4 is a flat line at zero." width="640">
+<figcaption>Energy error of an undamped pendulum (initial energy about 5 J of swing) with a 10 ms timestep.</figcaption>
+</figure>
+
+<p>Three observations:</p>
+<ul>
+<li>Euler, implicit and implicitfast give <em>identical</em> results here. They only differ in how they treat
+velocity-dependent forces, and this pendulum has none.</li>
+<li>The semi-implicit Euler error oscillates (±0.1 J, about 2 % of the swing energy) but <strong>does not grow</strong>.
+This is a valuable property of semi-implicit Euler for mechanical systems: energy wobbles but doesn't drift away.</li>
+<li>RK4 is thousands of times more accurate per step (0.03 mJ), at about four times the cost per step.</li>
+</ul>
+
+<div class="callout mj4"><div class="callout-title">MuJoCo 4 note</div>
+<p>MuJoCo 4.0 made RK4 truly fourth-order accurate for the <em>orientations</em> of ball and free joints. Models with
+ball or free joints that use RK4 therefore produce slightly different trajectories in 4.x than in 3.x. Results with
+Euler and the implicit integrators were not affected by this change.</p></div>
+
+<h2>Experiment 2: stiff damping</h2>
+
+<p>Where the integrators really differ is with strong velocity-dependent forces. Lesson
+<a href="05-01-actuators.html">5.1</a> warned that actuators with a <code>kv</code> term can explode under Euler. Here
+is a tiny finger link (20 g, 5 cm) with a position servo and increasing damping:</p>
+
+<pre data-file="examples/ch06/damping_stability.py"><code class="language-python">"""A stiff, heavily damped servo on a light link: Euler explodes, implicitfast doesn't."""
+import mujoco
+
+XML = """
+&lt;mujoco&gt;
+  &lt;option timestep="0.002" integrator="{integrator}"/&gt;
+  &lt;worldbody&gt;
+    &lt;body name="finger"&gt;
+      &lt;joint name="j" type="hinge" axis="0 1 0"/&gt;
+      &lt;geom type="capsule" fromto="0 0 0 0.05 0 0" size="0.01" mass="0.02"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+  &lt;actuator&gt;
+    &lt;position joint="j" kp="5" kv="{kv}"/&gt;
+  &lt;/actuator&gt;
+&lt;/mujoco&gt;
+"""
+print("kv     Euler                  implicitfast")
+for kv in [0.001, 0.01, 0.05]:
+    row = []
+    for integrator in ["Euler", "implicitfast"]:
+        model = mujoco.MjModel.from_xml_string(XML.format(integrator=integrator, kv=kv))
+        data = mujoco.MjData(model)
+        data.ctrl[0] = 0.5
+        for _ in range(500):                                  # 1 s
+            mujoco.mj_step(model, data)
+            if data.warning[mujoco.mjtWarning.mjWARN_BADQACC].number:
+                break                                         # it blew up: stop
+        bad = data.warning[mujoco.mjtWarning.mjWARN_BADQACC].number
+        row.append("EXPLODED (reset)" if bad else f"angle {data.qpos[0]:.3f} rad")
+    print(f"{kv:&lt;6} {row[0]:22s} {row[1]}")</code></pre>
+<pre class="output">kv     Euler                  implicitfast
+0.001  angle 0.501 rad        angle 0.501 rad
+0.01   angle 0.501 rad        angle 0.501 rad
+WARNING: Nan, Inf or huge value in QACC at DOF 0. The simulation is unstable. Time = 0.0160.
+
+0.05   EXPLODED (reset)       angle 0.501 rad</pre>
+
+<p>With <code>kv = 0.05</code> — a sensible, slightly over-damped servo for this link — the Euler simulation explodes
+within 16 ms, while implicitfast is perfectly happy. The reason: an explicit integrator applies a damping force
+computed from the old velocity for a whole step. If damping × timestep is larger than about twice the inertia, that
+force overshoots, reverses the velocity by more than it removed, and the error grows every step. Implicit integration
+computes the damping with the <em>new</em> velocity, which is stable for any amount of damping.</p>
+
+<div class="callout best-practice"><div class="callout-title">Best practice</div>
+<p>For robots driven by position or velocity actuators, use <code>&lt;option integrator="implicitfast"/&gt;</code>.
+It costs a little more per step (<a href="06-07-performance.html">lesson 6.7</a>) but removes a whole class of
+explosions, and the XML reference recommends it for models with velocity-dependent actuators. Many Menagerie models
+already set it.</p></div>
+
+<h2>Experiment 3: a timestep that is too large</h2>
+
+<p>The other way to break a simulation is to step over the fastest motion in the model. A 1 kg mass on a spring with
+stiffness 4000 N/m oscillates at √(k/m) ≈ 63 rad/s, a period of 0.1 s. Let's try four timesteps:</p>
+
+<pre data-file="examples/ch06/timestep_explosion.py"><code class="language-python">"""Make a simulation explode on purpose: a stiff spring and a too-large timestep."""
+import mujoco
+
+XML = """
+&lt;mujoco&gt;
+  &lt;option timestep="{dt}"&gt;
+    &lt;flag autoreset="{autoreset}"/&gt;
+  &lt;/option&gt;
+  &lt;worldbody&gt;
+    &lt;body name="mass"&gt;
+      &lt;joint name="spring" type="slide" axis="1 0 0" stiffness="4000"/&gt;
+      &lt;geom type="sphere" size="0.05" mass="1"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;
+"""
+# natural frequency sqrt(k/m) = sqrt(4000) = 63 rad/s -&gt; period 0.1 s
+for dt in [0.001, 0.01, 0.02, 0.04]:
+    model = mujoco.MjModel.from_xml_string(XML.format(dt=dt, autoreset="enable"))
+    data = mujoco.MjData(model)
+    data.qpos[0] = 0.1                                   # stretch the spring 10 cm
+    biggest = 0.0
+    for step in range(round(2.0 / dt)):                  # 2 s, counted in STEPS (see below)
+        mujoco.mj_step(model, data)
+        biggest = max(biggest, abs(data.qpos[0]))
+    resets = data.warning[mujoco.mjtWarning.mjWARN_BADQACC].number
+    print(f"dt = {dt:5.3f} s: largest |x| = {biggest:10.4g} m, bad-QACC warnings = {resets}")
+
+# Without autoreset, the NaNs stay in the state:
+model = mujoco.MjModel.from_xml_string(XML.format(dt=0.04, autoreset="disable"))
+data = mujoco.MjData(model)
+data.qpos[0] = 0.1
+for _ in range(50):
+    mujoco.mj_step(model, data)
+print("autoreset disabled, dt = 0.04: qpos =", data.qpos, " time =", round(data.time, 2))</code></pre>
+<pre class="output">dt = 0.001 s: largest |x| =        0.1 m, bad-QACC warnings = 0
+dt = 0.010 s: largest |x| =     0.1054 m, bad-QACC warnings = 0
+dt = 0.020 s: largest |x| =      0.129 m, bad-QACC warnings = 0
+WARNING: Nan, Inf or huge value in QACC at DOF 0. The simulation is unstable. Time = 0.4800.
+
+dt = 0.040 s: largest |x| =  3.532e+06 m, bad-QACC warnings = 1
+WARNING: Nan, Inf or huge value in QACC at DOF 0. The simulation is unstable. Time = 0.4800.
+
+WARNING: Nan, Inf or huge value in QVEL at DOF 0. The simulation is unstable. Time = 0.6400.
+
+WARNING: Nan, Inf or huge value in QPOS at DOF 0. The simulation is unstable. Time = 0.7200.
+
+autoreset disabled, dt = 0.04: qpos = [1.18019936e+30]  time = 2.0</pre>
+
+<p>With 1 ms the mass oscillates between ±0.1 m as it should; at 10 ms and 20 ms the amplitude is already wrong (energy
+is being created); at 40 ms — less than three steps per oscillation period — the motion explodes to millions of
+metres. At that point MuJoCo detects a "bad" number and prints the warning you will come to know well:</p>
+
+<pre class="output">WARNING: Nan, Inf or huge value in QACC at DOF 0. The simulation is unstable. Time = 0.4800.</pre>
+
+<p>It tells you <em>which</em> quantity went bad first (QACC = accelerations; QVEL and QPOS for velocities and
+positions), <em>which</em> degree of freedom (DOF 0 — look it up with <code>model.dof_jntid</code> and the joint name),
+and <em>when</em>. This is the most useful clue you'll get: find the joint, look at what acts on it (stiff spring?
+huge damping? tiny mass? violent contact?).</p>
+
+<h3>What MuJoCo does next: autoreset and the warning counters</h3>
+
+<p>By default, MuJoCo then <strong>resets</strong> the simulation (as <code>mj_resetData</code> would) and carries on —
+the <code>autoreset</code> flag. It also counts the event in <code>data.warning</code>, an array of counters indexed
+by <code>mujoco.mjtWarning</code>: <code>data.warning[mujoco.mjtWarning.mjWARN_BADQACC].number</code> is 1 in the
+output above. The message is printed only for the first occurrence, so check the counters in your code:</p>
+
+<pre><code class="language-python">if data.warning[mujoco.mjtWarning.mjWARN_BADQACC].number &gt; 0:
+    print("simulation blew up and was reset at least once")</code></pre>
+
+<p>The last part of the program disables autoreset with <code>&lt;flag autoreset="disable"/&gt;</code>. Now MuJoCo
+warns about QACC, then QVEL, then QPOS, but keeps integrating garbage, ending with a position of 10<sup>30</sup>
+metres. Autoreset is the friendlier default, but it can hide problems: a reset robot looks "fine" in the viewer.</p>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p>Autoreset also resets <code>data.time</code> to 0. A loop like <code>while data.time &lt; 4.0:</code> around an
+unstable model therefore never ends: every time the simulation explodes, time starts again from zero. The author hit
+exactly this while preparing lesson 5.7 (a four-bar linkage with a too-strong velocity servo), and the program had
+to be killed. Loop over a step count (<code>for _ in range(n_steps)</code>), or check the warning counters, when
+experimenting with models that might explode.</p></div>
+
+<div class="callout tip"><div class="callout-title">Tip</div>
+<p>Other warnings in <code>data.warning</code> are worth checking too: <code>mjWARN_CONTACTFULL</code> and
+<code>mjWARN_CNSTRFULL</code> (the contact or constraint buffers are full — contacts are being dropped) and
+<code>mjWARN_BADCTRL</code> (you wrote NaN or Inf into <code>data.ctrl</code>, usually a bug in your controller).</p>
+</div>
+
+<h2>Rules of thumb</h2>
+
+<ol>
+<li><strong>Keep the default 2 ms timestep</strong> unless you have a reason. Many robot models use 1–5 ms; Menagerie's
+Skydio X2 even uses 10 ms, because a quadrotor with only thrust actuators has no stiff parts.</li>
+<li><strong>Resolve the fastest motion</strong>: the timestep should be well below the period of the stiffest
+oscillation in the model (at least 10–20 steps per period).</li>
+<li><strong>Use implicitfast</strong> for models with damping, position/velocity actuators or fluid drag.</li>
+<li><strong>Avoid tiny masses and inertias</strong> on joints with strong actuators, springs or damping — the
+stiffness-to-inertia ratio is what matters. A 1 g link with a 100 N·m servo is a bomb.</li>
+<li><strong>Contacts</strong> can't be stiffer than about 2 timesteps (<code>refsafe</code>,
+<a href="06-04-solref-solimp.html">lesson 6.4</a>); for stiffer contacts, reduce the timestep.</li>
+<li><strong>Monitor</strong> <code>data.warning</code> and, for conservative systems, energy.</li>
+</ol>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>Drone models are usually gentle on the integrator: a single free body, thrust forces and maybe fluid drag. The
+danger zones are landing gear contacts (stiff and fast), and very small, light parts such as propellers modelled as
+separate spinning bodies — give them realistic inertias or keep them as visual-only geoms of the main body. If you add
+the fluid model for drag (<a href="11-08-wind-drag.html">lesson 11.8</a>), prefer implicitfast.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>A model has a hinge with <code>damping="50"</code> on a
+very light link and runs fine with the default integrator. The same damping implemented as
+<code>&lt;velocity kv="50"/&gt;</code> explodes. Why the difference?</p>
+<details class="solution"><summary>Show Solution</summary><p>The Euler integrator treats <em>joint</em> damping
+implicitly (the <code>eulerdamp</code> flag, on by default), so it is stable. Actuator velocity gains are not covered by
+that; they need <code>implicitfast</code> or <code>implicit</code>.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>The warning says
+<code>Nan, Inf or huge value in QACC at DOF 7</code>. How do you find which joint that is?</p>
+<details class="solution"><summary>Show Solution</summary><p>DOF 7 is index 7 in <code>qvel</code>/<code>qacc</code>.
+<code>model.dof_jntid[7]</code> gives the joint id, and <code>model.joint(model.dof_jntid[7]).name</code> its name.
+(Note that a free joint owns 6 DOFs and a ball joint 3, so DOF 7 is not necessarily joint 7.)</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>A spring–mass system oscillates at 200 rad/s. Roughly what
+is the largest timestep you'd use?</p>
+<details class="solution"><summary>Show Solution</summary><p>The period is 2π/200 ≈ 31 ms. With 10–20 steps per period,
+use about 1.5–3 ms. The default 2 ms is fine; 10 ms would be badly inaccurate or unstable.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

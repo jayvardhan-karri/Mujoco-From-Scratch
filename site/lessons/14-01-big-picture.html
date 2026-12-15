@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="14.1">
+<article class="lesson">
+
+<p>So far every program in this course has been a single Python script: it loads a model, steps it, reads
+<code>data</code> and maybe draws a picture. That is perfect for learning and for reinforcement learning, but a real
+robot is not one script. It is a team of programs — a driver for each sensor, a state estimator, a planner, a
+controller, a visualiser — that all need to talk to each other while the robot runs. <strong>ROS 2</strong> (Robot
+Operating System 2) is the standard way to build that team, and <strong>Jazzy Jalisco</strong> on
+<strong>Ubuntu 24.04</strong> is the ROS 2 release this course targets.</p>
+
+<p>This chapter answers one question: <em>how does MuJoCo fit into a ROS 2 system?</em> This first lesson is all
+concepts and no code. You will learn just enough ROS 2 vocabulary to follow the rest of the chapter, then meet the
+three ways people connect MuJoCo to ROS 2 and learn when to choose which.</p>
+
+<div class="callout note"><div class="callout-title">Note</div>
+<p>ROS 2 is a big topic with its own excellent tutorials. This chapter does not try to teach ROS 2 from scratch; it
+teaches the <em>MuJoCo side</em> of the bridge and the handful of ROS ideas the bridge touches. When you sit down with
+ROS 2 itself, work through the official
+<a href="https://docs.ros.org/en/jazzy/Tutorials.html">ROS 2 Jazzy tutorials</a> (the "Beginner: CLI tools" and
+"Beginner: Client libraries" sections) — they pair well with this chapter.</p></div>
+
+<h2>ROS 2 in seven ideas</h2>
+
+<h3>1. Nodes</h3>
+<p>A <strong>node</strong> is one program (or one object inside a program) with one job: "read the IMU",
+"estimate the pose", "run the controller". In Python you write a node as a class that inherits from
+<code>rclpy.node.Node</code>; <code>rclpy</code> is the ROS 2 client library for Python. A MuJoCo simulation wrapped for ROS
+is simply one more node — it pretends to be the robot.</p>
+
+<h3>2. Topics and messages</h3>
+<p>Nodes talk by <strong>publishing</strong> and <strong>subscribing</strong> to named <strong>topics</strong> such as
+<code>/joint_states</code> or <code>/imu</code>. What travels on a topic is a <strong>message</strong>: a typed record
+defined in a ROS package. The messages you will meet in this chapter:</p>
+<table>
+<tr><th>Message type</th><th>Carries</th><th>MuJoCo source</th></tr>
+<tr><td><code>sensor_msgs/msg/JointState</code></td><td>joint names, positions, velocities, efforts</td><td><code>data.qpos</code>, <code>data.qvel</code>, <code>data.qfrc_actuator</code></td></tr>
+<tr><td><code>sensor_msgs/msg/Imu</code></td><td>orientation, angular velocity, linear acceleration</td><td><code>framequat</code>, <code>gyro</code>, <code>accelerometer</code> sensors</td></tr>
+<tr><td><code>nav_msgs/msg/Odometry</code></td><td>pose + twist of a moving base</td><td>free-joint body: <code>xpos</code>, <code>xquat</code>, velocity</td></tr>
+<tr><td><code>rosgraph_msgs/msg/Clock</code></td><td>the current simulated time</td><td><code>data.time</code></td></tr>
+<tr><td><code>std_msgs/msg/Float64MultiArray</code></td><td>a plain list of numbers (simple commands)</td><td>goes into <code>data.ctrl</code></td></tr>
+</table>
+<p>Topics are many-to-many and fire-and-forget: the publisher does not know or care who listens. ROS 2 also has
+<strong>services</strong> (request/response, like a function call) and <strong>actions</strong> (long-running goals
+with feedback, like "move the arm along this trajectory"), which you will see in lesson
+<a href="14-05-ros2-control.html">14.5</a>.</p>
+
+<h3>3. Quality of Service (QoS)</h3>
+<p>Every publisher and subscriber has a <strong>QoS profile</strong>: settings such as <em>reliable</em> (retry until
+delivered) vs <em>best effort</em> (drop if late), and how many old messages to keep (the <em>depth</em>). Most of the
+time the default — reliable, depth 10 — is fine. The one rule to remember: a <em>best-effort</em> publisher cannot feed
+a <em>reliable</em> subscriber, and when that happens the subscriber just receives nothing, silently. If a topic
+"exists but nothing arrives", compare QoS with <code>ros2 topic info -v /topic</code>. See
+<a href="https://docs.ros.org/en/jazzy/Concepts/Intermediate/About-Quality-of-Service-Settings.html">About QoS settings</a>.</p>
+
+<h3>4. tf2: the tree of coordinate frames</h3>
+<p>ROS keeps track of where every coordinate frame is relative to every other with <strong>tf2</strong>. Frames
+have names (<code>map</code>, <code>odom</code>, <code>base_link</code>, <code>tool0</code>, <code>camera_link</code>)
+and are connected by transforms published on the <code>/tf</code> topic (moving frames) and <code>/tf_static</code>
+(fixed ones). This is the same idea as MuJoCo's kinematic tree of bodies from lesson
+<a href="02-04-bodies-tree.html">2.4</a> and the world-frame quantities of lesson
+<a href="03-05-global-quantities.html">3.5</a> — but in ROS, the tree is assembled at runtime from many publishers.
+Conventions are fixed by REP documents: <a href="https://www.ros.org/reps/rep-0103.html">REP 103</a> (SI units,
+right-handed frames, x forward / y left / z up for bodies) and
+<a href="https://www.ros.org/reps/rep-0105.html">REP 105</a> (the <code>map → odom → base_link</code> chain for mobile
+robots).</p>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div>
+<p>MuJoCo and ROS agree on units (SI) and on "Z up" world frames, which makes bridging easy. They disagree on one
+thing that bites everybody: <strong>quaternion order</strong>. MuJoCo stores <code>[w, x, y, z]</code>; ROS messages
+have fields <code>x, y, z, w</code>. Every bridge must reorder — lesson <a href="14-03-bridge-node.html">14.3</a> shows
+how and what goes wrong if you forget.</p></div>
+
+<h3>5. robot_description and robot_state_publisher</h3>
+<p>ROS describes a robot's links, joints and meshes in <strong>URDF</strong> (lesson <a href="08-05-urdf.html">8.5</a>),
+usually generated from a <strong>xacro</strong> file (URDF with macros). The URDF text is published as the
+<code>robot_description</code>. The standard node <code>robot_state_publisher</code> reads it, listens to
+<code>/joint_states</code>, and publishes the tf frames of every link. So a simulator for an arm only needs to publish
+joint states; <code>robot_state_publisher</code> does the forward kinematics for ROS. Keeping the URDF and your MJCF
+in agreement is the subject of lesson <a href="14-04-urdf-mjcf.html">14.4</a>.</p>
+
+<h3>6. Time: <code>/clock</code> and <code>use_sim_time</code></h3>
+<p>A real robot lives in wall-clock time. A simulator may run slower or faster than real time, or pause. ROS 2
+handles this with a convention: the simulator publishes the simulated time on the <code>/clock</code> topic, and every
+other node is started with the parameter <code>use_sim_time:=true</code>. Those nodes then read time from
+<code>/clock</code> instead of the computer clock: their timers, message time stamps and tf lookups all follow the
+simulation. If the sim pauses, time stops for everybody.</p>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p>The node that <em>publishes</em> <code>/clock</code> must not itself use <code>use_sim_time</code>, or its timer waits
+for a clock that only it can advance — the node silently freezes. And if you forget <code>use_sim_time</code> on the
+<em>other</em> nodes, you get confusing tf errors about "extrapolation into the future/past", because sim stamps
+(seconds since the sim started) are compared with wall-clock stamps (seconds since 1970).</p></div>
+
+<h3>7. Packages, workspaces, colcon and launch files</h3>
+<p>ROS code is organised in <strong>packages</strong>, built together in a <strong>workspace</strong> with the build tool
+<strong>colcon</strong>. A <strong>launch file</strong> (a Python file ending in <code>.launch.py</code>) starts many
+nodes with their parameters in one command, <code>ros2 launch my_pkg my.launch.py</code>. Before any of this works in a
+terminal you <em>source</em> the ROS environment: <code>source /opt/ros/jazzy/setup.bash</code>. Lesson
+<a href="14-02-ubuntu-ros-python.html">14.2</a> explains how this interacts with the Python virtual environment you have
+been using.</p>
+
+<h2>Three ways to connect MuJoCo and ROS 2</h2>
+
+<figure>
+<svg viewBox="0 0 720 470" role="img" aria-label="Three architectures: your own rclpy bridge node, mujoco_ros2_control, and community packages" style="width:100%;max-width:720px;height:auto;font-family:inherit">
+  <g style="font-size:14px">
+    <!-- lane A -->
+    <rect x="10" y="10" width="700" height="135" rx="10" style="fill:var(--bg-sunk);stroke:var(--border)"/>
+    <text x="22" y="32" style="fill:var(--accent);font-weight:700">(a) Your own rclpy bridge node</text>
+    <rect x="30" y="45" width="250" height="85" rx="8" style="fill:var(--bg-elev);stroke:var(--accent);stroke-width:2"/>
+    <text x="45" y="70" style="fill:var(--text);font-weight:600">bridge node (Python)</text>
+    <text x="45" y="92" style="fill:var(--text-soft)">import mujoco  (pip, 4.1)</text>
+    <text x="45" y="112" style="fill:var(--text-soft)">import rclpy   (apt, Jazzy)</text>
+    <rect x="430" y="45" width="260" height="85" rx="8" style="fill:var(--bg-elev);stroke:var(--border)"/>
+    <text x="445" y="70" style="fill:var(--text);font-weight:600">rest of the ROS 2 graph</text>
+    <text x="445" y="92" style="fill:var(--text-soft)">your controller, estimator,</text>
+    <text x="445" y="112" style="fill:var(--text-soft)">RViz, rosbag, ...</text>
+    <line x1="285" y1="75" x2="425" y2="75" style="stroke:var(--text);stroke-width:2"/>
+    <polygon points="425,70 425,80 433,75" style="fill:var(--text)"/>
+    <text x="292" y="68" style="fill:var(--text);font-size:12px">/joint_states /imu /clock</text>
+    <line x1="425" y1="105" x2="285" y2="105" style="stroke:var(--text);stroke-width:2"/>
+    <polygon points="285,100 285,110 277,105" style="fill:var(--text)"/>
+    <text x="300" y="123" style="fill:var(--text);font-size:12px">/joint_commands</text>
+    <!-- lane B -->
+    <rect x="10" y="160" width="700" height="165" rx="10" style="fill:var(--bg-sunk);stroke:var(--border)"/>
+    <text x="22" y="182" style="fill:var(--accent);font-weight:700">(b) mujoco_ros2_control (ros2_control hardware interface)</text>
+    <rect x="30" y="195" width="330" height="115" rx="8" style="fill:var(--bg-elev);stroke:var(--accent);stroke-width:2"/>
+    <text x="45" y="218" style="fill:var(--text);font-weight:600">ros2_control_node (C++)</text>
+    <rect x="45" y="228" width="140" height="70" rx="6" style="fill:var(--bg-sunk);stroke:var(--border)"/>
+    <text x="55" y="250" style="fill:var(--text);font-size:13px">controller_manager</text>
+    <text x="55" y="270" style="fill:var(--text-soft);font-size:12px">JTC, broadcasters</text>
+    <rect x="200" y="228" width="145" height="70" rx="6" style="fill:var(--bg-sunk);stroke:var(--border)"/>
+    <text x="210" y="250" style="fill:var(--text);font-size:13px">MujocoSystem-</text>
+    <text x="210" y="266" style="fill:var(--text);font-size:13px">Interface</text>
+    <text x="210" y="286" style="fill:var(--text-soft);font-size:12px">MuJoCo C lib 3.12</text>
+    <rect x="430" y="195" width="260" height="115" rx="8" style="fill:var(--bg-elev);stroke:var(--border)"/>
+    <text x="445" y="220" style="fill:var(--text);font-weight:600">rest of the ROS 2 graph</text>
+    <text x="445" y="242" style="fill:var(--text-soft)">MoveIt 2, Nav2, RViz,</text>
+    <text x="445" y="262" style="fill:var(--text-soft)">your nodes</text>
+    <text x="445" y="292" style="fill:var(--text-soft);font-size:12px">same controllers as the real robot</text>
+    <line x1="365" y1="250" x2="425" y2="250" style="stroke:var(--text);stroke-width:2"/>
+    <polygon points="425,245 425,255 433,250" style="fill:var(--text)"/>
+    <line x1="425" y1="275" x2="365" y2="275" style="stroke:var(--text);stroke-width:2"/>
+    <polygon points="365,270 365,280 357,275" style="fill:var(--text)"/>
+    <!-- lane C -->
+    <rect x="10" y="340" width="700" height="120" rx="10" style="fill:var(--bg-sunk);stroke:var(--border)"/>
+    <text x="22" y="362" style="fill:var(--accent);font-weight:700">(c) Community packages</text>
+    <text x="30" y="390" style="fill:var(--text)">Ready-made MuJoCo ↔ ROS 2 bridges written by other groups</text>
+    <text x="30" y="412" style="fill:var(--text-soft)">e.g. rxdu/mujoco_sim_ros2, peterdavidfagan/mujoco_ros</text>
+    <text x="30" y="434" style="fill:var(--text-soft)">check: ROS distro, MuJoCo version, last commit, licence</text>
+  </g>
+</svg>
+<figcaption>Three ways to put MuJoCo into a ROS 2 system. (a) and (b) are the ones this chapter teaches.</figcaption>
+</figure>
+
+<h3>(a) Your own rclpy bridge node</h3>
+<p>You write one Python node that owns the <code>MjModel</code>/<code>MjData</code>, steps the simulation on a timer and
+translates between MuJoCo arrays and ROS messages. It uses the same <code>pip install mujoco</code> (4.1) you have used
+all course. Lesson <a href="14-03-bridge-node.html">14.3</a> builds one in about 100 lines.</p>
+<ul>
+<li><strong>Pros:</strong> total control; any MuJoCo feature; any message you like (a drone's
+<code>Odometry</code> + <code>Imu</code>, a custom motor-thrust command); easy to understand and debug; the
+MuJoCo part stays testable without ROS.</li>
+<li><strong>Cons:</strong> you maintain it; Python limits the rate (hundreds of Hz is easy, many kHz is not); it does
+not plug into the <code>ros2_control</code> ecosystem that real arms use.</li>
+</ul>
+
+<h3>(b) mujoco_ros2_control</h3>
+<p><a href="https://github.com/ros-controls/mujoco_ros2_control">mujoco_ros2_control</a> is maintained under the
+official <code>ros-controls</code> organisation and installable with <code>apt</code> on Jazzy. It makes MuJoCo look like
+<em>robot hardware</em> to <strong>ros2_control</strong>, the framework that real robot arms use for their low-level
+control loop. Your launch file starts a special <code>ros2_control_node</code>; it loads your MJCF, runs the physics,
+and exposes joint position/velocity/effort interfaces to the same controllers (for example the
+<code>joint_trajectory_controller</code>) you would run on the real robot. It also publishes <code>/clock</code>.
+Lesson <a href="14-05-ros2-control.html">14.5</a> walks through the setup.</p>
+<ul>
+<li><strong>Pros:</strong> sim and real robot share controllers and configuration; works with MoveIt 2; C++
+speed; maintained by the ros2_control team.</li>
+<li><strong>Cons:</strong> more moving parts (URDF + MJCF + controller YAML + launch file); designed around
+joint-level control of articulated robots; and it brings its <em>own</em> MuJoCo.</li>
+</ul>
+
+<div class="callout mj4"><div class="callout-title">MuJoCo 4 note</div>
+<p>mujoco_ros2_control does not use your pip package. It links against the MuJoCo C library from the
+<code>mujoco_vendor</code> package, which (at the time of writing) pins <strong>MuJoCo 3.12.0</strong>; a branch to move
+it to 4.0 exists but is not released. So on a Jazzy machine you may have two MuJoCos side by side: 3.12 inside
+ros2_control and 4.1 in your Python venv. They do not conflict, but an MJCF that uses a 4.x-only feature (for example
+the global <code>fricmix</code>/<code>solmix</code> options of lesson <a href="15-02-whats-new.html">15.2</a>) will load in
+Python and fail inside mujoco_ros2_control. Write MJCF for that path using features both versions understand.</p></div>
+
+<h3>(c) Community packages</h3>
+<p>Several groups have published their own bridges, for example
+<a href="https://github.com/rxdu/mujoco_sim_ros2">rxdu/mujoco_sim_ros2</a> and
+<a href="https://github.com/peterdavidfagan/mujoco_ros">peterdavidfagan/mujoco_ros</a>. They can save time, but before
+you depend on one, check which ROS distribution and which MuJoCo version it targets, when it was last updated, and
+whether it is still maintained. Many MuJoCo + ROS repositories on GitHub were written for ROS 1 or for MuJoCo 2.x and
+will not work unchanged (chapter <a href="15-04-older-tutorials.html">15.4</a> helps you read those).</p>
+
+<h2>Which one should you use?</h2>
+<table>
+<tr><th>Your situation</th><th>Recommended</th></tr>
+<tr><td>Learning; drones; custom sensors or messages; RL policy you want to test inside ROS</td><td>(a) own bridge node</td></tr>
+<tr><td>A robot arm (or mobile manipulator) that will be driven by ros2_control / MoveIt on the real hardware</td><td>(b) mujoco_ros2_control</td></tr>
+<tr><td>A package already exists for exactly your robot and ROS distro, and is maintained</td><td>(c) community package</td></tr>
+<tr><td>You only need MuJoCo for controller design or RL, not inside a running ROS system</td><td>No bridge: plain Python (chapters 5–13)</td></tr>
+</table>
+
+<div class="callout best-practice"><div class="callout-title">Best practice</div>
+<p>Whatever you choose, keep the MuJoCo-specific logic (loading, stepping, reading sensors, applying commands) in plain
+Python classes with no ROS imports, and keep the ROS node a thin wrapper around them. You can then test the physics
+side on any machine — including this Windows PC — and swap the ROS layer later without touching the simulation.</p></div>
+
+<h2>Drones: where MuJoCo fits in a ROS 2 drone stack</h2>
+<p>For drones, the standard open-source ROS 2 stack is <strong>PX4</strong> (the flight-control firmware) running as
+<strong>software-in-the-loop (SITL)</strong> together with the <strong>Gazebo</strong> simulator, connected to ROS 2
+through PX4's uXRCE-DDS bridge. The <a href="https://docs.px4.io/main/en/ros2/user_guide.html">PX4 ROS 2 user
+guide</a> and <a href="https://docs.px4.io/main/en/sim_gazebo_gz/">PX4 Gazebo simulation</a> pages describe that
+setup. If your goal is "fly the same software that will fly the real drone", that is the well-trodden path, and MuJoCo
+is not a drop-in replacement for it.</p>
+<p>Where MuJoCo shines for drones is <em>before</em> and <em>beside</em> that stack:</p>
+<ul>
+<li><strong>Controller design.</strong> Fast, deterministic, easy to script from Python — ideal for tuning the
+attitude and position controllers of chapter <a href="11-04-attitude-mixer.html">11</a>.</li>
+<li><strong>Reinforcement learning.</strong> Thousands of parallel environments (chapter
+<a href="13-05-gpu-sim.html">13.5</a>) to train a policy.</li>
+<li><strong>Testing a learned policy in ROS.</strong> A bridge node like the drone variant in lesson
+<a href="14-03-bridge-node.html">14.3</a> lets your ROS 2 nodes see <code>/odom</code> and <code>/imu</code> from a MuJoCo
+drone and send motor commands back, before you move to PX4 + Gazebo or hardware.</li>
+</ul>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>Watch the frame conventions when you cross over to PX4: ROS uses ENU world frames and FLU body frames (x forward,
+y left, z up — the same as MuJoCo), while PX4 internally uses NED/FRD (z <em>down</em>). The PX4 ROS 2 documentation
+lists the conversions; do them in one clearly named function, never scattered through your code.</p></div>
+
+<h2>Summary</h2>
+<ul>
+<li>ROS 2 systems are graphs of <strong>nodes</strong> exchanging typed <strong>messages</strong> on
+<strong>topics</strong>, with <strong>QoS</strong> settings that must be compatible.</li>
+<li><strong>tf2</strong> tracks coordinate frames; <code>robot_state_publisher</code> turns URDF + <code>/joint_states</code>
+into tf.</li>
+<li>A simulator publishes <code>/clock</code>; every other node runs with <code>use_sim_time:=true</code>.</li>
+<li>Three architectures: your own rclpy bridge, mujoco_ros2_control (MuJoCo 3.12 via <code>mujoco_vendor</code>), or a
+community package.</li>
+<li>For drones, PX4 SITL + Gazebo is the standard ROS stack; MuJoCo is your tool for controller design, RL, and quick
+ROS integration tests.</li>
+</ul>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>Your bridge publishes <code>/joint_states</code>, and RViz
+shows the robot, but tf keeps complaining about "extrapolation into the past". The bridge publishes
+<code>/clock</code>. What is the most likely mistake?</p>
+<details class="solution"><summary>Show Solution</summary><p>RViz (and/or <code>robot_state_publisher</code>) was started
+without <code>use_sim_time:=true</code>. It compares simulation time stamps (a few seconds since the sim started) with
+wall-clock time (seconds since 1970) and decides the data is ancient.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>Why should the bridge node itself <em>not</em> be started with
+<code>use_sim_time:=true</code>?</p>
+<details class="solution"><summary>Show Solution</summary><p>Its timer drives the simulation, and the simulation produces
+<code>/clock</code>. With <code>use_sim_time</code> the timer would wait for <code>/clock</code> to advance — which only
+happens when the timer fires. Deadlock: nothing moves.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>You need a Crazyflie-style quadrotor in ROS 2, publishing
+<code>Odometry</code> and <code>Imu</code> and accepting four motor thrusts. Which architecture fits best, and why not
+mujoco_ros2_control?</p>
+<details class="solution"><summary>Show Solution</summary><p>Your own rclpy bridge node (a). mujoco_ros2_control is built
+around ros2_control's joint-level hardware interfaces for articulated robots; a free-flying drone with thrust commands
+and odometry is much simpler to express directly as topics in your own node.</p></details></div>
+
+<div class="question"><p><strong>Question #4</strong></p><p>A MuJoCo body has <code>xquat = [0.7071, 0, 0, 0.7071]</code>
+(a 90° yaw). What are the <code>x, y, z, w</code> fields of the matching <code>geometry_msgs/Quaternion</code>?</p>
+<details class="solution"><summary>Show Solution</summary><p><code>x = 0, y = 0, z = 0.7071, w = 0.7071</code>. Copying the
+array in order would give <code>x = 0.7071, w = 0.7071</code> on the wrong components — a completely different rotation
+(about the x axis instead of z).</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

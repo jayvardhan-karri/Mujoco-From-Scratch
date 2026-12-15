@@ -1,0 +1,28 @@
+<mujoco model="lander on rough ground">
+  <asset>
+    <!-- no file, no elevation: an empty 80 x 80 grid that Python fills in at run time -->
+    <hfield name="rough" nrow="80" ncol="80" size="2 2 0.25 0.1"/>
+    <texture name="grid" type="2d" builtin="checker" rgb1=".6 .55 .45" rgb2=".55 .5 .4"
+             width="256" height="256"/>
+    <material name="dirt" texture="grid" texrepeat="10 10"/>
+  </asset>
+
+  <worldbody>
+    <light pos="0 0 6" dir="0.3 0.3 -1" type="directional"/>
+    <geom type="hfield" hfield="rough" material="dirt"/>
+
+    <body name="lander" pos="0 0 1.0">
+      <freejoint/>
+      <geom type="box" size="0.15 0.15 0.04" rgba="0.2 0.3 0.8 1" mass="1.0"/>
+      <!-- four legs ending in ball feet -->
+      <geom type="capsule" fromto=" 0.12  0.12 0  0.22  0.22 -0.15" size="0.012" mass="0.02"/>
+      <geom type="capsule" fromto="-0.12  0.12 0 -0.22  0.22 -0.15" size="0.012" mass="0.02"/>
+      <geom type="capsule" fromto=" 0.12 -0.12 0  0.22 -0.22 -0.15" size="0.012" mass="0.02"/>
+      <geom type="capsule" fromto="-0.12 -0.12 0 -0.22 -0.22 -0.15" size="0.012" mass="0.02"/>
+      <geom type="sphere" pos=" 0.22  0.22 -0.15" size="0.025" mass="0.02"/>
+      <geom type="sphere" pos="-0.22  0.22 -0.15" size="0.025" mass="0.02"/>
+      <geom type="sphere" pos=" 0.22 -0.22 -0.15" size="0.025" mass="0.02"/>
+      <geom type="sphere" pos="-0.22 -0.22 -0.15" size="0.025" mass="0.02"/>
+    </body>
+  </worldbody>
+</mujoco>

@@ -1,0 +1,323 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="4.2">
+<article class="lesson">
+
+<p>The viewer from the previous lesson is a complete little simulator: it owns the loop and calls <code>mj_step</code>
+for you. That is great for looking at a model, but useless as soon as <em>you</em> want to decide what happens each
+step: read a sensor, compute a motor command, log a value, teleport the drone. For that you need the opposite
+arrangement: your Python loop drives the physics, and the viewer only <em>shows</em> what your loop is doing. That is
+the <strong>passive viewer</strong>, and it is how nearly every robotics script in this course (and in the wild)
+displays a simulation.</p>
+
+<h2>Your first passive-viewer loop</h2>
+
+<pre data-file="examples/ch04/passive_viewer.py"><code class="language-python">"""Run our own simulation loop and watch it live in a passive viewer."""
+import time
+from pathlib import Path
+
+import mujoco
+import mujoco.viewer
+
+XML_PATH = Path(__file__).parent / "demo_scene.xml"
+
+model = mujoco.MjModel.from_xml_path(str(XML_PATH))
+data = mujoco.MjData(model)
+
+with mujoco.viewer.launch_passive(model, data) as viewer:
+    # The window stays open until the user closes it (or 10 s of sim time pass).
+    while viewer.is_running() and data.time &lt; 10.0:
+        mujoco.mj_step(model, data)   # we advance the physics ourselves...
+        viewer.sync()                 # ...and tell the viewer to redraw
+        time.sleep(model.opt.timestep)  # crude pacing, improved in lesson 4.3
+
+print(f"Loop ended at t = {data.time:.2f} s")
+print("Ball position:", data.body("ball").xpos.round(3))</code></pre>
+
+<p>Run it:</p>
+<pre><code class="language-powershell">.venv\Scripts\python.exe examples\ch04\passive_viewer.py</code></pre>
+
+<p>A window appears and the ball rolls down the ramp, just like before. After ten simulated seconds the loop ends, the
+window closes on its own and the script prints the final time and ball position. If you close the window earlier, the
+loop stops at that moment instead. Let's go through the new pieces.</p>
+
+<h3><code>launch_passive(model, data)</code></h3>
+
+<p>This opens the window in a background thread and <strong>returns immediately</strong> with a <em>handle</em> — an
+object you use to talk to the window. Unlike <code>launch</code>, it does not step the physics. It needs both a model
+and a data object, and it displays exactly the <code>data</code> you pass, so whatever your loop does to
+<code>data</code> is what you'll see.</p>
+
+<h3>The <code>with</code> statement</h3>
+
+<p><code>with ... as viewer:</code> is Python's <em>context manager</em> syntax. It means: "give me this object as
+<code>viewer</code>, and when the indented block ends — normally, through <code>break</code>, or because of an error —
+clean it up". For the viewer, cleanup means closing the window. Without <code>with</code> you would have to remember to
+call <code>viewer.close()</code> yourself:</p>
+
+<pre data-label="snippet"><code class="language-python">viewer = mujoco.viewer.launch_passive(model, data)
+try:
+    ...  # your loop
+finally:
+    viewer.close()</code></pre>
+
+<p>The <code>with</code> version does exactly that, in less code. You'll see the same pattern with
+<code>mujoco.Renderer</code> in lesson <a href="04-06-offscreen-renderer.html">4.6</a>.</p>
+
+<h3><code>viewer.is_running()</code></h3>
+
+<p>Returns <code>True</code> while the window is open and <code>False</code> once the user closes it. Using it as the
+loop condition means "keep simulating until the user closes the window". Here we also stop after 10&nbsp;s of simulated
+time, so the program ends on its own.</p>
+
+<h3><code>viewer.sync()</code></h3>
+
+<p>The window does not watch your <code>data</code> continuously. Each call to <code>sync()</code> does two things:</p>
+<ol>
+<li>copies the current model and data into the viewer, so the next frame drawn shows the new state, and</li>
+<li>copies anything the <em>user</em> did in the window back into your data — most importantly mouse perturbations
+(the <kbd>Ctrl</kbd>+drag forces from lesson <a href="04-01-interactive-viewer.html">4.1</a>).</li>
+</ol>
+
+<p>So the rhythm of every passive-viewer program is: <em>change the state → sync → repeat</em>.</p>
+
+<h3><code>time.sleep(model.opt.timestep)</code></h3>
+
+<p>Without some waiting, your loop would run as fast as the CPU allows and the whole 10&nbsp;s would flash by in a
+fraction of a second. Sleeping one timestep per step is a crude way to stay near real time; it's not exact (stepping
+and syncing take time too), and lesson <a href="04-03-real-time.html">4.3</a> replaces it with a proper pacing loop.</p>
+
+<div class="callout warning"><div class="callout-title">Warning</div><p>If you forget <code>viewer.sync()</code>, the
+program runs perfectly — the printed final position will be correct — but the window shows the starting frame forever.
+"My simulation is frozen" in a passive viewer almost always means a missing or unreachable <code>sync()</code>.</p></div>
+
+<div class="callout warning"><div class="callout-title">Warning</div><p>The window closes as soon as the
+<code>with</code> block ends. If your loop has a fixed length and you want to look at the final state afterwards, keep
+the window alive at the end of the block:</p>
+<pre data-label="snippet"><code class="language-python">    while viewer.is_running():   # simulation done: just keep drawing until the user closes it
+        viewer.sync()
+        time.sleep(0.02)</code></pre></div>
+
+<div class="callout mj4"><div class="callout-title">MuJoCo 4 note (and macOS)</div><p>On Windows and Linux,
+<code>launch_passive</code> works with the normal <code>python</code>. On <strong>macOS</strong> it must be run with
+<code>mjpython</code>, a launcher installed with the <code>mujoco</code> package (<code>mjpython my_script.py</code>);
+under plain <code>python</code> it raises <code>RuntimeError: `launch_passive` requires that the Python script be run
+under `mjpython` on macOS</code>. This is unchanged from MuJoCo 3.</p></div>
+
+<h2>sync(state_only=True)</h2>
+
+<p><code>sync()</code> copies the whole model and data. With <code>viewer.sync(state_only=True)</code> it copies only
+the <em>state</em> (time, <code>qpos</code>, <code>qvel</code>, actuator activations…) and recomputes positions with
+<code>mj_forward</code>. That is faster for big models, but it won't notice other changes, such as a geom colour you
+changed in <code>model.geom_rgba</code>. Use the default unless profiling tells you <code>sync</code> is a bottleneck.</p>
+
+<h2>Your own keyboard shortcuts with key_callback</h2>
+
+<p>In passive mode the viewer's own <kbd>Space</kbd> (pause) and <kbd>→</kbd> (step) keys do nothing: the viewer doesn't
+own the loop, so it cannot pause it. Your loop has to implement pausing. <code>launch_passive</code> accepts a
+<code>key_callback</code>: a function that the viewer calls with a key code every time a key is pressed.</p>
+
+<pre data-file="examples/ch04/passive_keys.py"><code class="language-python">"""Passive viewer with our own keys: Space = pause, Right arrow = step, Delete = reset."""
+import time
+from pathlib import Path
+
+import mujoco
+import mujoco.viewer
+
+XML_PATH = Path(__file__).parent / "demo_scene.xml"
+
+# GLFW key codes (letters/digits use their ASCII code, special keys are &gt;= 256).
+KEY_SPACE, KEY_DELETE, KEY_RIGHT = 32, 261, 262
+
+model = mujoco.MjModel.from_xml_path(str(XML_PATH))
+data = mujoco.MjData(model)
+
+paused = False
+step_once = False
+reset_requested = False
+
+
+def key_callback(keycode):
+    """Called by the viewer, on the viewer's thread, for every key press."""
+    global paused, step_once, reset_requested
+    if keycode == KEY_SPACE:
+        paused = not paused
+        print("paused" if paused else "running")
+    elif keycode == KEY_RIGHT and paused:
+        step_once = True
+    elif keycode == KEY_DELETE:
+        reset_requested = True   # only set a flag: the main loop does the work
+
+
+with mujoco.viewer.launch_passive(model, data, key_callback=key_callback,
+                                  show_left_ui=False, show_right_ui=False) as viewer:
+    while viewer.is_running():
+        if reset_requested:
+            mujoco.mj_resetData(model, data)
+            mujoco.mj_forward(model, data)
+            reset_requested = False
+        if not paused or step_once:
+            mujoco.mj_step(model, data)
+            step_once = False
+        viewer.sync()
+        time.sleep(model.opt.timestep)</code></pre>
+
+<p>Run it and press <kbd>Space</kbd> to freeze the ball mid-ramp, <kbd>→</kbd> to advance one step at a time, and
+<kbd>Delete</kbd> to put everything back. The terminal prints <code>paused</code> / <code>running</code> as you toggle.
+This version also hides both side panels with <code>show_left_ui=False, show_right_ui=False</code>, giving a clean
+picture (<kbd>Tab</kbd> and <kbd>Shift</kbd>+<kbd>Tab</kbd> still bring them back).</p>
+
+<p>Some details worth understanding:</p>
+<ul>
+<li>The <strong>key code</strong> is a GLFW key code (GLFW is the windowing library the viewer uses). For letters and
+digits it equals the character code of the upper-case character, so <code>chr(keycode) == "P"</code> works. Special
+keys have codes of 256 and above: <kbd>Delete</kbd> = 261, <kbd>→</kbd> = 262, <kbd>←</kbd> = 263, <kbd>↓</kbd> = 264,
+<kbd>↑</kbd> = 265. (The full list is in the
+<a href="https://www.glfw.org/docs/latest/group__keys.html">GLFW key reference</a>.)</li>
+<li><code>global paused</code> lets the function change the variable defined at the top of the script instead of
+creating a new local variable. Without it, <code>paused = not paused</code> raises an
+<code>UnboundLocalError</code>.</li>
+<li>The callback <strong>only sets flags</strong>; the main loop acts on them. That's deliberate — see the next
+section.</li>
+</ul>
+
+<div class="callout warning"><div class="callout-title">Warning</div><p>The viewer still handles its own shortcuts, and
+it reacts <em>as well as</em> calling your callback. Nearly every letter is already a visualization toggle
+(<kbd>R</kbd> = reflections, <kbd>P</kbd> = contact split, <kbd>C</kbd> = contact points…). If you bind
+<kbd>R</kbd> to "reset", every reset will also toggle reflections. Prefer <kbd>Space</kbd>, arrow keys,
+<kbd>Delete</kbd>/<kbd>Insert</kbd>/<kbd>Home</kbd>/<kbd>End</kbd>, or digits 6–9, which the viewer doesn't use.</p></div>
+
+<h2>Threads and viewer.lock()</h2>
+
+<p>Behind the scenes there are now two threads (two things running at the same time inside one program): <em>your</em>
+loop, and the <em>viewer's</em> thread, which draws frames and handles the mouse and keyboard. Both can touch the same
+<code>model</code> and <code>data</code>. If the viewer reads <code>data</code> while your code is halfway through
+changing it, it can draw a mixture of old and new values, or worse.</p>
+
+<p><code>viewer.lock()</code> prevents that. It is a context manager: while your code is inside
+<code>with viewer.lock():</code>, the viewer waits. The official docs ask you to hold the lock whenever you change the
+model, the data, or the viewer's <code>cam</code>/<code>opt</code>/<code>perturb</code> settings outside of the normal
+<code>mj_step</code>/<code>sync</code> rhythm. (<code>sync()</code>, <code>is_running()</code> and <code>close()</code>
+lock internally, so they need nothing extra.)</p>
+
+<pre data-file="examples/ch04/passive_lock.py"><code class="language-python">"""Change the model and data safely while the viewer may be reading them."""
+import time
+from pathlib import Path
+
+import mujoco
+import mujoco.viewer
+
+XML_PATH = Path(__file__).parent / "demo_scene.xml"
+
+model = mujoco.MjModel.from_xml_path(str(XML_PATH))
+data = mujoco.MjData(model)
+ball_geom = model.geom("ball")
+steps_between_kicks = round(2.0 / model.opt.timestep)   # every 2 s of sim time
+
+with mujoco.viewer.launch_passive(model, data) as viewer:
+    step = 0
+    while viewer.is_running() and data.time &lt; 7.0:
+        mujoco.mj_step(model, data)
+        step += 1
+
+        if step % steps_between_kicks == 0:
+            with viewer.lock():   # the viewer must not read while we write
+                is_orange = ball_geom.rgba[2] &lt; 0.5
+                ball_geom.rgba = [0.2, 0.2, 1, 1] if is_orange else [1, 0.5, 0, 1]
+                data.joint("ball_free").qvel[:3] = [-2.0, 0.0, 1.0]  # vx, vy, vz
+            print(f"t = {data.time:.3f} s: kicked the ball, rgba = {ball_geom.rgba}")
+
+        viewer.sync()
+        time.sleep(model.opt.timestep)</code></pre>
+
+<p>Every two seconds of simulated time the ball is recoloured and kicked back up the ramp. The terminal shows:</p>
+
+<pre class="output">t = 2.000 s: kicked the ball, rgba = [0.2 0.2 1.  1. ]
+t = 4.000 s: kicked the ball, rgba = [1.  0.5 0.  1. ]
+t = 6.000 s: kicked the ball, rgba = [0.2 0.2 1.  1. ]</pre>
+
+<p>Notice the step counter: <code>steps_between_kicks = round(2.0 / model.opt.timestep)</code> = 1000 steps. Testing
+<code>data.time % 2.0 == 0</code> would be the obvious idea, but after 2000 additions of 0.002,
+<code>data.time</code> is <code>3.999999999999781</code>, not 4.0 (floating-point rounding adds up), and the test
+silently fails. Counting steps is exact.</p>
+
+<div class="callout best-practice"><div class="callout-title">Best practice</div><p>Keep all changes to
+<code>model</code> and <code>data</code> in your main loop. Callbacks (keys, timers, ROS messages later on) should only
+record <em>what</em> to do — set a flag, store a target — and the loop applies it between steps, under
+<code>viewer.lock()</code> if needed. This one rule prevents a whole family of hard-to-reproduce threading
+bugs.</p></div>
+
+<div class="callout ros2"><div class="callout-title">Looking ahead to ROS 2</div><p>A ROS 2 bridge node (chapter 14)
+has exactly this structure: subscriber callbacks receive commands on their own schedule and store them; a timer-driven
+loop steps MuJoCo, applies the stored commands and publishes sensor data. Getting comfortable with the
+"callbacks set flags, the loop does the work" style now will make that chapter feel familiar.</p></div>
+
+<h2>What else is on the handle?</h2>
+
+<table>
+<tr><th>Attribute / method</th><th>Purpose</th><th>Lesson</th></tr>
+<tr><td><code>viewer.cam</code></td><td>The viewer's camera (an <code>MjvCamera</code>) — move it from code</td><td><a href="04-05-viewer-camera-code.html">4.5</a></td></tr>
+<tr><td><code>viewer.opt</code></td><td>Visualization switches (an <code>MjvOption</code>)</td><td><a href="04-09-vis-options-markers.html">4.9</a></td></tr>
+<tr><td><code>viewer.user_scn</code></td><td>A scene where you add your own markers</td><td><a href="04-09-vis-options-markers.html">4.9</a></td></tr>
+<tr><td><code>viewer.perturb</code></td><td>The current mouse perturbation (an <code>MjvPerturb</code>)</td><td>—</td></tr>
+<tr><td><code>viewer.set_texts(...)</code>, <code>set_figures</code>, <code>set_images</code></td><td>Overlay text, plots or images on the window</td><td>—</td></tr>
+<tr><td><code>viewer.close()</code></td><td>Close the window from code</td><td>—</td></tr>
+</table>
+
+<div class="callout mj4"><div class="callout-title">MuJoCo 4 note</div><p>The Python docs list the perturbation
+property as <code>pert</code>, but in the installed 4.1.0 source (<code>mujoco/viewer.py</code>) the handle's property is
+named <code>perturb</code>; <code>viewer.pert</code> raises <code>AttributeError</code>. When docs and code disagree,
+<code>dir(viewer)</code> tells you the truth.</p></div>
+
+<div class="callout advanced"><div class="callout-title">For advanced readers</div><p>A text overlay in the top-left
+corner, refreshed each frame, is one line: <code>viewer.set_texts((None, None, "time", f"{data.time:.2f}
+s"))</code>. The tuple is <code>(font, grid position, left column, right column)</code>; <code>None</code> picks the
+defaults (<code>mjFONTSCALE_150</code>, <code>mjGRID_TOPLEFT</code>). See the docstrings in
+<code>.venv\Lib\site-packages\mujoco\viewer.py</code>.</p></div>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div><p>Everything you'll do with drones has this
+shape: <code>while viewer.is_running(): read state → compute four rotor commands → write data.ctrl → mj_step →
+viewer.sync()</code>. A keyboard callback that changes a <em>target altitude</em> (<kbd>↑</kbd>/<kbd>↓</kbd>) instead of
+pausing makes a perfect first "remote control" — chapter 11 builds exactly that.</p></div>
+
+<div class="callout tip"><div class="callout-title">Going deeper</div>
+<p>Lesson <a href="17-02-custom-classic-viewer.html">17.2</a> builds a complete clean viewer on top of this one: hidden panels, a key map, a HUD, live plots and a picture-in-picture onboard camera.</p>
+</div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>This loop runs without errors and prints the right final
+position, but the window never changes. What's wrong?</p>
+<pre data-label="snippet"><code class="language-python">with mujoco.viewer.launch_passive(model, data) as viewer:
+    while viewer.is_running() and data.time &lt; 5:
+        mujoco.mj_step(model, data)
+        time.sleep(model.opt.timestep)</code></pre>
+<details class="solution"><summary>Show Solution</summary><p>There is no <code>viewer.sync()</code> in the loop. The
+viewer only learns about the new state when you call <code>sync()</code>, so it keeps showing the first
+frame.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>Why does <code>passive_keys.py</code> only set
+<code>reset_requested = True</code> in the callback instead of calling <code>mj_resetData</code> right there?</p>
+<details class="solution"><summary>Show Solution</summary><p>The callback runs on the viewer's thread, at an
+unpredictable moment — possibly while the main loop is in the middle of <code>mj_step</code>. Resetting
+<code>data</code> from another thread at that moment could corrupt the step. Setting a flag and letting the main loop
+reset between steps avoids the race.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>You bind <kbd>W</kbd> to "move the drone forward" in your
+key callback. What surprising side effect will you see?</p>
+<details class="solution"><summary>Show Solution</summary><p><kbd>W</kbd> is the viewer's wireframe toggle, so every
+press also switches wireframe rendering on or off. Pick keys the viewer doesn't use, such as the arrow
+keys.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

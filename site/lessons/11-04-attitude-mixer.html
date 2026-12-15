@@ -1,0 +1,554 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="11.4">
+<article class="lesson">
+
+<p>Altitude control told the rotors how hard to push <em>together</em>. Now we take the drone off the rail and tell
+them how hard to push <em>relative to each other</em>, to control roll, pitch and yaw. This lesson builds the two
+pieces at the heart of every multirotor flight controller: the <strong>mixer</strong>, which converts "total thrust
+plus three torques" into four motor commands, and the cascaded <strong>attitude controller</strong>, which decides
+which torques to ask for. At the end you will fly the drone yourself with the keyboard.</p>
+
+<h2>From four thrusts to a wrench</h2>
+
+<p>Let f₁…f₄ be the four rotor thrusts. Together they produce a total thrust T along body z and a torque τ about the
+centre of mass (force plus torque together is called a <em>wrench</em>). For rotor i at (xᵢ, yᵢ) relative to the
+centre of mass, with reaction coefficient sᵢ·k (sᵢ = −1 for CCW, +1 for CW):</p>
+
+<pre data-label="the allocation equations"><code class="language-python">T     = f1 + f2 + f3 + f4
+tau_x = sum(y_i * f_i)          # roll:  push on the left (+y) side rolls right-side-down
+tau_y = sum(-x_i * f_i)         # pitch: push at the front (+x) pitches nose-up (negative)
+tau_z = sum(s_i * k * f_i)      # yaw:   from the reaction torques only</code></pre>
+
+<p>These are four linear equations, so they fit in one 4×4 matrix A: <code>[T, τx, τy, τz] = A @ f</code>. The
+signs come straight from the cross product r × F of lesson <a href="11-01-quadrotor-modelling.html">11.1</a>. Rather
+than typing A by hand (and getting a sign wrong), we let the model tell us: each actuator knows its site, and each site
+knows its position and orientation.</p>
+
+<pre data-label="examples/ch11/quadlib.py (excerpt)"><code class="language-python">def allocation_matrix(model, body=&quot;quad&quot;):
+    &quot;&quot;&quot;4 x nu matrix A so that  [T, tau_x, tau_y, tau_z] = A @ thrusts.
+
+    T is the total thrust along body z, tau the torque about the centre of
+    mass in the body frame. Built from the actuator sites and gears, so it
+    works for any rotor layout (our quad, the Skydio X2, a hexacopter...).
+    &quot;&quot;&quot;
+    b = model.body(body).id
+    A = np.zeros((4, model.nu))
+    for i in range(model.nu):
+        site = model.actuator_trnid[i, 0]
+        R = np.zeros(9)
+        mujoco.mju_quat2Mat(R, model.site_quat[site])   # site frame -&gt; body frame
+        R = R.reshape(3, 3)
+        gear = model.actuator_gear[i]
+        force = R @ gear[:3]                              # per unit ctrl
+        arm = model.site_pos[site] - model.body_ipos[b]   # from centre of mass
+        torque = np.cross(arm, force) + R @ gear[3:]
+        A[:, i] = [force[2], *torque]
+    return A</code></pre>
+
+<p>For each actuator, the force per unit ctrl is the site rotation times <code>gear[:3]</code>, and the torque is
+lever arm × force plus the rotated <code>gear[3:]</code>. The lever arm is measured from the centre of mass
+(<code>body_ipos</code>), not from the body origin, because torques about the centre of mass are what rotate a free body.
+Because this function only reads the model, it works unchanged for the Skydio X2 in lesson
+<a href="11-06-menagerie-drones.html">11.6</a>. Let's look at our drone's A and its inverse:</p>
+
+<pre data-file="examples/ch11/mixer_check.py"><code class="language-python">&quot;&quot;&quot;The mixer: allocation matrix A (thrusts -&gt; wrench) and its inverse.&quot;&quot;&quot;
+import numpy as np
+
+import quadlib as ql
+
+model, data = ql.load_quadrotor()
+A = ql.allocation_matrix(model)
+np.set_printoptions(precision=3, suppress=True)
+print(&quot;A  (rows: T, tau_x, tau_y, tau_z; columns: motor 1..4)&quot;)
+print(A)
+A_inv = np.linalg.inv(A)
+print(&quot;A^-1  (rows: motor 1..4)&quot;)
+print(A_inv)
+
+hover = ql.hover_thrust(model)
+weight = 4 * hover
+for name, wrench in [(&quot;hover&quot;, [weight, 0, 0, 0]),
+                     (&quot;+0.1 Nm roll&quot;, [weight, 0.1, 0, 0]),
+                     (&quot;+0.1 Nm pitch&quot;, [weight, 0, 0.1, 0]),
+                     (&quot;+0.05 Nm yaw&quot;, [weight, 0, 0, 0.05])]:
+    print(f&quot;{name:14s} -&gt; motor thrusts {A_inv @ wrench} N&quot;)</code></pre>
+<pre class="output">A  (rows: T, tau_x, tau_y, tau_z; columns: motor 1..4)
+[[ 1.     1.     1.     1.   ]
+ [-0.13   0.13   0.13  -0.13 ]
+ [-0.13  -0.13   0.13   0.13 ]
+ [-0.016  0.016 -0.016  0.016]]
+A^-1  (rows: motor 1..4)
+[[  0.25   -1.923  -1.923 -15.625]
+ [  0.25    1.923  -1.923  15.625]
+ [  0.25    1.923   1.923 -15.625]
+ [  0.25   -1.923   1.923  15.625]]
+hover          -&gt; motor thrusts [2.242 2.242 2.242 2.242] N
++0.1 Nm roll   -&gt; motor thrusts [2.049 2.434 2.434 2.049] N
++0.1 Nm pitch  -&gt; motor thrusts [2.049 2.049 2.434 2.434] N
++0.05 Nm yaw   -&gt; motor thrusts [1.46  3.023 1.46  3.023] N</pre>
+
+<p>The inverse A⁻¹ is the <strong>mixer</strong>: give it the wrench you want, and it returns the four thrusts. Read its
+columns: every motor gets a quarter of the total thrust; a positive roll torque speeds up the left motors (2, 3) and
+slows the right ones (1, 4); a positive pitch torque (nose down) speeds up the rear motors (3, 4); a positive yaw torque
+speeds up the CW motors (2, 4). Notice how expensive yaw is: 0.05 Nm of yaw needs ±0.78 N per motor, while 0.1 Nm of
+roll needs only ±0.19 N, because the reaction coefficient k = 0.016 m is much smaller than the 0.13 m lever arm.
+Yaw authority is always the weakest on a quadrotor.</p>
+
+<h2>Measuring attitude error: don't subtract Euler angles</h2>
+
+<p>The controller's first job is to compute how far the current attitude (quaternion q, lesson
+<a href="01-06-rotations.html">1.6</a>) is from the desired one, q_des. The tempting answer is to convert both to
+roll/pitch/yaw and subtract. That works for small angles, and fails in a way you will definitely meet: angles wrap
+around at ±180°.</p>
+
+<p>The right way uses the quaternion that rotates q into q_des, expressed in the body frame:</p>
+<pre data-label="quaternion attitude error"><code class="language-python">q_err = conj(q) * q_des          # rotation from current to desired, in body axes
+if q_err.w &lt; 0: q_err = -q_err   # q and -q are the same rotation: take the short way
+error = 2 * q_err.xyz            # small angles: rotation vector = axis * angle
+# exact version (what MuJoCo's mju_subQuat returns): axis * angle of q_err</code></pre>
+
+<p>MuJoCo has this built in: <code>mju_subQuat(res, qa, qb)</code> returns the rotation vector <code>res</code> such
+that qb rotated by res equals qa. So our helper is one line:</p>
+
+<pre data-label="examples/ch11/quadlib.py (excerpt)"><code class="language-python">def attitude_error(quat, quat_des):
+    &quot;&quot;&quot;Rotation vector (axis * angle, body frame) that turns quat into quat_des.&quot;&quot;&quot;
+    err = np.zeros(3)
+    mujoco.mju_subQuat(err, quat_des, quat)   # quat * exp(err) = quat_des
+    return err</code></pre>
+
+<p>Here is the difference in practice. The drone faces +170° and is told to face −170°. Those headings are only 20°
+apart:</p>
+
+<pre data-file="examples/ch11/yaw_wrap.py"><code class="language-python">&quot;&quot;&quot;The classic Euler-angle bug: turning from yaw +170 deg to -170 deg.&quot;&quot;&quot;
+import matplotlib.pyplot as plt
+import mujoco
+import numpy as np
+
+import plotstyle
+import quadlib as ql
+
+
+def fly(use_quaternion_error):
+    model, data = ql.load_quadrotor()
+    data.qpos[3:7] = ql.quat_from_euler(0, 0, np.radians(170))   # start facing +170 deg
+    mujoco.mj_forward(model, data)                                 # update the sensors
+    mass = ql.total_mass(model)
+    mixer = ql.Mixer(ql.allocation_matrix(model), 0.0, 6.0)
+    att = ql.AttitudeController(ql.body_inertia(model))
+    ref_euler = np.radians([0.0, 0.0, -170.0])                    # turn to -170 deg
+    quat_des = ql.quat_from_euler(*ref_euler)
+    yaw_log = []
+    while data.time &lt; 4.0:
+        s = ql.read_state(data)
+        if use_quaternion_error:
+            torque = att.torque(s[&quot;quat&quot;], s[&quot;omega&quot;], quat_des, 0.004)
+        else:  # naive: subtract Euler angles
+            angle_err = ref_euler - ql.euler_from_quat(s[&quot;quat&quot;])
+            torque = att.torque_from_error(angle_err, s[&quot;omega&quot;], 0.004)
+        data.ctrl[:] = mixer.mix(mass * ql.G, torque)
+        mujoco.mj_step(model, data, 2)
+        yaw_log.append((data.time, ql.yaw_from_quat(s[&quot;quat&quot;])))
+    log = np.array(yaw_log)
+    log[:, 1] = np.degrees(np.unwrap(log[:, 1]))   # no jumps at +-180 for plotting
+    return log
+
+
+plotstyle.use()
+fig, ax = plt.subplots(figsize=(8, 3.4))
+for use_q, label in [(False, &quot;naive Euler difference&quot;), (True, &quot;quaternion error&quot;)]:
+    log = fly(use_q)
+    ax.plot(log[:, 0], log[:, 1], label=label)
+    print(f&quot;{label:23s}: turned through {abs(log[-1, 1] - log[0, 1]):5.1f} deg&quot;)
+ax.axhline(190, ls=&quot;--&quot;, color=plotstyle.REF, lw=1.2, label=&quot;-170 deg (= +190 deg)&quot;)
+ax.axhline(-170, ls=&quot;:&quot;, color=plotstyle.REF, lw=1.2)
+ax.set_xlabel(&quot;time [s]&quot;)
+ax.set_ylabel(&quot;yaw, unwrapped [deg]&quot;)
+ax.legend()
+fig.savefig(plotstyle.IMG / &quot;yaw_wrap.png&quot;)</code></pre>
+<pre class="output">naive Euler difference : turned through 339.8 deg
+quaternion error       : turned through  20.0 deg</pre>
+
+<figure><img src="../img/ch11/yaw_wrap.png" alt="Unwrapped yaw versus time. The quaternion error turns 20 degrees to plus 190 within half a second; the naive Euler difference turns 340 degrees the long way round, taking 3 seconds." width="640">
+<figcaption>Subtracting Euler angles sends the drone 340° the long way round. The quaternion error takes the 20° short
+way.</figcaption></figure>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p>Subtracting yaw angles is the most common attitude-control bug. If you ever must work with angles, wrap the
+difference into [−π, π): <code>err = (err + np.pi) % (2*np.pi) - np.pi</code>. Better: keep attitudes as quaternions
+or rotation matrices and only convert to Euler angles for plotting, as we do.</p></div>
+
+<h2>The cascaded attitude controller</h2>
+
+<p>We could feed the attitude error into a PD controller that outputs torque. Real flight controllers instead use a
+<em>cascade</em> of two loops (see the attitude and rate blocks of the
+<a href="https://docs.px4.io/main/en/flight_stack/controller_diagrams.html">PX4 controller diagrams</a>):</p>
+<ol>
+<li><strong>Outer loop (angle, P)</strong>: angle error → desired body rates ω_des = K_angle · error, clamped to a
+maximum rate.</li>
+<li><strong>Inner loop (rate, PI)</strong>: rate error ω_des − ω (from the gyro) → desired angular acceleration
+α = K_rate·(ω_des − ω) + K_i·∫(ω_des − ω).</li>
+<li><strong>Torque</strong>: τ = J·α + ω × (J·ω), where J is the inertia matrix. The second term cancels the
+gyroscopic coupling between axes.</li>
+</ol>
+
+<p>Why two loops? The inner loop only needs the gyro, which is the fastest and cleanest sensor on a drone; it makes the
+drone "stiff" against disturbances. The outer loop then only has to steer an already-well-behaved rate loop. It also
+gives you a natural place to limit rotation speed, and a natural "acro mode" for free: skip the outer loop and let the
+pilot command rates directly. Writing the gains in terms of angular acceleration (then multiplying by J) means the same
+gains work for drones of different sizes.</p>
+
+<pre data-label="examples/ch11/quadlib.py (excerpt)"><code class="language-python">def body_inertia(model, body=&quot;quad&quot;):
+    &quot;&quot;&quot;3x3 inertia tensor about the centre of mass, in the body frame.&quot;&quot;&quot;
+    b = model.body(body).id
+    R = np.zeros(9)
+    mujoco.mju_quat2Mat(R, model.body_iquat[b])
+    R = R.reshape(3, 3)
+    return R @ np.diag(model.body_inertia[b]) @ R.T
+
+
+class AttitudeController:
+    &quot;&quot;&quot;Cascaded attitude control: angle error -&gt; desired body rates -&gt; torque.&quot;&quot;&quot;
+
+    def __init__(self, inertia, kp_angle=(8.0, 8.0, 4.0), kp_rate=(20.0, 20.0, 10.0),
+                 ki_rate=(5.0, 5.0, 2.0), max_rate=(4.0, 4.0, 2.0)):
+        self.J = inertia
+        self.kp_angle = np.array(kp_angle)   # [1/s]
+        self.kp_rate = np.array(kp_rate)     # [1/s]
+        self.ki_rate = np.array(ki_rate)     # [1/s^2]
+        self.max_rate = np.array(max_rate)   # [rad/s]
+        self.rate_integral = np.zeros(3)
+
+    def torque(self, quat, omega, quat_des, dt):
+        return self.torque_from_error(attitude_error(quat, quat_des), omega, dt)
+
+    def torque_from_error(self, angle_error, omega, dt):
+        # outer loop (P): angle error -&gt; desired angular velocity
+        omega_des = self.kp_angle * angle_error
+        omega_des = np.clip(omega_des, -self.max_rate, self.max_rate)
+        # inner loop (PI): rate error -&gt; desired angular acceleration
+        rate_err = omega_des - omega
+        self.rate_integral = np.clip(self.rate_integral + rate_err * dt, -0.5, 0.5)
+        alpha = self.kp_rate * rate_err + self.ki_rate * self.rate_integral
+        # torque = J * alpha, plus the gyroscopic term omega x (J omega)
+        return self.J @ alpha + np.cross(omega, self.J @ omega)</code></pre>
+
+<p>The gains follow the rule of thumb from lesson <a href="11-03-hover.html">11.3</a>: the rate loop's bandwidth
+(about 20 rad/s for roll and pitch) is well below 1/τ_motor = 50 rad/s, and the angle loop (8 rad/s) is about 2.5 times
+slower than the rate loop. Yaw gets softer gains because, as we saw, yaw authority is small.</p>
+
+<h2>Attitude step responses</h2>
+
+<p>Now everything together: the attitude controller, the mixer, and an altitude PD with gravity feed-forward and tilt
+compensation (<code>T = m(g + a) / cos θ</code>, where cos θ is the z component of the body z axis,
+<code>R[2, 2]</code>). We command a roll step, a pitch step and a 90° turn:</p>
+
+<pre data-file="examples/ch11/attitude_step.py"><code class="language-python">&quot;&quot;&quot;Attitude step responses: cascaded angle -&gt; rate control plus the mixer.&quot;&quot;&quot;
+import matplotlib.pyplot as plt
+import mujoco
+import numpy as np
+
+import plotstyle
+import quadlib as ql
+
+model, data = ql.load_quadrotor()
+mass = ql.total_mass(model)
+mixer = ql.Mixer(ql.allocation_matrix(model), f_min=0.0, f_max=6.0)
+attitude = ql.AttitudeController(ql.body_inertia(model))
+altitude = ql.PID(kp=16, ki=4, kd=8)
+dt_ctrl = 0.004                                   # 250 Hz control loop
+n_sub = round(dt_ctrl / model.opt.timestep)
+
+
+def reference(t):
+    &quot;&quot;&quot;Desired roll, pitch, yaw [deg] as a function of time.&quot;&quot;&quot;
+    roll = 20 if 0.5 &lt;= t &lt; 2.0 else 0
+    pitch = -15 if 2.5 &lt;= t &lt; 4.0 else 0
+    yaw = 90 if t &gt;= 4.5 else 0
+    return np.array([roll, pitch, yaw], dtype=float)
+
+
+log = []
+while data.time &lt; 6.5:
+    s = ql.read_state(data)
+    ref = reference(data.time)
+    quat_des = ql.quat_from_euler(*np.radians(ref))
+    # altitude hold; divide by cos(tilt) so tilting does not make us sink
+    R = data.xmat[model.body(&quot;quad&quot;).id].reshape(3, 3)
+    acc_z = altitude.update(1.0 - s[&quot;pos&quot;][2], -s[&quot;vel&quot;][2], dt_ctrl)
+    thrust = mass * (ql.G + acc_z) / max(R[2, 2], 0.5)
+    torque = attitude.torque(s[&quot;quat&quot;], s[&quot;omega&quot;], quat_des, dt_ctrl)
+    data.ctrl[:] = mixer.mix(thrust, torque)
+    mujoco.mj_step(model, data, n_sub)
+    log.append([data.time, *ref, *np.degrees(ql.euler_from_quat(s[&quot;quat&quot;])), s[&quot;pos&quot;][2]])
+
+log = np.array(log)
+print(f&quot;final z = {log[-1, 7]:.3f} m, min z = {log[:, 7].min():.3f} m&quot;)
+for i, name in enumerate([&quot;roll&quot;, &quot;pitch&quot;, &quot;yaw&quot;]):
+    print(f&quot;{name:5s}: max {log[:, 4 + i].max():6.1f} deg, min {log[:, 4 + i].min():6.1f} deg&quot;)
+
+plotstyle.use()
+fig, axes = plt.subplots(3, 1, figsize=(8, 6), sharex=True)
+for i, (ax, name) in enumerate(zip(axes, [&quot;roll&quot;, &quot;pitch&quot;, &quot;yaw&quot;])):
+    ax.plot(log[:, 0], log[:, 1 + i], &quot;--&quot;, color=plotstyle.REF, lw=1.2, label=&quot;reference&quot;)
+    ax.plot(log[:, 0], log[:, 4 + i], color=plotstyle.COLORS[i], label=&quot;measured&quot;)
+    ax.set_ylabel(f&quot;{name} [deg]&quot;)
+axes[0].legend(loc=&quot;upper right&quot;)
+axes[-1].set_xlabel(&quot;time [s]&quot;)
+fig.savefig(plotstyle.IMG / &quot;attitude_step.png&quot;)</code></pre>
+<pre class="output">final z = 1.000 m, min z = 0.999 m
+roll : max   20.1 deg, min   -0.1 deg
+pitch: max    0.1 deg, min  -15.1 deg
+yaw  : max   90.5 deg, min   -0.0 deg</pre>
+
+<figure><img src="../img/ch11/attitude_step.png" alt="Three stacked plots of roll, pitch and yaw versus time with dashed reference steps; roll and pitch follow 20 and minus 15 degree steps in about 0.2 seconds without overshoot, yaw ramps to 90 degrees in about one second." width="640">
+<figcaption>Roll and pitch reach their targets in about 0.2 s with no visible overshoot. Yaw ramps at the 2 rad/s rate
+limit of the outer loop, then settles.</figcaption></figure>
+
+<p>The height stays within a millimetre of 1 m even while tilted 20°, thanks to the tilt compensation. (The drone does
+drift sideways while tilted, of course; it has no position control yet.)</p>
+
+<h2>When motors saturate: priorities in the mixer</h2>
+
+<p>A mixer that only computes A⁻¹ @ wrench will sometimes ask for negative thrust or more than 6 N. If you then clip
+each motor independently, the wrench you actually get is no longer the one you asked for: some unpredictable mix of
+less thrust, wrong roll and wrong yaw. Flight controllers therefore desaturate with <em>priorities</em>:</p>
+<ol>
+<li><strong>Roll and pitch first</strong>: they keep the drone upright. If even they don't fit in the motor range,
+scale them down.</li>
+<li><strong>Then total thrust</strong>: shift all motors up or down together (along the "pure thrust" direction) so
+the roll/pitch differential fits. You may climb or sink a little, but you stay upright.</li>
+<li><strong>Yaw last</strong>: add as much of the yaw command as still fits. Losing some yaw for a moment is harmless.</li>
+</ol>
+
+<pre data-label="examples/ch11/quadlib.py (excerpt)"><code class="language-python">class Mixer:
+    &quot;&quot;&quot;Turns [T, tau] into rotor thrusts, respecting 0 &lt;= f &lt;= f_max.
+
+    Priority when motors saturate: roll/pitch first, then total thrust,
+    and yaw gets whatever authority is left (like PX4&#x27;s mixer).
+    &quot;&quot;&quot;
+
+    def __init__(self, A, f_min, f_max):
+        self.A_inv = np.linalg.inv(A)
+        self.f_min, self.f_max = f_min, f_max
+
+    def mix(self, thrust, torque):
+        f_T = self.A_inv @ [thrust, 0, 0, 0]
+        f_rp = self.A_inv @ [0, torque[0], torque[1], 0]
+        f_yaw = self.A_inv @ [0, 0, 0, torque[2]]
+        u = self.A_inv @ [1, 0, 0, 0]          # &quot;one newton of pure thrust&quot;
+        span = self.f_max - self.f_min
+        # 1) roll/pitch alone needs more spread than the motors have -&gt; scale it
+        if np.ptp(f_rp) &gt; span:
+            f_rp *= span / np.ptp(f_rp)
+        # 2) shift the collective thrust up/down so roll/pitch fits
+        f = f_T + f_rp
+        c_lo = np.max((self.f_min - f) / u)
+        c_hi = np.min((self.f_max - f) / u)
+        f = f + u * np.clip(0.0, c_lo, c_hi)
+        # 3) add as much of the yaw command as still fits (0..100 %)
+        scale = 1.0
+        for fi, yi in zip(f, f_yaw):
+            if fi + yi &gt; self.f_max:
+                scale = min(scale, (self.f_max - fi) / yi)
+            elif fi + yi &lt; self.f_min:
+                scale = min(scale, (self.f_min - fi) / yi)
+        f = f + max(scale, 0.0) * f_yaw
+        return np.clip(f, self.f_min, self.f_max)</code></pre>
+
+<p>To see the difference we provoke saturation: an aggressive 175° turn, plus a 25° roll command 0.2 s later while the
+turn is still in progress. The yaw demand alone asks for more than ±2.24 N of differential thrust, which would drive
+motors 1 and 3 below zero:</p>
+
+<pre data-file="examples/ch11/mixer_saturation.py"><code class="language-python">&quot;&quot;&quot;Motor saturation: plain clipping vs a priority mixer (yaw is sacrificed first).&quot;&quot;&quot;
+import matplotlib.pyplot as plt
+import mujoco
+import numpy as np
+
+import plotstyle
+import quadlib as ql
+
+
+def fly(priority):
+    model, data = ql.load_quadrotor()
+    mass = ql.total_mass(model)
+    A = ql.allocation_matrix(model)
+    mixer = ql.Mixer(A, 0.0, 6.0)
+    # an aggressive yaw tuning so that the motors saturate
+    att = ql.AttitudeController(ql.body_inertia(model), max_rate=(4, 4, 6))
+    alt = ql.PID(kp=16, ki=4, kd=8)
+    log = []
+    while data.time &lt; 3.0:
+        s = ql.read_state(data)
+        # t = 0.5 s: turn around (yaw 175 deg); t = 0.7 s: also roll 25 deg
+        ref = np.radians([25 if data.time &gt;= 0.7 else 0, 0, 175 if data.time &gt;= 0.5 else 0])
+        R = data.xmat[model.body(&quot;quad&quot;).id].reshape(3, 3)
+        thrust = mass * (ql.G + alt.update(1 - s[&quot;pos&quot;][2], -s[&quot;vel&quot;][2], 0.004)) / max(R[2, 2], 0.5)
+        torque = att.torque(s[&quot;quat&quot;], s[&quot;omega&quot;], ql.quat_from_euler(*ref), 0.004)
+        if priority:
+            f = mixer.mix(thrust, torque)
+        else:  # naive: invert, then clip each motor independently
+            f = np.clip(np.linalg.inv(A) @ [thrust, *torque], 0.0, 6.0)
+        data.ctrl[:] = f
+        mujoco.mj_step(model, data, 2)
+        log.append([data.time, *np.degrees(ql.euler_from_quat(s[&quot;quat&quot;])), s[&quot;pos&quot;][2]])
+    return np.array(log)
+
+
+plotstyle.use()
+fig, axes = plt.subplots(1, 3, figsize=(10.5, 3.3))
+for priority, label in [(False, &quot;naive clipping&quot;), (True, &quot;priority mixer&quot;)]:
+    log = fly(priority)
+    axes[0].plot(log[:, 0], log[:, 1], label=label)
+    axes[1].plot(log[:, 0], np.degrees(np.unwrap(np.radians(log[:, 3]))), label=label)
+    axes[2].plot(log[:, 0], log[:, 4], label=label)
+    after = log[log[:, 0] &gt; 0.7]          # after the roll command
+    print(f&quot;{label:15s}: lowest roll after command {after[:, 1].min():5.1f} deg,&quot;
+          f&quot; height {log[:, 4].min():.3f}..{log[:, 4].max():.3f} m&quot;)
+for ax, title, ref in zip(axes, [&quot;roll [deg]&quot;, &quot;yaw [deg]&quot;, &quot;height [m]&quot;], [25, 175, 1.0]):
+    ax.axhline(ref, ls=&quot;--&quot;, color=plotstyle.REF, lw=1.2)
+    ax.set_title(title)
+    ax.set_xlabel(&quot;time [s]&quot;)
+axes[0].legend()
+fig.savefig(plotstyle.IMG / &quot;mixer_saturation.png&quot;)</code></pre>
+<pre class="output">naive clipping : lowest roll after command  -6.4 deg, height 0.982..1.136 m
+priority mixer : lowest roll after command  -0.0 deg, height 0.995..1.000 m</pre>
+
+<figure><img src="../img/ch11/mixer_saturation.png" alt="Three panels: roll, yaw and height versus time for naive clipping and the priority mixer. With clipping, roll first goes the wrong way to minus 6 degrees and the drone climbs 14 cm. With the priority mixer roll responds immediately and height stays within 5 mm. Yaw is almost identical." width="640">
+<figcaption>Naive clipping: roll first goes the wrong way and the drone jumps 14 cm upwards. Priority mixer: roll and
+height behave, and the turn is barely slower.</figcaption></figure>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div>
+<p>When the motors cannot deliver everything, decide <em>what to give up</em>. Staying upright matters more than
+holding altitude, which matters more than heading. PX4's mixer makes the same choice by default (it can optionally
+raise thrust to keep full attitude authority, called "airmode").</p></div>
+
+<h2>Fly it yourself</h2>
+
+<p>Time to fly. The program below runs the controller in real time inside a passive viewer (lesson
+<a href="04-02-passive-viewer.html">4.2</a>) and reads the keyboard through <code>launch_passive</code>'s
+<code>key_callback</code>: a function the viewer calls with a key code every time you press a key. Each key press nudges
+a "stick" setpoint: arrows tilt the drone by 5° steps (angle mode), Home/End turn it, Page Up/Down change the altitude
+setpoint, Space levels it.</p>
+
+<pre data-file="examples/ch11/manual_flight.py"><code class="language-python">&quot;&quot;&quot;Fly the quadrotor yourself: keyboard &#x27;sticks&#x27; -&gt; attitude controller -&gt; mixer.
+
+Keys (click the viewer window first):
+  Up / Down arrows      pitch nose down / up  (fly forward / backward)
+  Left / Right arrows   roll left / right
+  Home / End            turn (yaw) left / right by 15 degrees
+  Page Up / Page Down   climb / descend 0.25 m
+  Space                 level out (roll = pitch = 0)
+&quot;&quot;&quot;
+import time
+
+import mujoco
+import mujoco.viewer
+import numpy as np
+
+import quadlib as ql
+
+# GLFW key codes (the numbers the viewer passes to key_callback)
+KEY_SPACE, KEY_RIGHT, KEY_LEFT, KEY_DOWN, KEY_UP = 32, 262, 263, 264, 265
+KEY_PAGE_UP, KEY_PAGE_DOWN, KEY_HOME, KEY_END = 266, 267, 268, 269
+
+sticks = {&quot;roll&quot;: 0.0, &quot;pitch&quot;: 0.0, &quot;yaw&quot;: 0.0, &quot;z&quot;: 1.0}   # degrees / metres
+
+
+def key_callback(keycode):
+    if keycode == KEY_UP:
+        sticks[&quot;pitch&quot;] = min(sticks[&quot;pitch&quot;] + 5, 30)
+    elif keycode == KEY_DOWN:
+        sticks[&quot;pitch&quot;] = max(sticks[&quot;pitch&quot;] - 5, -30)
+    elif keycode == KEY_LEFT:
+        sticks[&quot;roll&quot;] = max(sticks[&quot;roll&quot;] - 5, -30)
+    elif keycode == KEY_RIGHT:
+        sticks[&quot;roll&quot;] = min(sticks[&quot;roll&quot;] + 5, 30)
+    elif keycode == KEY_HOME:
+        sticks[&quot;yaw&quot;] += 15
+    elif keycode == KEY_END:
+        sticks[&quot;yaw&quot;] -= 15
+    elif keycode == KEY_PAGE_UP:
+        sticks[&quot;z&quot;] += 0.25
+    elif keycode == KEY_PAGE_DOWN:
+        sticks[&quot;z&quot;] = max(sticks[&quot;z&quot;] - 0.25, 0.2)
+    elif keycode == KEY_SPACE:
+        sticks[&quot;roll&quot;] = sticks[&quot;pitch&quot;] = 0.0
+    print(&quot;sticks:&quot;, sticks)
+
+
+model, data = ql.load_quadrotor()
+mass = ql.total_mass(model)
+mixer = ql.Mixer(ql.allocation_matrix(model), 0.0, 6.0)
+attitude = ql.AttitudeController(ql.body_inertia(model))
+altitude = ql.PID(kp=16, ki=4, kd=8)
+dt_ctrl = 0.004
+n_sub = round(dt_ctrl / model.opt.timestep)
+quad_id = model.body(&quot;quad&quot;).id
+
+print(__doc__)
+with mujoco.viewer.launch_passive(model, data, key_callback=key_callback) as viewer:
+    viewer.cam.type = mujoco.mjtCamera.mjCAMERA_TRACKING   # follow the drone
+    viewer.cam.trackbodyid = quad_id
+    viewer.cam.distance = 3.0
+    while viewer.is_running():
+        tic = time.time()
+        s = ql.read_state(data)
+        quat_des = ql.quat_from_euler(*np.radians([sticks[&quot;roll&quot;], sticks[&quot;pitch&quot;], sticks[&quot;yaw&quot;]]))
+        R = data.xmat[quad_id].reshape(3, 3)
+        acc_z = altitude.update(sticks[&quot;z&quot;] - s[&quot;pos&quot;][2], -s[&quot;vel&quot;][2], dt_ctrl)
+        thrust = mass * (ql.G + acc_z) / max(R[2, 2], 0.5)
+        torque = attitude.torque(s[&quot;quat&quot;], s[&quot;omega&quot;], quat_des, dt_ctrl)
+        data.ctrl[:] = mixer.mix(thrust, torque)
+        mujoco.mj_step(model, data, n_sub)
+        viewer.sync()
+        time.sleep(max(0.0, dt_ctrl - (time.time() - tic)))   # run in real time</code></pre>
+
+<p>Run it from the project root with <code>.venv\Scripts\python.exe examples\ch11\manual_flight.py</code>, click into
+the viewer window, and press the up arrow twice. The drone tilts 10° nose-down and accelerates forward while the
+camera follows it. Press Space: it levels out... and keeps gliding forward at the speed it had. There is no air drag
+in this model and no position control, so nothing slows it down: to stop, you have to tilt backwards, exactly like a
+real drone in "acro" or "angle" mode. That is what makes manual flying hard, and why the next lesson adds a position
+controller.</p>
+
+<div class="callout note"><div class="callout-title">Note</div>
+<p>Key codes are GLFW's (265 = up arrow, 32 = space, ...). The keys were chosen so they don't clash with the viewer's
+own shortcuts: in the passive viewer, MuJoCo does not use the arrow keys, Home/End, Page Down or Space (Page Up selects
+a parent body, which is harmless). Most letter keys toggle visualisation options (for example C shows contact points),
+so avoid them for flight controls. The callback runs on the viewer's thread; it only changes a few numbers in a
+dictionary that the main loop reads, which is safe.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>Using A⁻¹ from <code>mixer_check.py</code>, what are the
+four motor thrusts for hover thrust plus a pitch torque of −0.1 Nm (nose up)?</p>
+<details class="solution"><summary>Show Solution</summary><p>Pitch column of A⁻¹ is (−1.923, −1.923, 1.923, 1.923).
+For −0.1 Nm: (+0.192, +0.192, −0.192, −0.192). Added to 2.242 N: (2.434, 2.434, 2.049, 2.049) N. The front motors
+push harder, lifting the nose.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>The rate loop uses the gyro, the angle loop uses the
+attitude quaternion. Why does it make sense for the rate loop to be the faster, stiffer one?</p>
+<details class="solution"><summary>Show Solution</summary><p>The gyro measures angular velocity directly, with little
+delay and noise, at a high rate. Disturbances (gusts, motor differences) first show up as rotation rates, so a stiff
+rate loop rejects them before they become large angle errors. The attitude estimate comes from a filter (lesson
+11.7) and is slower and noisier, so the angle loop should be gentler.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>A student writes <code>torque = J @ alpha</code> and
+leaves out <code>np.cross(omega, J @ omega)</code>. When does this matter?</p>
+<details class="solution"><summary>Show Solution</summary><p>The gyroscopic term is proportional to the product of
+angular velocities about different axes. It is negligible near hover and in slow manoeuvres, but matters during fast
+combined rotations (e.g. a flip while yawing), and for bodies whose principal inertias differ a lot. The integral term
+would partly compensate, but feed-forwarding it is cheap and exact.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

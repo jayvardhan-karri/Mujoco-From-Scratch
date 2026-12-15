@@ -1,0 +1,345 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="3.4">
+<article class="lesson">
+
+<p>In the last lesson we found the free joint's numbers with <code>j = 3</code> and
+<code>model.jnt_qposadr[j]</code>. That works, but the <code>3</code> is fragile: add one joint earlier in the XML and
+every id after it shifts by one, and your program silently reads the wrong joint. Names, on the other hand, are written
+by you and don't change when you edit other parts of the model. This lesson shows the convenient way to find things by
+name, the low-level way, what happens when you mistype a name, and how to keep name lookups out of the hot loop.</p>
+
+<h2>Named accessors</h2>
+
+<p>Both <code>model</code> and <code>data</code> have a method for each kind of object. Call it with a name and you get a
+small object that gives you that one item's slice of every relevant array:</p>
+
+<table>
+<tr><th>On model (constant properties)</th><th>On data (current state and results)</th></tr>
+<tr><td><code>model.body("name")</code></td><td><code>data.body("name")</code></td></tr>
+<tr><td><code>model.joint("name")</code></td><td><code>data.joint("name")</code></td></tr>
+<tr><td><code>model.geom("name")</code></td><td><code>data.geom("name")</code></td></tr>
+<tr><td><code>model.site("name")</code></td><td><code>data.site("name")</code></td></tr>
+<tr><td><code>model.actuator("name")</code></td><td><code>data.actuator("name")</code></td></tr>
+<tr><td><code>model.sensor("name")</code></td><td><code>data.sensor("name")</code></td></tr>
+<tr><td><code>model.key("name")</code>, <code>model.camera("name")</code>, <code>model.light("name")</code>, …</td>
+<td><code>data.camera("name")</code>, <code>data.light("name")</code>, …</td></tr>
+</table>
+
+<p>The attributes of the returned object are the array names without their prefix: <code>model.body_mass</code>
+becomes <code>model.body("lower").mass</code>, <code>model.jnt_qposadr</code> becomes
+<code>model.joint("elbow").qposadr</code>, <code>data.site_xpos</code> becomes <code>data.site("tip").xpos</code>. Every
+accessor also has <code>.id</code> (the integer index) and <code>.name</code>.</p>
+
+<p>To try them, the double pendulum has been given a few more names: a motor on the shoulder and two sensors. You don't
+need to understand actuators and sensors yet (that's chapter 5) — with <code>ctrl = 0</code> the motor does nothing —
+they're there so we have something to look up.</p>
+
+<pre data-file="examples/ch03/double_pendulum.xml"><code class="language-xml">&lt;mujoco model="double_pendulum"&gt;
+  &lt;!-- Two links connected by hinges. Both swing about the y axis. --&gt;
+  &lt;option timestep="0.001"&gt;
+    &lt;flag energy="enable"/&gt;
+  &lt;/option&gt;
+
+  &lt;asset&gt;
+    &lt;texture type="skybox" builtin="gradient" rgb1="0.55 0.7 0.9" rgb2="0.1 0.1 0.15" width="64" height="64"/&gt;
+  &lt;/asset&gt;
+
+  &lt;worldbody&gt;
+    &lt;light pos="0 -2 4" dir="0 0.4 -1"/&gt;
+    &lt;geom name="floor" type="plane" size="2 2 0.1" rgba="0.85 0.85 0.85 1"/&gt;
+    &lt;!-- The post is decoration only: contype/conaffinity="0" turns off its collisions (lesson 6.2). --&gt;
+    &lt;geom name="post" type="cylinder" fromto="0 0.1 0 0 0.1 1.6" size="0.03" rgba="0.4 0.4 0.4 1" contype="0" conaffinity="0"/&gt;
+
+    &lt;body name="upper" pos="0 0 1.6"&gt;
+      &lt;joint name="shoulder" type="hinge" axis="0 1 0"/&gt;
+      &lt;geom name="upper_rod" type="capsule" fromto="0 0 0 0 0 -0.5" size="0.03" mass="1" rgba="0.3 0.5 0.8 1"/&gt;
+      &lt;body name="lower" pos="0 0 -0.5"&gt;
+        &lt;joint name="elbow" type="hinge" axis="0 1 0"/&gt;
+        &lt;geom name="lower_rod" type="capsule" fromto="0 0 0 0 0 -0.5" size="0.03" mass="1" rgba="0.9 0.4 0.2 1"/&gt;
+        &lt;site name="tip" pos="0 0 -0.5" size="0.02"/&gt;
+      &lt;/body&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+
+  &lt;!-- A motor on the shoulder and two sensors. Chapter 5 explains these; with ctrl = 0 the motor does nothing. --&gt;
+  &lt;actuator&gt;
+    &lt;motor name="shoulder_motor" joint="shoulder" gear="1"/&gt;
+  &lt;/actuator&gt;
+  &lt;sensor&gt;
+    &lt;jointpos name="elbow_angle" joint="elbow"/&gt;
+    &lt;framepos name="tip_pos" objtype="site" objname="tip"/&gt;
+  &lt;/sensor&gt;
+
+  &lt;!-- Named starting states. qpos values are always radians here, whatever &lt;compiler angle&gt; says. --&gt;
+  &lt;keyframe&gt;
+    &lt;key name="hanging" qpos="0 0"/&gt;
+    &lt;key name="horizontal" qpos="1.5708 0"/&gt;
+    &lt;key name="bent" qpos="1.5708 -1.5708"/&gt;
+    &lt;key name="spinning" qpos="0 0" qvel="6 0"/&gt;
+    &lt;key name="pushed" qpos="0 0" ctrl="3"/&gt;
+  &lt;/keyframe&gt;
+&lt;/mujoco&gt;</code></pre>
+
+<pre data-file="examples/ch03/named_access.py"><code class="language-python">from pathlib import Path
+
+import mujoco
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "double_pendulum.xml"))
+data = mujoco.MjData(model)
+
+# Model side: constant properties, looked up by name
+print("lower body id:  ", model.body("lower").id)
+print("lower body mass:", model.body("lower").mass)
+print("elbow axis:     ", model.joint("elbow").axis)
+print("tip site size:  ", model.site("tip").size)
+
+# Data side: the current state, looked up by name
+data.joint("shoulder").qpos[0] = 0.5         # write through the view
+data.joint("elbow").qvel[0] = -1.0
+data.actuator("shoulder_motor").ctrl[0] = 0.0
+print("qpos:", data.qpos, " qvel:", data.qvel)
+
+mujoco.mj_forward(model, data)               # compute positions and sensors (lesson 3.6)
+print("tip site position:", data.site("tip").xpos)
+print("tip_pos sensor:   ", data.sensor("tip_pos").data)
+print("lower body xpos:  ", data.body("lower").xpos)</code></pre>
+<pre class="output">lower body id:   2
+lower body mass: [1.]
+elbow axis:      [0. 1. 0.]
+tip site size:   [0.02  0.005 0.005]
+qpos: [0.5 0. ]  qvel: [ 0. -1.]
+tip site position: [-0.47942554  0.          0.72241744]
+tip_pos sensor:    [-0.47942554  0.          0.72241744]
+lower body xpos:   [-0.23971277  0.          1.16120872]</pre>
+
+<p>Things to notice:</p>
+<ul>
+<li>Values come back as small NumPy arrays, even single numbers: <code>model.body("lower").mass</code> is
+<code>[1.]</code>, not <code>1.0</code>. Use <code>model.body("lower").mass[0]</code> when you need a plain number
+(for example in an f-string with <code>:.3f</code>).</li>
+<li>The arrays are <strong>views</strong> into the model or data, so <code>data.joint("shoulder").qpos[0] = 0.5</code>
+really changes <code>data.qpos</code>. You can also assign the whole slice:
+<code>data.joint("shoulder").qpos = 0.5</code> copies the value in.</li>
+<li><code>data.joint("elbow").qvel</code> picked the right entry of <code>qvel</code> for us — no
+<code>jnt_dofadr</code> needed. For a free joint, <code>data.joint(...).qpos</code> has 7 numbers and
+<code>.qvel</code> has 6.</li>
+<li>The tip site and the <code>tip_pos</code> sensor agree: the sensor simply measures that site's world position. These
+world positions are only valid after <code>mj_forward</code> (or a step); that's lessons
+<a href="03-05-global-quantities.html">3.5</a> and <a href="03-06-forward-reset.html">3.6</a>.</li>
+</ul>
+
+<h3>Model side or data side?</h3>
+
+<p>The accessor on <code>model</code> only has model things, and the one on <code>data</code> only has data things.
+Asking the wrong one gives an <code>AttributeError</code>:</p>
+
+<pre data-label="snippet"><code class="language-python">data.body("lower").mass      # mass is a property of the model
+model.joint("elbow").qpos    # the current angle is part of the state</code></pre>
+<pre class="output">AttributeError: 'mujoco._structs._MjDataBodyViews' object has no attribute 'mass'
+AttributeError: 'mujoco._structs._MjModelJointViews' object has no attribute 'qpos'</pre>
+
+<p>If you're unsure what an accessor offers, print it. <code>print(data.joint("elbow"))</code> lists every field with
+its current value:</p>
+
+<pre class="output">&lt;_MjDataJointViews
+  cdof: array([[0., 0., 0., 0., 0., 0.]])
+  ...
+  id: 1
+  name: 'elbow'
+  ...
+  qacc: array([0.])
+  ...
+  qpos: array([0.])
+  qvel: array([0.])
+  xanchor: array([0., 0., 0.])
+  xaxis: array([0., 0., 0.])
+&gt;</pre>
+
+<div class="callout tip"><div class="callout-title">Tip</div>
+<p>Accessors also take an integer id: <code>model.body(1).name</code> gives <code>'upper'</code>. That's the easy way to
+loop over all objects of a kind: <code>for i in range(model.nbody): print(model.body(i).name)</code>. Objects without a
+<code>name</code> attribute in the XML have the name <code>''</code> and can only be reached by id.</p></div>
+
+<h2>The low-level way: mj_name2id and mj_id2name</h2>
+
+<p>Underneath, the accessors use two C functions which you'll see in a lot of existing code (and in C++ code). Since a
+body and a joint can share a name, you must say which <em>kind</em> of object you mean, using the enum
+<code>mujoco.mjtObj</code>: <code>mjOBJ_BODY</code>, <code>mjOBJ_JOINT</code>, <code>mjOBJ_GEOM</code>,
+<code>mjOBJ_SITE</code>, <code>mjOBJ_ACTUATOR</code>, <code>mjOBJ_SENSOR</code>, <code>mjOBJ_KEY</code>,
+<code>mjOBJ_CAMERA</code>, and so on.</p>
+
+<pre data-file="examples/ch03/name_to_id.py"><code class="language-python">from pathlib import Path
+
+import mujoco
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "double_pendulum.xml"))
+
+# The low-level functions: you must say WHAT KIND of object the name belongs to
+elbow_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, "elbow")
+tip_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, "tip")
+print("elbow joint id:", elbow_id, " tip site id:", tip_id)
+print("joint 0 is called:", mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_JOINT, 0))
+
+# Unknown names and ids do NOT raise errors here:
+print("typo 'elbw':", mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, "elbw"))
+print("joint 7 name:", mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_JOINT, 7))
+
+# List every body by looping over ids
+for i in range(model.nbody):
+    print(f"body {i}: {model.body(i).name}")</code></pre>
+<pre class="output">elbow joint id: 1  tip site id: 0
+joint 0 is called: shoulder
+typo 'elbw': -1
+joint 7 name: None
+body 0: world
+body 1: upper
+body 2: lower</pre>
+
+<p>Notice the last two lookups: an unknown name returns <code>-1</code>, and an unknown id returns <code>None</code>.
+Neither raises an error. If you then use <code>-1</code> as an index, NumPy happily gives you the <em>last</em> element
+of the array, and your program carries on with the wrong object. Always check the result:</p>
+
+<pre data-label="snippet"><code class="language-python">jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, name)
+if jid == -1:
+    raise ValueError(f"no joint called {name!r}")</code></pre>
+
+<h2>What a wrong name looks like</h2>
+
+<p>The named accessors are safer: a typo stops the program with a helpful message.</p>
+
+<pre data-file="examples/ch03/wrong_name.py"><code class="language-python">from pathlib import Path
+
+import mujoco
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "double_pendulum.xml"))
+data = mujoco.MjData(model)
+
+print(data.joint("elbw").qpos)     # typo: should be "elbow"</code></pre>
+<pre class="output">Traceback (most recent call last):
+  File "D:\Robotics\mujoco-from-scratch\examples\ch03\wrong_name.py", line 8, in &lt;module&gt;
+    print(data.joint("elbw").qpos)     # typo: should be "elbow"
+          ^^^^^^^^^^^^^^^^^^
+KeyError: "Invalid name 'elbw'. Valid names: ['elbow', 'shoulder']"</pre>
+
+<p>The <code>KeyError</code> even lists the valid names, so the fix is obvious. When you're exploring an unfamiliar
+model (for example a robot from Menagerie in chapter 9), deliberately asking for a bogus name is a quick way to list
+all joints or bodies.</p>
+
+<div class="callout best-practice"><div class="callout-title">Best practice</div>
+<p>Use names, not hard-coded ids, everywhere in your code. Prefer the accessors (<code>data.joint("elbow")</code>) over
+<code>mj_name2id</code>, because a typo then fails loudly instead of returning <code>-1</code>.</p></div>
+
+<h2>Names in a fast loop: look up once</h2>
+
+<p>A name lookup isn't free: it searches the model's name table and builds a new accessor object every time. Here are
+three ways to read the elbow angle, timed on the author's PC:</p>
+
+<pre data-file="examples/ch03/cache_ids_speed.py"><code class="language-python">import time
+from pathlib import Path
+
+import mujoco
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "double_pendulum.xml"))
+data = mujoco.MjData(model)
+N = 200_000
+
+
+def timeit(label, func):
+    start = time.perf_counter()
+    for _ in range(N):
+        func()
+    per_call = (time.perf_counter() - start) / N
+    print(f"{label:38s} {per_call * 1e9:7.0f} ns per call")
+
+
+# 1) Look the name up every time
+timeit('data.joint("elbow").qpos[0]', lambda: data.joint("elbow").qpos[0])
+
+# 2) Look up the address once, then index the big array
+elbow_adr = model.jnt_qposadr[model.joint("elbow").id]
+timeit("data.qpos[elbow_adr]", lambda: data.qpos[elbow_adr])
+
+# 3) Keep the view object once, then read through it
+elbow_qpos = data.joint("elbow").qpos
+timeit("elbow_qpos[0]  (cached view)", lambda: elbow_qpos[0])
+
+# For comparison: one whole physics step
+timeit("mujoco.mj_step(model, data)", lambda: mujoco.mj_step(model, data))</code></pre>
+<pre class="output">data.joint("elbow").qpos[0]               3336 ns per call
+data.qpos[elbow_adr]                       887 ns per call
+elbow_qpos[0]  (cached view)               237 ns per call
+mujoco.mj_step(model, data)               6374 ns per call</pre>
+
+<p>(The absolute numbers vary from run to run and include a little overhead from the <code>lambda</code> — a tiny
+unnamed function — used for timing. The ratios are what matter.) Looking the name up on every read is roughly four
+times slower than indexing with a stored address, and around ten times slower than reading through a stored view. For
+this tiny model, a single name lookup costs about half as much as an entire physics step!</p>
+
+<p>The fix is simple: do the lookups once, before the loop, and keep either the id/address or the view:</p>
+
+<pre data-label="snippet"><code class="language-python"># before the loop
+elbow_qpos = data.joint("elbow").qpos         # a view: always shows the current value
+tip_id = model.site("tip").id
+
+for _ in range(n_steps):
+    mujoco.mj_step(model, data)
+    angle = elbow_qpos[0]                     # fast
+    tip = data.site_xpos[tip_id]              # fast</code></pre>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p>A stored view belongs to one particular <code>MjData</code>. It keeps working after <code>mj_step</code> and
+<code>mj_resetData</code> (they reuse the same memory), but if you create a <em>new</em> <code>MjData</code>, views taken
+from the old one still show the old data. Ids and addresses come from the model, so they stay valid for any data of that
+model.</p></div>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>Menagerie's Skydio X2 names its four motors <code>thrust1</code> … <code>thrust4</code> and its sensors
+<code>body_gyro</code>, <code>body_linacc</code> and <code>body_quat</code>. So a drone controller can write
+<code>data.actuator("thrust1").ctrl = 3.2</code> and read <code>data.sensor("body_gyro").data</code> without knowing any
+indices. Lesson <a href="03-09-inspect-save.html">3.9</a> writes a helper that prints these names for any model.</p></div>
+
+<div class="callout ros2"><div class="callout-title">Looking ahead to ROS 2</div>
+<p>In ROS 2, joints are also identified by name: a <code>sensor_msgs/JointState</code> message carries a list of joint
+names next to the positions and velocities. A MuJoCo–ROS bridge matches those names to MuJoCo joint names, so keeping the
+names identical in your URDF and MJCF saves a lot of mapping code (chapter 14).</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>Write one line each to: (a) print the mass of body
+<code>upper</code> as a plain number; (b) set the shoulder joint's velocity to 2 rad/s; (c) print the world position of
+site <code>tip</code>.</p>
+<details class="solution"><summary>Show Solution</summary>
+<pre data-label="snippet"><code class="language-python">print(model.body("upper").mass[0])
+data.joint("shoulder").qvel[0] = 2.0
+print(data.site("tip").xpos)        # valid after mj_forward or mj_step</code></pre></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>What does this print for the double pendulum, and why is it
+dangerous?</p>
+<pre data-label="snippet"><code class="language-python">jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, "Elbow")
+print(jid, model.jnt_qposadr[jid])</code></pre>
+<details class="solution"><summary>Show Solution</summary><p>Names are case-sensitive, so <code>"Elbow"</code> is not found
+and <code>jid</code> is <code>-1</code>. <code>model.jnt_qposadr[-1]</code> is the <em>last</em> joint's address, which
+happens to be the elbow's (1), so it prints <code>-1 1</code>. The program "works" by accident; in another model it would
+quietly use the wrong joint. <code>model.joint("Elbow")</code> would instead raise a <code>KeyError</code> listing the
+valid names.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>Why is it fine to look up <code>model.site("tip").id</code>
+once at the start of a 1-million-step simulation, but a bad idea to call <code>data.site("tip").xpos</code> inside the
+loop?</p>
+<details class="solution"><summary>Show Solution</summary><p>Ids never change while you simulate (they're part of the
+compiled model), so looking them up once is correct. Calling the accessor inside the loop repeats the string lookup a
+million times, which (as measured above) can cost as much as a good fraction of the physics itself.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

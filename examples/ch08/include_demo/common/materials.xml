@@ -1,0 +1,9 @@
+<mujoco>
+  <!-- A reusable fragment: only the children of <mujoco> are inserted where it is included -->
+  <asset>
+    <texture type="skybox" builtin="gradient" rgb1="0.6 0.8 1" rgb2="0.2 0.3 0.5" width="256" height="256"/>
+    <texture name="checker" type="2d" builtin="checker" rgb1="0.8 0.8 0.8" rgb2="0.7 0.7 0.7"
+             width="256" height="256"/>
+    <material name="floor" texture="checker" texrepeat="10 10" reflectance="0.1"/>
+  </asset>
+</mujoco>

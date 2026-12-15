@@ -1,0 +1,273 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="16.x">
+<article class="lesson">
+
+<p>This chapter took GPU simulation from "it runs a benchmark" (lesson <a href="13-05-gpu-sim.html">13.5</a>) to "I can
+build, check and trust a batched experiment on my own laptop". Here is the chapter in one page, the new words, and a
+quiz with two programming exercises.</p>
+
+<h2>Chapter recap</h2>
+<ul>
+<li><a href="16-01-how-gpu-sim-works.html">16.1 How GPU simulation works</a>: thousands of slow cores doing the
+same operation on many worlds at once; one model shared by all worlds and one data object whose arrays start with
+the world index; what computing in float32 instead of float64 means; throughput against the number of worlds; and
+where the time goes — compiling kernels (about 16 s cold, under 1 s from the cache), launching them (a CUDA graph is about 10× cheaper
+than launching from Python), copying data; CPU threads versus MJX versus Warp, and when the GPU actually wins.</li>
+<li><a href="16-02-anatomy-of-mjx-models.html">16.2 Anatomy of an _mjx model</a>: the three GPU costs (number of
+candidate pairs, kind of collider, size of the constraint problem), measured on the Go2, G1 and Panda pairs; the
+patterns: primitive collision shapes, visual-only geoms, explicit pairs, condim 1, pyramidal cone, few solver
+iterations — and the changes that are RL design rather than GPU necessity.</li>
+<li><a href="16-03-feature-support.html">16.3 What MJX and MuJoCo Warp support</a>: reading the support lists from the
+installed source; four outcomes when you try a model — refused, refused late, runs differently, runs slowly — and a
+script that tries a model on both and reports what really happens. Silent differences found: MJX approximates fluid drag
+with the inertia box and its rays skip cylinders; MJX refuses cylinder–box contacts and <code>implicitfast</code> with drag.</li>
+<li><a href="16-04-gpu-friendly-models.html">16.4 Making your own model GPU-friendly</a>: converting the chapter-11
+quadrotor (<code>quadrotor_gpu.xml</code>) and a rover: visual and collision geometry separated, spheres and capsules
+for collisions, collision bits, condim and solver settings; sizing <code>nconmax</code>/<code>njmax</code> by
+measuring on the CPU; checking that the converted model still behaves like the original, and how much faster it
+is.</li>
+<li><a href="16-05-batched-scripts.html">16.5 Writing batched simulation scripts</a>: the five-part skeleton (load,
+<code>put_model</code>, <code>make_data(nworld=N)</code>, loop, look); every <code>Data</code> field gets a world
+dimension; <code>.numpy()</code> downloads a copy, <code>.assign()</code> uploads. Per-world controls (NumPy or a Warp
+kernel), and why CUDA graphs (<code>wp.ScopedCapture</code> / <code>wp.capture_launch</code>) matter more than copies
+(0.55 → 4.5 M steps/s for 4096 drones). Per-world resets with masks and keyframe arrays, wrapped in
+<code>gu.Resetter</code>. Per-world model parameters through <code>put_model(..., batch_sizes=...)</code> plus
+<code>mjw.set_const</code>; options such as wind and gravity by replacing the array; the MJX equivalent with
+<code>jax.vmap</code> and <code>in_axes</code>. Rendering a few worlds by copying their <code>qpos</code> into a CPU
+<code>MjData</code>. The toolbox <code>gpu_utils.py</code>.</li>
+<li><a href="16-06-verify-gpu-vs-cpu.html">16.6 Verifying GPU results against the CPU</a>: four sources of
+differences (float32, order of operations, different algorithms, chaos). The nudged-CPU control experiment tells you
+how much divergence rounding alone causes. Smooth systems get a trajectory test, contact-rich ones a distribution
+test on outcome statistics. <code>m.opt.deterministic</code> makes Warp reproducible, not CPU-identical.</li>
+<li><a href="16-07-debug-memory-speed.html">16.7 Debugging, memory and speed on a 4 GB GPU</a>: Warp flags bad worlds
+in <code>d.overflow</code> but never resets them; NaN actions are clamped silently. Too-small <code>nconmax</code>
+(a shared pool) or <code>njmax</code> (per world) drops contacts and lets robots sink — no exception. Measuring memory
+with Warp's pool counters and <code>nvidia-smi</code>; a few KB to a few hundred KB per world, so the 4 GB limit is far
+away for GPU-friendly models. What triggers kernel compilation; where the time goes in a control loop; real error
+messages and their fixes.</li>
+<li><a href="16-08-drone-swarm-project.html">16.8 Project: 4,096 randomized drones on Warp</a>: the chapter-11
+controller vectorized with NumPy and SciPy rotations (and tested against the original), 4096 drones with random mass,
+inertia, motor strength, motor lag and wind flying to random targets; success rate, settling-time distribution, crashes
+and the worst worlds explained; plots and a video grid. Result: robust while a drone needs up to about 30 %
+more hover thrust than nominal; beyond 40 % the capped altitude integrator can't compensate.</li>
+</ul>
+
+<h2>Glossary</h2>
+<table>
+<tr><th>Term</th><th>Meaning</th></tr>
+<tr><td>world / batch</td><td>One independent copy of the simulation; a GPU steps a batch of thousands of worlds at once.</td></tr>
+<tr><td>float32 / float64</td><td>32-bit (about 7 significant digits, used by MuJoCo Warp and by default MJX) / 64-bit floating point (about 16 digits, CPU MuJoCo).</td></tr>
+<tr><td>candidate pair</td><td>A pair of geoms the collision detector must test every step, after the filtering rules of lesson 6.2.</td></tr>
+<tr><td>primitive / convex collider</td><td>Short analytic collision functions for simple shape pairs / the general iterative GJK/EPA algorithm for meshes, cylinders and boxes — slower and slow to compile.</td></tr>
+<tr><td><code>_mjx</code> model</td><td>A Menagerie variant of a robot simplified for GPU simulation (cheaper collisions, simpler solver settings).</td></tr>
+<tr><td>host / device</td><td>The CPU with its RAM / the GPU with its own memory. Data moves between them only by explicit copies.</td></tr>
+<tr><td><code>nworld</code></td><td>Number of independent simulations in a MuJoCo Warp batch; every <code>Data</code> array has it as first dimension.</td></tr>
+<tr><td>kernel</td><td>A function compiled for the GPU and run by many threads at once; <code>wp.tid()</code> tells a thread which element (world) it handles.</td></tr>
+<tr><td>CUDA graph</td><td>A recorded sequence of GPU operations replayed with one call (<code>wp.ScopedCapture</code>, <code>wp.capture_launch</code>); removes per-launch overhead. Keeps the addresses of the arrays it recorded.</td></tr>
+<tr><td>batched field</td><td>A model field with one row per world (<code>put_model(..., batch_sizes=...)</code>); structural fields can't be batched.</td></tr>
+<tr><td><code>in_axes</code></td><td>The <code>jax.vmap</code> argument that says which leaves of a pytree (for MJX: which model fields) are batched (0) or shared (<code>None</code>).</td></tr>
+<tr><td>mask / masked reset</td><td>A Boolean array of shape <code>(nworld,)</code> selecting the worlds an operation applies to.</td></tr>
+<tr><td>derived field</td><td>A model value computed from others at compile time (subtree mass, <code>invweight0</code>…); refreshed with <code>mjw.set_const</code>.</td></tr>
+<tr><td>overflow flags</td><td><code>d.overflow</code>: a per-world bit mask (<code>mjw.OverflowType</code>) for full buffers, bad accelerations and solver limits. Sticky until the world is reset.</td></tr>
+<tr><td><code>nconmax</code> / <code>naconmax</code> / <code>njmax</code></td><td>Contact slots per world on average / in total (shared pool) / constraint rows per world (hard limit).</td></tr>
+<tr><td>chaos (sensitivity)</td><td>Tiny differences in the start grow until trajectories are unrelated; typical for contact-rich motion.</td></tr>
+<tr><td>trajectory test / distribution test</td><td>Acceptance tests: world-by-world agreement within a tolerance (smooth systems) / agreement of outcome statistics over many worlds (chaotic systems).</td></tr>
+<tr><td>deterministic mode</td><td><code>m.opt.deterministic</code>: stable contact order and reproducible sums, so identical inputs give identical Warp results.</td></tr>
+<tr><td>kernel cache</td><td>Folder where Warp keeps compiled kernels; a new model or a changed compile-time option means compiling again.</td></tr>
+<tr><td>robustness test</td><td>Many randomized simulations of a controller or policy, scored automatically and summarised as statistics.</td></tr>
+<tr><td>settling time</td><td>The first time after which the error stays within a tolerance until the end.</td></tr>
+</table>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>A Menagerie <code>_mjx</code> file replaces box feet
+by spheres, sets <code>cone="pyramidal"</code> and <code>iterations="1"</code>, and lowers the position-actuator
+gains. Which of these changes reduce GPU cost, and which one changes the robot for RL reasons? Why does it matter for
+lesson 16.6?</p>
+<details class="solution"><summary>Show Solution</summary><p>Spheres (primitive instead of convex collider, cheaper
+contacts), the pyramidal cone (simpler solver maths) and one solver iteration (less solver time) attack GPU costs.
+Lower actuator gains are an RL design decision, not a GPU necessity. All of them change the physics: an
+<code>_mjx</code> model is a different model of the same robot. Lesson 16.6 even traced a 4 mm difference between CPU
+and GPU at the Go2's touchdown to the single solver iteration — with 50 iterations it disappeared.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>Lesson 16.3 named four outcomes when you try a model on
+MJX or MuJoCo Warp. Which is the most dangerous, which chapter-16 tool detects it, and what example did lesson 16.6
+find?</p>
+<details class="solution"><summary>Show Solution</summary><p>"Runs, but differently": no error, but a feature is
+ignored, approximated or computed another way. A CPU-versus-GPU comparison with control experiments
+(<code>compare_backends.py</code> plus acceptance tests) detects it. Example: MJX's <code>implicitfast</code>
+integrator differed from the CPU's by 4 mm after 2 s of quadrotor flight even in float64, while Euler and RK4 matched
+to 10<sup>−14</sup>. (MJX's different box contacts are another.)</p></details></div>
+<div class="question"><p><strong>Question #3</strong></p><p>What is wrong with this loop, which should give every world a
+new random thrust each control step as fast as possible?</p>
+<pre data-label="snippet"><code class="language-python">graph = gu.capture(m, d, nsub=2)
+for k in range(1000):
+    d.ctrl = wp.array(HOVER + rng.normal(0, 0.2, (N, 4)), dtype=float)
+    wp.capture_launch(graph)</code></pre>
+<details class="solution"><summary>Show Solution</summary><p>It <em>replaces</em> <code>d.ctrl</code> with a new array
+every step, but the graph was recorded with the old array's address, so the physics never sees the new commands
+(it keeps flying with whatever the old array held). Change the contents instead:
+<code>d.ctrl.assign(HOVER + rng.normal(0, 0.2, (N, 4)))</code>.</p></details></div>
+
+<div class="question"><p><strong>Question #4</strong></p><p>A Warp-vs-CPU comparison of a humanoid falling
+over gives errors of 20 cm after 2 s in some worlds. The CPU run nudged by 10<sup>−7</sup> also differs from the plain
+CPU run by up to 20 cm. What do you conclude, and which test do you use?</p>
+<details class="solution"><summary>Show Solution</summary><p>The fall is chaotic: rounding-sized differences grow to
+decimetres on the CPU alone, so the GPU difference tells you nothing about correctness. Use a distribution test: compare
+quantiles (or other statistics) of outcomes such as final height, fall direction or time to hit the ground over many
+worlds, with a tolerance taken from the nudged-CPU run.</p></details></div>
+
+<div class="question"><p><strong>Question #5</strong></p><p>A Go2 training run with
+<code>make_data(m, nworld=4096, nconmax=4, njmax=192)</code> shows rewards that look fine, but the robots seem to walk
+"inside" the floor in a video. What happened, and where would you have seen it?</p>
+<details class="solution"><summary>Show Solution</summary><p>The contact pool (4 × 4096 slots) is too small for four
+robot feet plus body contacts in every world, so contacts beyond the pool were dropped and robots sank into the
+floor. The <code>BROADPHASE</code>/<code>NARROWPHASE</code> bits in <code>d.overflow</code> were set (and a message was
+printed once). Size the buffers from measurements (lesson 16.4) and assert that the buffer bits stay zero.</p></details></div>
+
+<div class="question"><p><strong>Question #6 (exercise)</strong></p><p>Write a script that drops the
+GPU quadrotor (motors off) from 10 m in 1536 worlds: 512 with the Moon's gravity (1.62 m/s²), 512 with Mars'
+(3.71 m/s²) and 512 with Earth's (9.81 m/s²), all in one batch. After 0.5 s, compare each group's fall with
+½·g·t·(t + dt) (semi-implicit Euler). Hint: gravity is an option, not a batchable model field.</p>
+<details class="solution"><summary>Show Solution</summary>
+<pre data-file="examples/ch16/ex_gravity_worlds.py"><code class="language-python">"""Lesson 16.x, exercise 1: the same drone on the Moon, on Mars and on Earth - one batch, per-world gravity.
+
+1536 worlds: 512 per planet. Motors off, dropped from 10 m, 0.5 s of free fall. Gravity is an
+option, so the whole m.opt.gravity array is replaced by one with a wp.vec3 per world.
+Run:  .venv\\Scripts\\python.exe tools\\run_heavy.py examples\\ch16\\ex_gravity_worlds.py
+"""
+import mujoco
+import numpy as np
+import warp as wp
+
+import gpu_utils as gu
+mjw = gu.mjw
+
+G = {"Moon": 1.62, "Mars": 3.71, "Earth": 9.81}
+NWORLD = 512 * len(G)
+mjm = mujoco.MjModel.from_xml_path(str(gu.QUAD_XML))
+m, d = gu.make_batch(mjm, NWORLD, keyframe=0)
+
+g = np.repeat(list(G.values()), 512)                       # world i -&gt; its planet's gravity
+m.opt.gravity = wp.array(np.stack([0 * g, 0 * g, -g], axis=1), dtype=wp.vec3)
+qpos = d.qpos.numpy()
+qpos[:, 2] = 10.0
+d.qpos.assign(qpos)
+d.ctrl.zero_()                                             # motors off ...
+d.act.zero_()                                              # ... and already spun down
+graph = gu.capture(m, d, nsub=250)                         # 0.5 s, captured AFTER setting gravity
+wp.capture_launch(graph)
+
+z = d.qpos.numpy()[:, 2]
+t, dt = 0.5, mjm.opt.timestep
+for k, (planet, gk) in enumerate(G.items()):
+    fall = 10.0 - z[512 * k:512 * (k + 1)]
+    print(f"{planet:5s}: fell {fall.mean():.4f} m (spread {np.ptp(fall):.1e} m), "
+          f"predicted 0.5 g t (t + dt) = {0.5 * gk * t * (t + dt):.4f} m")</code></pre>
+<pre class="output">Moon : fell 0.2033 m (spread 0.0e+00 m), predicted 0.5 g t (t + dt) = 0.2033 m
+Mars : fell 0.4656 m (spread 0.0e+00 m), predicted 0.5 g t (t + dt) = 0.4656 m
+Earth: fell 1.2312 m (spread 0.0e+00 m), predicted 0.5 g t (t + dt) = 1.2312 m</pre>
+<p>Every world of a group falls exactly the predicted distance (the model has no air, so there is no drag). Two details
+matter: <code>m.opt.gravity</code> is replaced by an <code>(N,)</code> array of <code>wp.vec3</code> <em>before</em>
+the graph is captured, and <code>d.act</code> is zeroed as well as <code>d.ctrl</code>, because the keyframe left the
+motors spun up (their 20 ms lag would otherwise push the drone up for a moment).</p></details></div>
+
+<div class="question"><p><strong>Question #7 (exercise)</strong></p><p>Lesson 16.8 found that drones needing 40 %
+or more extra hover thrust hang below their targets or sag into the ground. Test the obvious fix: fly 1024 such
+drones (30–40 % heavier, every motor at 85–92 % strength, no wind, targets at 0.5–0.9 m) three times: with the
+chapter-11 gains; with the z gain of the velocity integrator doubled (<code>ki_vel=(0.8, 0.8, 4.0)</code>) and its clamp raised from 1.5 to 4
+(<code>BatchFlightController</code>'s <code>vel_int_limit</code> argument); and, as an upper bound, with the
+chapter-11 gains but a controller that knows each drone's true hover thrust. Report crashes and how many drones are
+within 10 cm of the target after 6 s.</p>
+<details class="solution"><summary>Show Solution</summary>
+<pre data-file="examples/ch16/ex_heavy_drones.py"><code class="language-python"># check_site: skip   (GPU job, about a minute; run it with tools/run_heavy.py)
+"""Lesson 16.x, exercise 2: can a stronger altitude integrator rescue the failing drones of lesson 16.8?
+
+1024 drones that need 40-60 % more hover thrust than the controller assumes: 30-40 % heavier than
+nominal, with worn motors (85-92 % strength), each sent to a LOW target (z = 0.5-0.9 m), no wind.
+The same worlds are flown three times: with the chapter-11 gains; with the velocity integrator's
+z gain doubled and its clamp raised from 1.5 to 4; and with the chapter-11 gains but a perfect
+hover-thrust feed-forward (the controller is told each drone's mass / motor strength).
+Run:  .venv\\Scripts\\python.exe tools\\run_heavy.py examples\\ch16\\ex_heavy_drones.py
+"""
+import sys
+
+import mujoco
+import numpy as np
+import warp as wp
+
+import gpu_utils as gu
+from swarm_controller import BatchFlightController
+
+sys.path.insert(0, str(gu.ROOT / "examples" / "ch11"))
+import quadlib as ql  # noqa: E402
+
+mjw = gu.mjw
+N, DT, SECONDS = 1024, 0.004, 6.0
+rng = np.random.default_rng(8)
+mass_scale = rng.uniform(1.3, 1.4, N)
+motor_scale = rng.uniform(0.85, 0.92, (N, 4))
+heading, dist = rng.uniform(-np.pi, np.pi, N), rng.uniform(1.0, 3.0, N)
+target = np.stack([dist * np.cos(heading), dist * np.sin(heading), rng.uniform(0.5, 0.9, N)], 1)
+mjm = mujoco.MjModel.from_xml_path(str(gu.QUAD_XML))
+quad = mjm.body("quad").id
+
+
+def fly(label, feedforward=False, **gains):
+    m, d = gu.make_batch(mjm, N, nconmax=8, njmax=32, keyframe=0,
+                         batch_fields=("body_mass", "body_inertia", "body_subtreemass", "actuator_gainprm"))
+    mass, inertia, gain = m.body_mass.numpy(), m.body_inertia.numpy(), m.actuator_gainprm.numpy()
+    gain[:, :, 0] *= motor_scale
+    m.actuator_gainprm.assign(gain)
+    mass[:, quad] *= mass_scale
+    inertia[:, quad] *= mass_scale[:, None]
+    m.body_mass.assign(mass)
+    m.body_inertia.assign(inertia)
+    mjw.set_const(m, d)
+    ctl_mass = ql.total_mass(mjm)                     # what the controller believes
+    if feedforward:                                   # per-drone column (N, 1): broadcasts over x, y, z
+        ctl_mass = ctl_mass * (mass_scale / motor_scale.mean(axis=1))[:, None]
+    ctl = BatchFlightController(N, ctl_mass, ql.body_inertia(mjm), ql.allocation_matrix(mjm),
+                                *mjm.actuator_ctrlrange[0], dt=DT, **gains)
+    physics = gu.capture(m, d, nsub=2)
+    z_min, err = np.full(N, np.inf), None
+    for _ in range(int(SECONDS / DT)):
+        qpos, qvel = d.qpos.numpy(), d.qvel.numpy()
+        d.ctrl.assign(ctl.update(qpos, qvel, target))
+        wp.capture_launch(physics)
+        z_min = np.minimum(z_min, qpos[:, 2])
+        err = np.linalg.norm(qpos[:, :3] - target, axis=1)
+    crashed = z_min &lt; 0.1
+    ok = ~crashed &amp; (err &lt; 0.10)
+    print(f"{label:26s} crashed {crashed.mean() * 100:5.1f} %, "
+          f"within 10 cm after {SECONDS:.0f} s: {ok.mean() * 100:5.1f} %, lowest point {z_min.min():.3f} m")
+
+
+fly("chapter-11 gains")
+fly("stronger z integrator", ki_vel=(0.8, 0.8, 4.0), vel_int_limit=4.0)
+fly("hover-thrust feed-forward", feedforward=True)</code></pre>
+<pre class="output">chapter-11 gains           crashed  74.3 %, within 10 cm after 6 s:   0.0 %, lowest point 0.068 m
+stronger z integrator      crashed  71.7 %, within 10 cm after 6 s:  28.2 %, lowest point 0.067 m
+hover-thrust feed-forward  crashed   0.0 %, within 10 cm after 6 s: 100.0 %, lowest point 0.451 m</pre>
+<p>The "obvious fix" only half works. A stronger integrator lets 28 % of the drones reach their target instead of
+none, but the crashes barely change (74 % → 72 %): they happen in the first second, while the drone descends towards
+a low target with far too little thrust, long before any integrator has wound up. Telling the controller each drone's
+true hover thrust (here by cheating: <code>ctl_mass</code> is the true mass divided by the true motor strength, a
+<code>(N, 1)</code> column that broadcasts over x, y and z) removes every crash and brings all 1024 drones home. The
+lesson for a real drone: estimate the hover thrust online (from the steady-state integrator value or a thrust/mass
+estimator) and feed it forward, instead of relying on the integrator alone. And the lesson for testing: a fix that
+"obviously" helps can be measured in half a minute.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

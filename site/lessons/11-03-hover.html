@@ -1,0 +1,365 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="11.3">
+<article class="lesson">
+
+<p>Our drone falls over within a second or two without feedback. We will fix that in three layers over three lessons:
+altitude (this lesson), attitude (<a href="11-04-attitude-mixer.html">11.4</a>) and position
+(<a href="11-05-position-waypoints.html">11.5</a>). Altitude comes first because it is the simplest: one axis,
+one input (the total thrust), and the familiar PID controller from lesson
+<a href="05-03-pd-controller.html">5.3</a>. Along the way you will learn three things every drone controller has to
+deal with: gravity feed-forward, actuator saturation, and how fast the control loop must run.</p>
+
+<h2>A test rail: isolating the vertical axis</h2>
+
+<p>Real drone developers tune altitude control on a <em>test stand</em>: the drone slides up and down a vertical rod
+and cannot tip over. We can build the same thing in a few lines with MjSpec (chapter <a href="07-01-why-mjspec.html">7</a>):
+load <code>quadrotor.xml</code>, delete the free joint, and add a slide joint along z instead.</p>
+
+<p>From this lesson on, the helpers we build are collected in one module, <code>examples/ch11/quadlib.py</code>, so
+later programs can reuse them with <code>import quadlib as ql</code>. Python finds the module because it sits in the
+same folder as the scripts that import it. Here is the rail:</p>
+
+<pre data-label="examples/ch11/quadlib.py (excerpt)"><code class="language-python">def load_altitude_rig(path=HERE / &quot;quadrotor.xml&quot;):
+    &quot;&quot;&quot;The quadrotor on a vertical rail: free joint replaced by a z slide joint.
+
+    Like a real test stand, it lets us tune altitude control before the
+    drone can tip over. qpos[0] is the height of the body origin.
+    &quot;&quot;&quot;
+    spec = mujoco.MjSpec.from_file(str(path))
+    spec.delete(spec.joint(&quot;root&quot;))          # remove the 6-DoF free joint
+    body = spec.body(&quot;quad&quot;)
+    body.pos = [0, 0, 0]                      # so that qpos[0] = height
+    body.add_joint(name=&quot;z&quot;, type=mujoco.mjtJoint.mjJNT_SLIDE, axis=[0, 0, 1])
+    spec.key(&quot;hover&quot;).qpos = [1.0]            # the keyframe now has nq = 1
+    model = spec.compile()
+    data = mujoco.MjData(model)
+    mujoco.mj_resetDataKeyframe(model, data, model.key(&quot;hover&quot;).id)
+    mujoco.mj_forward(model, data)
+    return model, data</code></pre>
+
+<p>Three details: we move the body to z = 0 so that the slide joint's value <code>qpos[0]</code> <em>is</em> the height;
+the keyframe's <code>qpos</code> must shrink from 7 numbers (free joint) to 1 (slide joint), or compiling fails; and
+the sensors still work unchanged, because they are attached to sites, not joints.</p>
+
+<h2>The physics of the vertical axis</h2>
+
+<p>On the rail, Newton's second law is all there is:</p>
+<pre data-label="vertical dynamics"><code class="language-python">m * z_ddot = T - m * g        # T = total thrust of the four rotors</code></pre>
+<p>The controller's job: choose T so that z goes to z_ref. A natural design is to decide on a desired vertical
+acceleration a with a PID controller, and then ask for the thrust that produces it:</p>
+<pre data-label="altitude control law"><code class="language-python">a = kp * (z_ref - z) + ki * integral(z_ref - z) + kd * (0 - z_dot)
+T = m * (g + a)              # "m * g" is the gravity feed-forward</code></pre>
+
+<p>The <code>m * g</code> term is called <strong>feed-forward</strong>: we know gravity is there, so we cancel it
+directly instead of waiting for an error to build up. Notice also the derivative term uses <code>−ż</code> rather than
+the derivative of the error. They are the same while z_ref is constant, but when z_ref jumps, the error's derivative
+is a huge spike ("derivative kick") while −ż stays smooth.</p>
+
+<h2>A reusable PID class</h2>
+
+<p>A PID controller needs to remember its integral between calls. The cleanest way to bundle a value that persists
+together with the function that updates it is a small <em>class</em>: <code>__init__</code> runs once when you create
+the controller (<code>pid = ql.PID(16, 4, 8)</code>) and stores the gains and the integral in <code>self</code>;
+<code>update()</code> is then called every control step and can read and change <code>self.integral</code>.</p>
+
+<pre data-label="examples/ch11/quadlib.py (excerpt)"><code class="language-python">class PID:
+    &quot;&quot;&quot;Textbook PID with output clamping and (optional) anti-windup.&quot;&quot;&quot;
+
+    def __init__(self, kp, ki, kd, out_min=-np.inf, out_max=np.inf, anti_windup=True):
+        self.kp, self.ki, self.kd = kp, ki, kd
+        self.out_min, self.out_max = out_min, out_max
+        self.anti_windup = anti_windup
+        self.integral = 0.0
+
+    def update(self, error, error_rate, dt):
+        # tentative output with the integral we would have after this step
+        integral = self.integral + error * dt
+        out = self.kp * error + self.ki * integral + self.kd * error_rate
+        out_clamped = min(max(out, self.out_min), self.out_max)
+        # anti-windup (&quot;conditional integration&quot;): keep integrating only if the
+        # output is not saturated, or if the error pulls it out of saturation
+        saturated = out != out_clamped
+        if not self.anti_windup or not saturated or np.sign(error) != np.sign(out):
+            self.integral = integral
+        return out_clamped</code></pre>
+
+<p>The <code>out_min</code>/<code>out_max</code> clamp and the anti-windup logic are explained in the windup section
+below. Ignore them for now.</p>
+
+<h2>First experiment: what each term does</h2>
+
+<p>We hover at 1 m, then at t = 0.5 s ask for 2 m. Four controllers: P with feed-forward, PD with and without
+feed-forward, and PID without feed-forward. Note the loop structure, which we will use everywhere from now on: the
+controller runs every <code>dt_ctrl</code> = 4 ms (250 Hz) and between control updates we let physics take
+<code>n_sub</code> steps with the same <code>ctrl</code>, using <code>mj_step</code>'s optional <code>nstep</code>
+argument.</p>
+
+<pre data-file="examples/ch11/altitude_pid.py"><code class="language-python">&quot;&quot;&quot;Altitude control on the test rail: why we need D, feed-forward and I.&quot;&quot;&quot;
+import matplotlib.pyplot as plt
+import mujoco
+import numpy as np
+
+import plotstyle
+import quadlib as ql
+
+
+def run(kp, ki, kd, feedforward, seconds=6.0, dt_ctrl=0.004):
+    model, data = ql.load_altitude_rig()
+    mass = ql.total_mass(model)
+    n_sub = round(dt_ctrl / model.opt.timestep)       # physics steps per control step
+    pid = ql.PID(kp, ki, kd, out_min=-ql.G, out_max=24.0 / mass - ql.G)
+    log = []
+    while data.time &lt; seconds:
+        z = data.sensor(&quot;pos&quot;).data[2]
+        vz = data.sensor(&quot;linvel&quot;).data[2]
+        z_ref = 1.0 if data.time &lt; 0.5 else 2.0        # step at t = 0.5 s
+        acc = pid.update(z_ref - z, -vz, dt_ctrl)      # desired vertical acceleration
+        thrust = mass * (acc + (ql.G if feedforward else 0.0))
+        data.ctrl[:] = np.clip(thrust / 4, 0.0, 6.0)   # same thrust on all 4 rotors
+        mujoco.mj_step(model, data, n_sub)
+        log.append((data.time, z, z_ref))
+    return np.array(log)
+
+
+cases = {
+    &quot;P + feed-forward&quot;:          dict(kp=16, ki=0, kd=0, feedforward=True),
+    &quot;PD, no feed-forward&quot;:       dict(kp=16, ki=0, kd=8, feedforward=False),
+    &quot;PD + feed-forward&quot;:         dict(kp=16, ki=0, kd=8, feedforward=True),
+    &quot;PID, no feed-forward&quot;:      dict(kp=16, ki=12, kd=8, feedforward=False),
+}
+plotstyle.use()
+fig, ax = plt.subplots(figsize=(8, 3.8))
+for name, gains in cases.items():
+    log = run(**gains)
+    ax.plot(log[:, 0], log[:, 1], label=name)
+    print(f&quot;{name:22s} z at t=6 s: {log[-1, 1]:.3f} m   max z: {log[:, 1].max():.3f} m&quot;)
+ax.plot(log[:, 0], log[:, 2], &quot;--&quot;, color=plotstyle.REF, lw=1.2, label=&quot;setpoint&quot;)
+ax.set_xlabel(&quot;time [s]&quot;)
+ax.set_ylabel(&quot;height z [m]&quot;)
+ax.legend(ncol=3, loc=&quot;upper center&quot;, bbox_to_anchor=(0.5, -0.2))
+fig.savefig(plotstyle.IMG / &quot;altitude_pid.png&quot;)</code></pre>
+<pre class="output">P + feed-forward       z at t=6 s: 4.379 m   max z: 4.690 m
+PD, no feed-forward    z at t=6 s: 1.387 m   max z: 1.387 m
+PD + feed-forward      z at t=6 s: 2.000 m   max z: 2.000 m
+PID, no feed-forward   z at t=6 s: 2.001 m   max z: 2.040 m</pre>
+
+<figure><img src="../img/ch11/altitude_pid.png" alt="Height versus time for four controllers after a step from 1 m to 2 m. P with feed-forward oscillates with growing amplitude; PD without feed-forward settles at 1.39 m; PD with feed-forward settles smoothly at 2 m; PID without feed-forward first sags then settles at 2 m with a small overshoot." width="640">
+<figcaption>Altitude step responses of four controllers on the test rail.</figcaption></figure>
+
+<ul>
+<li><strong>P + feed-forward</strong> oscillates, and the oscillation <em>grows</em>. With P alone, the vertical axis
+is a mass on a spring with no damping. The motor lag and the 4 ms control delay make things worse: the thrust always
+arrives a little late, which pumps energy into the oscillation instead of removing it.</li>
+<li><strong>PD without feed-forward</strong> is calm but settles 0.61 m too low. In steady state the only thrust comes
+from the P term, so the error must be large enough that m·kp·e = m·g, i.e. e = g/kp = 9.81/16 = 0.613 m. That matches
+the output (2 − 0.613 = 1.387 m). It even sags from 1 m to 0.6 m before the step, for the same reason.</li>
+<li><strong>PD + feed-forward</strong> is the clear winner: no error, no overshoot. kp = 16 and kd = 8 give a
+natural frequency of √16 = 4 rad/s and a damping ratio of 8 / (2·4) = 1 (critically damped).</li>
+<li><strong>PID without feed-forward</strong> works too: the integral slowly <em>learns</em> the gravity compensation.
+But it sags first and overshoots slightly. The integral term is best used for what you cannot predict (a payload,
+a weaker battery, a wrong mass estimate), on top of a feed-forward for what you can.</li>
+</ul>
+
+<div class="callout best-practice"><div class="callout-title">Best practice</div>
+<p>Compensate every effect you can model with feed-forward (gravity, a planned acceleration), use P and D to react to
+errors, and keep the integral small, as a slow correction for model errors.</p></div>
+
+<h2>Saturation and integrator windup</h2>
+
+<p>Real motors have limits: our rotors make between 0 and 6 N. Expressed as a vertical acceleration, that is a range of
+−g (motors off, free fall) to 24/m − g ≈ +16.4 m/s². When a controller asks for more than that, the output
+<em>saturates</em>.</p>
+
+<p>Saturation causes a classic problem with integrators. While the motors are maxed out, the error stays large, so the
+integral keeps growing ("winds up"). When the drone finally reaches the setpoint, the huge integral keeps pushing and
+the drone overshoots, until the integral has unwound again. The fix in our <code>PID</code> class is called
+<em>conditional integration</em>: if the output is saturated and the error would push it further into saturation,
+don't integrate. Let's see the difference on a 5 m climb:</p>
+
+<pre data-file="examples/ch11/altitude_windup.py"><code class="language-python">&quot;&quot;&quot;Integrator windup: a big altitude step with saturated motors.&quot;&quot;&quot;
+import matplotlib.pyplot as plt
+import mujoco
+import numpy as np
+
+import plotstyle
+import quadlib as ql
+
+
+def run(anti_windup, seconds=7.0, dt_ctrl=0.004):
+    model, data = ql.load_altitude_rig()
+    mass = ql.total_mass(model)
+    n_sub = round(dt_ctrl / model.opt.timestep)
+    # the output limits are what the motors can really do (0..24 N in total)
+    pid = ql.PID(kp=16, ki=12, kd=8, out_min=-ql.G, out_max=24.0 / mass - ql.G,
+                 anti_windup=anti_windup)
+    log = []
+    while data.time &lt; seconds:
+        z = data.sensor(&quot;pos&quot;).data[2]
+        vz = data.sensor(&quot;linvel&quot;).data[2]
+        z_ref = 1.0 if data.time &lt; 0.5 else 6.0          # a 5 m step
+        acc = pid.update(z_ref - z, -vz, dt_ctrl)
+        data.ctrl[:] = np.clip(mass * (acc + ql.G) / 4, 0.0, 6.0)
+        mujoco.mj_step(model, data, n_sub)
+        log.append((data.time, z, data.ctrl[0], pid.integral))
+    return np.array(log)
+
+
+plotstyle.use()
+fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(8, 5), sharex=True)
+for aw in [False, True]:
+    log = run(aw)
+    label = &quot;with anti-windup&quot; if aw else &quot;no anti-windup&quot;
+    ax1.plot(log[:, 0], log[:, 1], label=label)
+    ax2.plot(log[:, 0], log[:, 2], label=label)
+    print(f&quot;{label:17s}: max z = {log[:, 1].max():.2f} m, &quot;
+          f&quot;max integral = {log[:, 3].max():.2f} m*s&quot;)
+ax1.axhline(6.0, ls=&quot;--&quot;, color=plotstyle.REF, lw=1.2, label=&quot;setpoint&quot;)
+ax1.set_ylabel(&quot;height z [m]&quot;)
+ax1.legend()
+ax2.set_ylabel(&quot;thrust per rotor [N]&quot;)
+ax2.set_xlabel(&quot;time [s]&quot;)
+fig.savefig(plotstyle.IMG / &quot;altitude_windup.png&quot;)</code></pre>
+<pre class="output">no anti-windup   : max z = 7.97 m, max integral = 2.80 m*s
+with anti-windup : max z = 6.75 m, max integral = 1.25 m*s</pre>
+
+<figure><img src="../img/ch11/altitude_windup.png" alt="Top: height for a 1 m to 6 m step; without anti-windup it overshoots to 8 m, with anti-windup to 6.75 m. Bottom: thrust per rotor saturates at 6 N during the climb and at 0 N during the overshoot without anti-windup." width="640">
+<figcaption>Same gains, same saturation. Without anti-windup the integral grows to 2.8 m·s and the drone overshoots by
+2 m. Note how the thrust sits at its 6 N limit during the climb.</figcaption></figure>
+
+<p>Even with anti-windup there is some overshoot (0.75 m): during the long saturated climb the drone builds up more
+upward speed than the linear PD design expects. The cure for that is not in the altitude PID at all; it is to never
+<em>ask</em> for a 5 m jump instantly. In lesson <a href="11-05-position-waypoints.html">11.5</a> we limit the climb
+rate and use smooth trajectories.</p>
+
+<h2>How fast must the controller run?</h2>
+
+<p>Two delays sit between the controller's decision and the drone's reaction: the <strong>motor lag</strong> τ, and the
+<strong>sample time</strong> of the control loop (ctrl is held constant between updates, on average half a sample of
+delay). The more aggressive your gains, the more these delays hurt. To see it, we use very stiff gains
+(kp = 900, kd = 60: a natural frequency of 30 rad/s) and a small 2 cm step, then vary τ and the loop rate:</p>
+
+<pre data-file="examples/ch11/altitude_lag_rate.py"><code class="language-python">&quot;&quot;&quot;How motor lag and control-loop rate limit how aggressive the gains can be.&quot;&quot;&quot;
+import matplotlib.pyplot as plt
+import mujoco
+import numpy as np
+
+import plotstyle
+import quadlib as ql
+
+
+def run(tau, rate_hz, kp=900.0, kd=60.0, seconds=1.5):
+    &quot;&quot;&quot;Small 2 cm altitude step with very stiff gains (omega_n = 30 rad/s).&quot;&quot;&quot;
+    model, data = ql.load_altitude_rig()
+    model.actuator_dynprm[:, 0] = tau          # motor time constant [s]
+    mass = ql.total_mass(model)
+    dt_ctrl = 1.0 / rate_hz
+    n_sub = round(dt_ctrl / model.opt.timestep)
+    pid = ql.PID(kp, 0.0, kd, out_min=-ql.G, out_max=24.0 / mass - ql.G)
+    log = []
+    while data.time &lt; seconds:
+        z = data.sensor(&quot;pos&quot;).data[2]
+        vz = data.sensor(&quot;linvel&quot;).data[2]
+        z_ref = 1.0 if data.time &lt; 0.2 else 1.02
+        acc = pid.update(z_ref - z, -vz, dt_ctrl)
+        data.ctrl[:] = np.clip(mass * (acc + ql.G) / 4, 0.0, 6.0)
+        mujoco.mj_step(model, data, n_sub)      # hold ctrl for n_sub physics steps
+        log.append((data.time, (z - 1.0) * 100))   # height change in cm
+    return np.array(log)
+
+
+plotstyle.use()
+fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(9.5, 3.6), sharey=True)
+for tau in [0.0, 0.02, 0.06]:
+    log = run(tau, 250)
+    ax1.plot(log[:, 0], log[:, 1], label=f&quot;tau = {tau*1000:.0f} ms&quot;)
+    print(f&quot;250 Hz, tau={tau*1000:3.0f} ms: peak {log[:, 1].max():5.2f} cm&quot;)
+for rate in [500, 50, 20]:
+    log = run(0.02, rate)
+    ax2.plot(log[:, 0], log[:, 1], label=f&quot;{rate} Hz&quot;)
+    print(f&quot;tau=20 ms, {rate:3d} Hz: peak {log[:, 1].max():5.2f} cm&quot;)
+ax1.set_title(&quot;motor time constant (control at 250 Hz)&quot;)
+ax2.set_title(&quot;control rate (tau = 20 ms)&quot;)
+for ax in (ax1, ax2):
+    ax.axhline(2.0, ls=&quot;--&quot;, color=plotstyle.REF, lw=1.2)
+    ax.set_xlabel(&quot;time [s]&quot;)
+    ax.legend()
+ax1.set_ylabel(&quot;height above 1 m [cm]&quot;)
+fig.savefig(plotstyle.IMG / &quot;altitude_lag_rate.png&quot;)</code></pre>
+<pre class="output">250 Hz, tau=  0 ms: peak  2.00 cm
+250 Hz, tau= 20 ms: peak  2.16 cm
+250 Hz, tau= 60 ms: peak  6.87 cm
+tau=20 ms, 500 Hz: peak  2.06 cm
+tau=20 ms,  50 Hz: peak  3.19 cm
+tau=20 ms,  20 Hz: peak 13.90 cm</pre>
+
+<figure><img src="../img/ch11/altitude_lag_rate.png" alt="Left: with motor time constants of 0 and 20 ms the 2 cm step is clean; at 60 ms the response oscillates with growing amplitude. Right: at 500 Hz the response is clean, at 50 Hz it keeps oscillating, at 20 Hz it oscillates wildly." width="640">
+<figcaption>Identical gains. Left: slower motors make the loop unstable. Right: so does a slower control loop.</figcaption></figure>
+
+<p>At 250 Hz with 0–20 ms motors these gains are fine. With 60 ms motors the same gains go unstable, and at 20 Hz the
+loop rate alone is enough to destroy it. The rules of thumb that come out of this:</p>
+<ul>
+<li>A loop's achievable bandwidth (roughly, how fast it can react, in rad/s) is limited to a fraction of 1/τ_motor.
+With τ = 20 ms (1/τ = 50 rad/s), aiming for 5–20 rad/s on the inner loops is sensible.</li>
+<li>Run the control loop at least 10–20 times faster than the bandwidth you want, and physics at least as fast as
+the controller (here physics 500 Hz, control 250 Hz).</li>
+<li>Physics and control rates are separate choices: the physics timestep is about numerical accuracy (lesson
+<a href="06-06-integrators-stability.html">6.6</a>), the control rate is about your (real or simulated) flight
+computer.</li>
+</ul>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>This is why real flight stacks are <em>cascaded</em> with different rates. PX4 runs its body-rate loop fastest
+(typically several hundred Hz to 1 kHz, right after each gyro sample), the attitude loop a bit slower, and the
+position loop slower still; see the
+<a href="https://docs.px4.io/main/en/flight_stack/controller_diagrams.html">PX4 controller diagrams</a>. In this course
+we run all loops at 250 Hz for simplicity; that is fast enough for our 20 ms motors.</p></div>
+
+<div class="callout ros2"><div class="callout-title">Looking ahead to ROS 2</div>
+<p>When you later put a ROS 2 node between your controller and the simulator, messages add delay and jitter on top of
+the control period. The experiment above is the reason inner loops (rate and attitude control) almost always run
+<em>inside</em> the flight controller, and ROS 2 nodes send slower setpoints (position, velocity or attitude) to it.</p></div>
+
+<h2>Looking ahead: tilt compensation</h2>
+<p>On the rail the thrust is always vertical. Once the drone tilts by an angle θ, only T·cos θ points up, so to keep
+the same vertical acceleration you need <code>T = m (g + a) / cos θ</code>. We will use exactly that in the next lesson,
+and derive the full 3D version in lesson <a href="11-05-position-waypoints.html">11.5</a>.</p>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>You hang a 200 g payload under the drone (on the rail)
+and use "PD + feed-forward" with the feed-forward still computed from the old mass of 0.914 kg. With kp = 16, roughly
+how far below the setpoint will it settle?</p>
+<details class="solution"><summary>Show Solution</summary><p>The thrust is m_old·(g + a) but the real weight is
+m_new·g. In steady state m_old·(g + kp·e) = m_new·g, so e = g·(m_new − m_old)/(m_old·kp) =
+9.81 × 0.2 / (0.914 × 16) ≈ 0.13 m below. An integral term would remove this error.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>What does this loop do wrong?</p>
+<pre data-label="snippet"><code class="language-python">while data.time &lt; 5:
+    acc = pid.update(z_ref - z, -vz, 0.004)
+    data.ctrl[:] = mass * (acc + 9.81) / 4
+    mujoco.mj_step(model, data, 2)</code></pre>
+<details class="solution"><summary>Show Solution</summary><p><code>z</code> and <code>vz</code> are never re-read
+inside the loop, so the controller keeps reacting to the initial state. Read the sensors
+(<code>data.sensor("pos").data[2]</code> etc.) at the start of every iteration. (It also does not clip ctrl to the
+motor range, but MuJoCo clamps ctrl to <code>ctrlrange</code> anyway; clipping yourself keeps your logs honest.)</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>Your physics timestep is 2 ms and you want the controller
+to run at 100 Hz. What should <code>n_sub</code> be, and what happens to the stiff-gain experiment at that rate?</p>
+<details class="solution"><summary>Show Solution</summary><p>n_sub = 0.01 / 0.002 = 5. Adding 100 to the list of rates
+in <code>altitude_lag_rate.py</code> gives a peak of 2.51 cm (25 % overshoot) and a small leftover wobble of about
+±0.03 cm after one second: still stable, but clearly worse than at 250–500 Hz and on its way to the 50 Hz behaviour.
+Softer gains would tolerate 100 Hz easily.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

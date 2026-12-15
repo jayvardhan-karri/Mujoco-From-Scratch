@@ -1,0 +1,248 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="14.2">
+<article class="lesson">
+
+<p>To write a MuJoCo ↔ ROS 2 bridge in Python, one Python interpreter must be able to <code>import mujoco</code>
+<em>and</em> <code>import rclpy</code>. That sounds trivial, but the two come from different places: MuJoCo 4.1 comes
+from <code>pip</code>, while <code>rclpy</code> comes from Ubuntu's <code>apt</code> packages for ROS 2 Jazzy. This lesson
+shows the setup that makes both visible, and the traps around it. Do it once, carefully, and the rest of the chapter
+just works.</p>
+
+<div class="callout note"><div class="callout-title">Note</div>
+<p>Everything in this lesson happens on <strong>Ubuntu 24.04 with ROS 2 Jazzy installed</strong> (follow
+<a href="https://docs.ros.org/en/jazzy/Installation/Ubuntu-Install-Debs.html">the official deb install guide</a>,
+e.g. <code>sudo apt install ros-jazzy-desktop</code>). Lesson <a href="00-09-ubuntu-setup.html">0.9</a> covered the
+course's plain Ubuntu setup; this lesson adds ROS on top. The shell commands below are standard Ubuntu/ROS commands,
+but ROS is not installed on the author's Windows machine, so <strong>they were not executed by the author</strong>.
+The one Python program in this lesson was run on Windows (where it correctly reports that ROS is missing).</p></div>
+
+<h2>Where each piece lives</h2>
+
+<p>Ubuntu 24.04 ships <strong>Python 3.12</strong> as its system Python (<code>/usr/bin/python3</code>), and ROS 2
+Jazzy's Python packages are compiled for exactly that interpreter. That is why this course chose Python 3.12 from day
+one: the same version runs your Windows code and ROS.</p>
+
+<table>
+<tr><th>What</th><th>Installed by</th><th>Lives in</th><th>Made visible by</th></tr>
+<tr><td><code>rclpy</code>, message packages (<code>sensor_msgs</code>, ...), <code>tf2_ros</code></td><td><code>apt</code> (ros-jazzy-*)</td><td><code>/opt/ros/jazzy/lib/python3.12/site-packages</code></td><td><code>source /opt/ros/jazzy/setup.bash</code> (adds it to <code>PYTHONPATH</code>)</td></tr>
+<tr><td>Libraries ROS Python code needs (PyYAML, NumPy, lark, ...)</td><td><code>apt</code> (python3-*)</td><td><code>/usr/lib/python3/dist-packages</code></td><td>the system interpreter's normal search path</td></tr>
+<tr><td><code>mujoco</code> 4.1 (and anything else from PyPI)</td><td><code>pip</code></td><td>your project's <code>.venv</code></td><td>activating the venv</td></tr>
+</table>
+
+<p>Two facts follow from this table:</p>
+<ol>
+<li><strong>You cannot simply <code>pip install mujoco</code> into the system Python.</strong> Ubuntu 24.04 marks it as
+"externally managed" (PEP 668), so <code>pip install</code> there stops with an
+<code>error: externally-managed-environment</code>. That protection is good: mixing pip and apt packages in the system
+Python is how machines get broken. You need a virtual environment — the same idea as lesson
+<a href="00-05-venv-and-install.html">0.5</a>.</li>
+<li><strong>A normal venv hides the apt libraries.</strong> A fresh venv deliberately ignores
+<code>/usr/lib/python3/dist-packages</code>. <code>rclpy</code> itself would still be found (it comes through
+<code>PYTHONPATH</code>), but as soon as ROS code imports YAML or another apt-provided library, it fails.</li>
+</ol>
+
+<p>The fix for both is a venv created from the <em>system</em> Python with the flag
+<code>--system-site-packages</code>: pip installs go into the venv, and the venv can still <em>see</em> (not modify) the
+apt-installed packages.</p>
+
+<h2>Creating the environment</h2>
+
+<pre><code class="language-bash"># once: the venv module for the system Python
+sudo apt install python3-venv
+
+# in your project folder
+cd ~/mujoco_course
+python3 -m venv --system-site-packages .venv
+
+# every new terminal: ROS first, then the venv
+source /opt/ros/jazzy/setup.bash
+source .venv/bin/activate
+
+# install MuJoCo into the venv (first time only)
+python -m pip install mujoco</code></pre>
+
+<p>Line by line: <code>python3</code> here is <code>/usr/bin/python3</code> (3.12), so the venv uses the same interpreter
+ROS was built for. <code>--system-site-packages</code> lets the venv see apt's Python packages. Sourcing
+<code>setup.bash</code> sets <code>PYTHONPATH</code>, <code>AMENT_PREFIX_PATH</code> and other variables ROS needs.
+Activating the venv puts <code>.venv/bin</code> first on <code>PATH</code>, so <code>python</code> and <code>pip</code> mean
+the venv's. Finally <code>python -m pip</code> guarantees that pip belongs to the interpreter you are about to use.</p>
+
+<div class="callout tip"><div class="callout-title">Tip</div>
+<p>If you prefer <a href="https://docs.astral.sh/uv/">uv</a>, the equivalent is
+<code>uv venv --system-site-packages --python /usr/bin/python3.12 .venv</code> followed by
+<code>uv pip install mujoco</code>. The <code>--python /usr/bin/python3.12</code> part matters: by default uv may pick
+or download its <em>own</em> Python build, which is not the interpreter ROS's compiled packages were built for.
+For ROS work, always base the venv on <code>/usr/bin/python3.12</code>.</p></div>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p>Do not use conda / mamba Pythons for ROS 2 deb packages. The ROS documentation itself warns that a conda
+interpreter is very likely not the one the ROS binaries were built with and will be incompatible. (RoboStack is a
+separate, conda-based ROS distribution; it is a different setup from the one in this course.)</p></div>
+
+<h3>Why "ROS first, then venv"?</h3>
+<p>Both scripts edit environment variables, and the last one to put something at the front of <code>PATH</code> wins.
+Sourcing ROS first and activating the venv second guarantees <code>python</code> is the venv's interpreter. ROS's Python
+paths come in through <code>PYTHONPATH</code>, which works no matter which order you use, so the venv loses nothing.
+Put both lines in a small script (or your <code>~/.bashrc</code>) so you never forget one:</p>
+
+<pre><code class="language-bash"># ~/mujoco_course/env.sh   -- use with:  source env.sh
+source /opt/ros/jazzy/setup.bash
+source ~/mujoco_course/.venv/bin/activate</code></pre>
+
+<h2>Verifying the environment</h2>
+
+<p>This small program reports which interpreter is running and whether it can see MuJoCo, NumPy and
+<code>rclpy</code>. It runs anywhere; on Windows it simply says that ROS is missing:</p>
+
+<pre data-file="examples/ch14/check_env.py"><code class="language-python">"""Which Python am I, and can it see both MuJoCo and ROS 2?
+
+Works everywhere: on Windows it simply reports that rclpy is missing.
+On Ubuntu run it AFTER `source /opt/ros/jazzy/setup.bash` and activating the venv.
+"""
+import os
+import sys
+
+print("python      :", sys.executable)
+print("version     :", sys.version.split()[0])
+print("in a venv   :", sys.prefix != sys.base_prefix)
+print("ROS_DISTRO  :", os.environ.get("ROS_DISTRO", "(not set - ROS not sourced)"))
+
+try:
+    import mujoco
+    print("mujoco      :", mujoco.__version__, "from", os.path.dirname(mujoco.__file__))
+except ImportError as e:
+    print("mujoco      : MISSING -&gt;", e)
+
+try:
+    import numpy
+    print("numpy       :", numpy.__version__, "from", os.path.dirname(numpy.__file__))
+except ImportError as e:
+    print("numpy       : MISSING -&gt;", e)
+
+try:
+    import rclpy
+    print("rclpy       : OK from", os.path.dirname(rclpy.__file__))
+except ImportError as e:
+    print("rclpy       : MISSING -&gt;", e)</code></pre>
+<pre class="output">python      : D:\Robotics\mujoco-from-scratch\.venv\Scripts\python.exe
+version     : 3.12.13
+in a venv   : True
+ROS_DISTRO  : (not set - ROS not sourced)
+mujoco      : 4.1.0 from D:\Robotics\mujoco-from-scratch\.venv\Lib\site-packages\mujoco
+numpy       : 2.5.5 from D:\Robotics\mujoco-from-scratch\.venv\Lib\site-packages\numpy
+rclpy       : MISSING -&gt; No module named 'rclpy'</pre>
+
+<p>Run it on Ubuntu with <code>python check_env.py</code> after the two <code>source</code> lines. You want to see:
+the interpreter inside <code>.venv/bin</code>, version 3.12.x, <code>in a venv: True</code>,
+<code>ROS_DISTRO: jazzy</code>, <code>mujoco 4.1.0</code> from <code>.venv/lib/python3.12/site-packages</code>, and
+<code>rclpy: OK from /opt/ros/jazzy/lib/python3.12/site-packages/rclpy</code>. Each wrong answer points at one fix:</p>
+
+<table>
+<tr><th>Symptom</th><th>Cause</th><th>Fix</th></tr>
+<tr><td><code>ROS_DISTRO: (not set)</code> and rclpy missing</td><td>forgot <code>source /opt/ros/jazzy/setup.bash</code></td><td>source it (or add it to <code>env.sh</code>)</td></tr>
+<tr><td><code>in a venv: False</code>, mujoco missing</td><td>venv not activated</td><td><code>source .venv/bin/activate</code></td></tr>
+<tr><td>version is not 3.12</td><td>venv made with another Python (uv-managed, pyenv, conda)</td><td>delete <code>.venv</code>, recreate from <code>/usr/bin/python3</code></td></tr>
+<tr><td>rclpy OK, but <code>import yaml</code> (or similar) fails inside ROS code</td><td>venv made without <code>--system-site-packages</code></td><td>recreate with the flag (or edit <code>include-system-site-packages = true</code> in <code>.venv/pyvenv.cfg</code>)</td></tr>
+</table>
+
+<div class="callout ros2"><div class="callout-title">Looking ahead to ROS 2</div>
+<p>NumPy appears twice on such a system: apt's version in <code>/usr/lib/python3/dist-packages</code> and the NumPy 2.x
+that pip installs into the venv as a MuJoCo dependency. Inside the venv, the venv's copy wins. Pure-Python ROS code does
+not care, but a ROS package with a <em>compiled</em> extension built against NumPy 1.x can fail with a message like "A
+module that was compiled using NumPy 1.x cannot be run in NumPy 2.x". If you hit that, pinning
+<code>python -m pip install "numpy&lt;2"</code> in the venv is the usual workaround — then re-run
+<code>check_env.py</code> to confirm MuJoCo still imports. (The author could not test this combination without ROS; check
+it on your machine.)</p></div>
+
+<h2>colcon and venvs: the gotchas</h2>
+
+<p>For this chapter's examples you do not need to build anything: you run the bridge with
+<code>python arm_bridge_node.py</code> in a terminal where ROS is sourced and the venv is active. That is the simplest,
+most debuggable setup and is what lesson <a href="14-03-bridge-node.html">14.3</a> does. Once you package your node as
+a proper ROS package (built by <code>colcon</code>, started with <code>ros2 run</code> or a launch file), three
+things can bite:</p>
+
+<ol>
+<li><strong>colcon wanders into the venv.</strong> colcon searches the whole workspace for packages. If your venv
+lives inside the workspace, tell colcon to skip it — the ROS documentation recommends an empty marker file:
+<pre><code class="language-bash">touch .venv/COLCON_IGNORE</code></pre></li>
+<li><strong><code>ros2 run</code> may use the wrong Python.</strong> For Python packages, the launcher script that
+<code>ros2 run</code> executes gets a "shebang" line (<code>#!...python3</code>) written at build time. If it points to
+<code>/usr/bin/python3</code>, your node runs outside the venv and fails with
+<code>ModuleNotFoundError: No module named 'mujoco'</code>. Two common remedies: build with the venv's interpreter
+(activate the venv, then <code>python -m colcon build</code>), or add this to your package's <code>setup.cfg</code> so
+the launcher uses whichever <code>python3</code> is first on <code>PATH</code>:
+<pre><code class="language-bash">[build_scripts]
+executable = /usr/bin/env python3</code></pre></li>
+<li><strong>Source the workspace overlay after building.</strong> After <code>colcon build</code>, run
+<code>source install/setup.bash</code> (after the Jazzy setup and the venv) so ROS finds your package.</li>
+</ol>
+
+<div class="callout best-practice"><div class="callout-title">Best practice</div>
+<p>Keep the venv <em>next to</em> your ROS workspace (for example <code>~/mujoco_course/.venv</code> and
+<code>~/ros2_ws/</code>) rather than inside <code>~/ros2_ws/src</code>. Fewer surprises with colcon, and you can delete
+and rebuild either one independently.</p></div>
+
+<h2>VS Code on Ubuntu</h2>
+<p>The VS Code habits from lesson <a href="00-06-vscode.html">0.6</a> carry over, with two additions:</p>
+<ul>
+<li>Start VS Code from a terminal where ROS is sourced (<code>source env.sh</code>, then <code>code .</code>). VS Code
+inherits that terminal's environment, so programs you run from it see <code>PYTHONPATH</code> and the other ROS
+variables.</li>
+<li>Select <code>.venv/bin/python</code> as the interpreter (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>P</kbd> →
+"Python: Select Interpreter"). For auto-completion of <code>rclpy</code>, add the ROS path to the workspace setting
+<code>python.analysis.extraPaths</code>, e.g. <code>["/opt/ros/jazzy/lib/python3.12/site-packages"]</code>.</li>
+</ul>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>If you later install PX4's ROS 2 tooling (for example the <code>px4_msgs</code> package built in your workspace), it
+joins the same environment through <code>source install/setup.bash</code>. One venv with
+<code>--system-site-packages</code> serves MuJoCo, your RL libraries and ROS together.</p></div>
+
+<h2>Summary</h2>
+<ul>
+<li>Ubuntu 24.04's system Python 3.12 is the interpreter ROS 2 Jazzy was built for; base your venv on it.</li>
+<li><code>python3 -m venv --system-site-packages .venv</code> (or <code>uv venv --system-site-packages --python
+/usr/bin/python3.12 .venv</code>) gives you pip packages and apt packages together.</li>
+<li>Every terminal: <code>source /opt/ros/jazzy/setup.bash</code>, then <code>source .venv/bin/activate</code>.</li>
+<li>Verify with <code>check_env.py</code>; each wrong line points at one missing step.</li>
+<li>With colcon: <code>COLCON_IGNORE</code> in the venv, and make sure <code>ros2 run</code> uses the venv's
+<code>python3</code>.</li>
+</ul>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>On Ubuntu 24.04 you type <code>pip install mujoco</code>
+without a venv and get <code>error: externally-managed-environment</code>. Should you add
+<code>--break-system-packages</code>?</p>
+<details class="solution"><summary>Show Solution</summary><p>No. The error is Ubuntu protecting the system Python that apt
+(and ROS) depend on. Create a venv with <code>python3 -m venv --system-site-packages .venv</code>, activate it, and
+install there.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>A classmate created their venv with
+<code>uv venv --python 3.12</code>, and uv downloaded a Python 3.12 for them. <code>import rclpy</code> works but a ROS
+node crashes in a compiled module. What is the likely cause?</p>
+<details class="solution"><summary>Show Solution</summary><p>The venv is not based on Ubuntu's <code>/usr/bin/python3.12</code>
+and does not include system site-packages. ROS's compiled packages were built for the system interpreter (and its apt
+libraries). Recreate it with <code>uv venv --system-site-packages --python /usr/bin/python3.12 .venv</code>.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p><code>python my_node.py</code> works, but after packaging,
+<code>ros2 run my_pkg my_node</code> fails with <code>No module named 'mujoco'</code>. Why?</p>
+<details class="solution"><summary>Show Solution</summary><p>The launcher created by colcon starts with a shebang for
+<code>/usr/bin/python3</code>, which does not see the venv. Build with the venv's interpreter
+(<code>python -m colcon build</code> with the venv active) or set
+<code>[build_scripts] executable = /usr/bin/env python3</code> in <code>setup.cfg</code>.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

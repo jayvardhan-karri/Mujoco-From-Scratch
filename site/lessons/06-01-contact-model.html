@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="6.1">
+<article class="lesson">
+
+<p>Since chapter 2, boxes have landed on floors and balls have bounced without you thinking about how. Contact is, in
+fact, the hardest part of any physics simulator, and the place where simulators differ the most. MuJoCo's approach is
+unusual, and once you understand it, a lot of its behaviour (small penetrations, objects "creeping" on slopes,
+parameters called <code>solref</code> and <code>solimp</code>) stops being mysterious. This lesson gives you the
+mental model; the rest of the chapter turns it into practical skills.</p>
+
+<h2>Two problems: finding contacts and resolving them</h2>
+
+<p>Every timestep, MuJoCo has to answer two separate questions:</p>
+<ol>
+<li><strong>Collision detection</strong>: which geoms are touching or overlapping, where, and how deeply? This is
+pure geometry.</li>
+<li><strong>Contact resolution</strong>: what forces must act at those contacts so that objects don't fall through
+each other, and friction behaves like friction? This is physics.</li>
+</ol>
+
+<h3>Collision detection in three phases</h3>
+
+<p>Checking every pair of geoms in detail would be far too slow for a scene with hundreds of geoms, so the work is done
+in stages that discard pairs as cheaply as possible:</p>
+
+<ul>
+<li><strong>Broad phase</strong> — quick bounding-box tests (MuJoCo uses a sweep-and-prune algorithm) remove pairs
+that are obviously far apart. Pairs that are not <em>allowed</em> to collide (lesson
+<a href="06-02-collision-filtering.html">6.2</a>) are removed here too.</li>
+<li><strong>Mid phase</strong> — for meshes and other complex geoms, a hierarchy of bounding volumes narrows the
+search to the parts that might touch.</li>
+<li><strong>Narrow phase</strong> — exact geometric tests for the remaining pairs. Simple shape pairs
+(sphere–plane, box–box, capsule–capsule, …) have dedicated functions; general convex shapes and meshes use a
+general-purpose convex collision algorithm. Each test produces zero or more <em>contacts</em>.</li>
+</ul>
+
+<p>The result is the <strong>contact list</strong>: <code>data.contact</code>, of which the first
+<code>data.ncon</code> entries are valid for the current step.</p>
+
+<h3>Contacts as soft constraints</h3>
+
+<p>Many game-style physics engines resolve contacts with springs ("penalty methods") or with rules that push objects
+apart after they overlap. MuJoCo does something more principled: all contacts, joint limits and equality constraints
+(<a href="05-07-equality.html">lesson 5.7</a>) are treated together as <strong>constraints</strong>, and at every step
+an optimizer computes the constraint forces that best satisfy all of them at once — respecting that contacts can only
+push (never pull), and that friction forces must stay inside the <strong>friction cone</strong> (tangential force ≤ μ
+× normal force).</p>
+
+<p>The constraints are <em>soft</em>: instead of demanding "zero penetration, now", MuJoCo asks for the penetration to
+be corrected over a short time, like a very stiff spring–damper. A small overlap is therefore allowed and expected. In
+exchange, the problem stays smooth and well-behaved, which makes the simulation fast and stable and — a major reason
+for MuJoCo's popularity in robotics and RL — makes the physics a smooth function of the state.</p>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div>
+<p>In MuJoCo, objects in contact always overlap a little. That is not a bug: it is how the soft-constraint model works.
+How much they overlap, and how quickly the overlap is pushed back, is controlled by <code>solref</code> and
+<code>solimp</code> (<a href="06-04-solref-solimp.html">lesson 6.4</a>).</p></div>
+
+<h2>Watching a contact happen</h2>
+
+<p>Let's drop a 10 cm ball from 0.5 m and print what MuJoCo knows about its contact:</p>
+
+<pre data-file="examples/ch06/contact_basics.py"><code class="language-python">"""Drop a ball on the floor and watch MuJoCo's contacts appear."""
+import mujoco
+import numpy as np
+
+XML = """
+&lt;mujoco&gt;
+  &lt;worldbody&gt;
+    &lt;geom name="floor" type="plane" size="2 2 0.1"/&gt;
+    &lt;body name="ball" pos="0 0 0.5"&gt;
+      &lt;freejoint/&gt;
+      &lt;geom name="ball" type="sphere" size="0.1" mass="1"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;
+"""
+model = mujoco.MjModel.from_xml_string(XML)
+data = mujoco.MjData(model)
+
+print("  time   height   ncon   contact dist (negative = penetration)")
+for step in range(1, 1001):
+    mujoco.mj_step(model, data)
+    if step in (100, 140, 145, 150, 160, 200, 500, 1000):
+        dist = data.contact[0].dist if data.ncon else float("nan")
+        print(f"{data.time:6.3f}  {data.qpos[2]:7.4f}  {data.ncon:4d}   {dist * 1000:8.3f} mm")
+
+c = data.contact[0]
+print("\nthe contact at rest:")
+print("  geoms   :", mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, c.geom[0]), "+",
+      mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, c.geom[1]))
+print("  position:", np.round(c.pos, 5))
+print("  normal  :", c.frame[:3], " (first row of the contact frame)")
+print("  dim     :", c.dim, " friction:", c.friction)</code></pre>
+<pre class="output">  time   height   ncon   contact dist (negative = penetration)
+ 0.200   0.3018     0        nan mm
+ 0.280   0.1127     0        nan mm
+ 0.290   0.0881     1     -8.466 mm
+ 0.300   0.0804     1    -18.986 mm
+ 0.320   0.0844     1    -16.312 mm
+ 0.400   0.0988     1     -1.292 mm
+ 1.000   0.0996     1     -0.367 mm
+ 2.000   0.0996     1     -0.367 mm
+
+the contact at rest:
+  geoms   : floor + ball
+  position: [ 0.       0.      -0.00018]
+  normal  : [0. 0. 1.]  (first row of the contact frame)
+  dim     : 3  friction: [1.e+00 1.e+00 5.e-03 1.e-04 1.e-04]</pre>
+
+<p>Before the impact (t ≤ 0.28 s), <code>ncon</code> is 0: the contact list is empty. At the moment of impact a
+contact appears. Its <code>dist</code> field is the signed distance between the two surfaces: negative means
+penetration. The ball arrives at about 2.8 m/s and briefly sinks almost 2 cm into the floor, then the soft constraint
+pushes it back out, and at rest it sits with a steady 0.37 mm overlap — the ball's centre is at 0.0996 instead of the
+"geometric" 0.1. (The <code>dist</code> value describes the state at the start of the last step, like the sensors in
+<a href="05-04-sensors.html">lesson 5.4</a>, so it doesn't exactly match the height printed next to it.)</p>
+
+<p>The bottom of the output shows the most useful fields of an <code>MjContact</code>:</p>
+<ul>
+<li><code>geom</code> — the two geom ids (also available as <code>geom1</code> and <code>geom2</code>).</li>
+<li><code>pos</code> — the contact point, in the world frame, halfway between the two surfaces (hence the tiny
+negative z).</li>
+<li><code>frame</code> — a 3×3 rotation stored as 9 numbers. Its first row is the <strong>contact normal</strong>,
+pointing from the first geom to the second; the other two rows span the tangent plane.</li>
+<li><code>dim</code> — how many force components this contact has (3 = normal + 2 friction directions; see
+<a href="06-03-friction.html">lesson 6.3</a>).</li>
+<li><code>friction</code> — five coefficients: two sliding, one torsional, two rolling.</li>
+</ul>
+
+<p>Reading contact <em>forces</em> needs one more function, <code>mj_contactForce</code>; that's
+<a href="06-05-reading-contacts.html">lesson 6.5</a>.</p>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p><code>data.contact</code> is a pre-allocated buffer that is larger than the number of active contacts. Always loop
+over <code>data.contact[:data.ncon]</code> (or <code>range(data.ncon)</code>); entries past <code>ncon</code> contain
+leftovers and are meaningless.</p></div>
+
+<h2>The constraint solver</h2>
+
+<p>The optimization problem is solved by one of three algorithms, chosen with
+<code>&lt;option solver="..."/&gt;</code>:</p>
+
+<table>
+<tr><th>Solver</th><th>In one sentence</th></tr>
+<tr><td><code>Newton</code> (default)</td><td>Uses second-order information; converges in very few iterations; the best
+default for most robots.</td></tr>
+<tr><td><code>CG</code></td><td>Conjugate gradient: cheaper iterations, more of them; can win on very large
+models.</td></tr>
+<tr><td><code>PGS</code></td><td>Projected Gauss–Seidel, the classic method of game engines; usually the slowest to
+converge here.</td></tr>
+</table>
+
+<p>A second choice is the shape of the friction cone, <code>&lt;option cone="..."/&gt;</code>: <code>pyramidal</code>
+(the default) approximates the circular cone with a pyramid, <code>elliptic</code> uses the true cone. The docs
+describe elliptic cones as the better model of reality; you'll see a concrete difference on a ramp in
+<a href="06-03-friction.html">lesson 6.3</a>. Lesson <a href="06-07-performance.html">6.7</a> measures how these
+choices affect speed. For the full mathematics, read the
+<a href="https://mujoco.readthedocs.io/en/latest/computation/index.html#contact">Contact</a> and constraint sections
+of the Computation chapter.</p>
+
+<div class="callout advanced"><div class="callout-title">For advanced readers</div>
+<p>Why does MuJoCo use soft constraints at all? Hard (complementarity) contact models are discontinuous: forces jump
+the instant two objects touch, which makes the problem hard to solve and its results non-smooth. MuJoCo's convex
+formulation always has a unique solution and changes smoothly with the state, which also makes finite-difference
+derivatives of the dynamics meaningful — useful for optimal control and model-based RL. The price is a small,
+tunable amount of penetration and slip.</p></div>
+
+<h2>Speculative contacts (MuJoCo 4)</h2>
+
+<p>Discrete collision detection only looks at where objects <em>are</em> at each step. A small object moving fast can
+be in front of a thin wall at one step and behind it at the next, and no contact is ever found. This is called
+<strong>tunnelling</strong>. MuJoCo 4.0 added <strong>speculative contacts</strong>: for fast-moving convex geoms, it
+creates contacts <em>before</em> the impact so the solver can stop the object in time. They are off by default and
+enabled with a flag:</p>
+
+<pre><code class="language-xml">&lt;option&gt;
+  &lt;flag speculative="enable"/&gt;
+&lt;/option&gt;</code></pre>
+
+<pre data-file="examples/ch06/speculative_tunneling.py"><code class="language-python">"""Fast ball vs wall: tunnelling, and MuJoCo 4's speculative contacts."""
+import mujoco
+
+XML = """
+&lt;mujoco&gt;
+  &lt;option gravity="0 0 0"&gt;
+    &lt;flag speculative="{flag}"/&gt;
+  &lt;/option&gt;
+  &lt;worldbody&gt;
+    &lt;geom name="wall" type="box" pos="1 0 0" size="0.05 0.5 0.5"/&gt;   &lt;!-- 10 cm thick --&gt;
+    &lt;body name="ball"&gt;
+      &lt;freejoint/&gt;
+      &lt;geom type="sphere" size="0.02" mass="0.1"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;
+"""
+print("speed    distance/step   speculative=disable   speculative=enable")
+for speed in [5, 10, 20, 40, 80]:
+    result = []
+    for flag in ["disable", "enable"]:
+        model = mujoco.MjModel.from_xml_string(XML.format(flag=flag))
+        data = mujoco.MjData(model)
+        data.qvel[0] = speed                      # fly along +x towards the wall
+        for _ in range(750):                      # 1.5 s
+            mujoco.mj_step(model, data)
+        result.append("went through" if data.qpos[0] &gt; 1.0 else "stopped")
+    step_cm = speed * model.opt.timestep * 100
+    print(f"{speed:3d} m/s   {step_cm:5.1f} cm         {result[0]:20s}  {result[1]}")</code></pre>
+<pre class="output">speed    distance/step   speculative=disable   speculative=enable
+  5 m/s     1.0 cm         stopped               stopped
+ 10 m/s     2.0 cm         stopped               stopped
+ 20 m/s     4.0 cm         went through          stopped
+ 40 m/s     8.0 cm         went through          stopped
+ 80 m/s    16.0 cm         went through          stopped</pre>
+
+<p>The wall is 10 cm thick and the ball 4 cm across. Without speculative contacts, a ball at 20 m/s or more ends up
+on the far side. Note that tunnelling already happened at 20 m/s, where the ball moves only 4 cm per step — less than
+the wall's thickness: once the ball's centre is more than halfway into the wall after one step, the "shortest way
+out" is through the other side. With speculative contacts enabled, every speed is stopped.</p>
+
+<div class="callout mj4"><div class="callout-title">MuJoCo 4 note</div>
+<p>The <code>speculative</code> flag is new in MuJoCo 4.0; older versions reject it as an unknown attribute. It is not
+magic: contacts are still soft, and in our own tests a very thin wall (2 cm) still leaked at some speeds with the flag
+enabled. For thin, fast objects, also consider a smaller timestep or thicker collision geometry.</p></div>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>A racing drone flying at 20 m/s moves 4 cm per 2 ms step — comparable to a thin pole or a gate frame. If your
+obstacle course (<a href="11-09-obstacle-course.html">lesson 11.9</a>) uses thin geoms, test whether a fast drone can
+fly straight through them, and enable speculative contacts or thicken the collision geoms if it can.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>A box rests on the floor. Its centre is at
+z = 0.0499 m, but its half-height is 0.05 m. Is the simulation broken?</p>
+<details class="solution"><summary>Show Solution</summary><p>No. MuJoCo's soft contacts allow a small steady
+penetration (here 0.1 mm). It can be reduced with stiffer <code>solref</code>/<code>solimp</code> settings, but never
+exactly to zero.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>What is wrong with this loop?</p>
+<pre><code class="language-python">for contact in data.contact:
+    print(contact.geom, contact.dist)</code></pre>
+<details class="solution"><summary>Show Solution</summary><p>It iterates over the whole pre-allocated buffer, not just
+the active contacts. Use <code>for contact in data.contact[:data.ncon]:</code>.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>Which phase of collision detection removes the pair
+"left wheel – right wheel" of a car whose wheels are 1.5 m apart?</p>
+<details class="solution"><summary>Show Solution</summary><p>The broad phase: their bounding boxes don't overlap, so
+the pair is discarded before any exact geometry is computed.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

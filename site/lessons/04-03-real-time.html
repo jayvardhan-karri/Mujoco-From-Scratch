@@ -1,0 +1,284 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="4.3">
+<article class="lesson">
+
+<p>MuJoCo has no idea what time it is in your room. It only knows <code>data.time</code>, which goes up by exactly
+<code>model.opt.timestep</code> on every <code>mj_step</code>, however long that step took to compute. Most of the
+time this is wonderful: a reinforcement-learning run can simulate hours of robot experience in minutes. But when a human
+is watching, the simulation must be slowed down to match the wall clock, or the ball is at the bottom of the ramp before
+the window has even appeared. This lesson builds a proper <strong>real-time loop</strong> for the passive viewer, with
+slow motion and fast-forward, and shows what happens when your PC can't keep up.</p>
+
+<h2>Two clocks</h2>
+
+<ul>
+<li><strong>Simulated time</strong> (<code>data.time</code>): time inside the simulated world. Advances by the timestep
+on each step.</li>
+<li><strong>Wall-clock time</strong>: time on the clock on your wall. In Python, measure it with
+<code>time.perf_counter()</code>, which returns seconds as a float from a high-resolution clock. Only differences
+between two calls are meaningful.</li>
+</ul>
+
+<p>Running in <em>real time</em> means keeping the two in step: after 3 seconds on the wall clock, the simulation should
+be at 3 seconds too. How far apart they are when nothing slows MuJoCo down?</p>
+
+<pre data-file="examples/ch04/too_fast.py"><code class="language-python">"""How fast does MuJoCo simulate when nothing slows it down?"""
+import time
+from pathlib import Path
+
+import mujoco
+
+XML_PATH = Path(__file__).parent / "demo_scene.xml"
+model = mujoco.MjModel.from_xml_path(str(XML_PATH))
+data = mujoco.MjData(model)
+
+wall_start = time.perf_counter()
+while data.time &lt; 5.0:
+    mujoco.mj_step(model, data)
+wall = time.perf_counter() - wall_start
+
+print(f"simulated time: {data.time:.3f} s")
+print(f"wall-clock time: {wall:.3f} s")
+print(f"speed: {data.time / wall:.0f}x faster than real time")</code></pre>
+<pre class="output">simulated time: 5.002 s
+wall-clock time: 0.042 s
+speed: 118x faster than real time</pre>
+
+<p>On this PC (a laptop with a mobile RTX&nbsp;3050&nbsp;Ti, while other programs were busy) five seconds of the demo
+scene took a few hundredths of a second: the simulation runs tens to hundreds of times faster than real time. Your
+number will be different, and it changes from run to run, but it will be far above 1. (The <code>5.002</code> instead of
+<code>5.000</code> is the floating-point rounding from the previous lesson: after 2500 steps <code>data.time</code> is a
+hair below 5.0, so the loop takes one more step.)</p>
+
+<h2>Why <code>sleep(timestep)</code> isn't good enough</h2>
+
+<p>In lesson <a href="04-02-passive-viewer.html">4.2</a> we slept one timestep after each step. That has two
+problems:</p>
+
+<ol>
+<li><strong>It drifts.</strong> Each iteration takes <em>step time + sync time + sleep time</em>, so the loop is always
+slower than real time, by an amount that depends on your PC.</li>
+<li><strong>It syncs far too often.</strong> With a 2&nbsp;ms timestep we call <code>viewer.sync()</code> 500 times per
+second, but a monitor only shows about 60 pictures per second. Most of that copying is wasted.</li>
+</ol>
+
+<p>The fix is to decouple the two rates: run the <strong>physics at 500&nbsp;Hz</strong> (the timestep) but
+<strong>draw at about 60&nbsp;Hz</strong>, doing several physics steps per frame, and to sleep until a
+<em>target</em> wall-clock time instead of for a fixed duration.</p>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div><p>Physics rate and frame rate are
+independent. The timestep is chosen for <em>accuracy and stability</em> (chapter 6); the frame rate is chosen for
+<em>human eyes</em>. With timestep 0.002&nbsp;s and 60&nbsp;fps you do
+<code>round((1/60) / 0.002)</code> = 8 physics steps per frame.</p></div>
+
+<h2>A pacing loop you can measure</h2>
+
+<p>To see the numbers, here is the pacing logic without a window. A <code>time.sleep(draw_cost)</code> stands in for
+<code>viewer.sync()</code>, so we can also pretend to have a slow PC:</p>
+
+<pre data-file="examples/ch04/realtime_pacing.py"><code class="language-python">"""Pace a simulation to wall-clock time: physics at 500 Hz, frames at ~60 Hz.
+
+No window here, so we can print timing statistics. The "draw" step is faked
+with a sleep that pretends drawing one frame costs `draw_cost` seconds.
+"""
+import time
+from pathlib import Path
+
+import mujoco
+
+XML_PATH = Path(__file__).parent / "demo_scene.xml"
+model = mujoco.MjModel.from_xml_path(str(XML_PATH))
+data = mujoco.MjData(model)
+
+FRAME_DT = 1 / 60   # we want to show about 60 frames per wall-clock second
+
+
+def run(duration, speed=1.0, draw_cost=0.002):
+    mujoco.mj_resetData(model, data)
+    # Sim time to advance per frame: speed &gt; 1 means more physics per frame.
+    steps_per_frame = max(1, round(speed * FRAME_DT / model.opt.timestep))
+    wall_start, sim_start = time.perf_counter(), data.time
+    frames = late_frames = 0
+    while data.time - sim_start &lt; duration:
+        for _ in range(steps_per_frame):
+            mujoco.mj_step(model, data)
+        time.sleep(draw_cost)                 # stand-in for viewer.sync()
+        frames += 1
+
+        # When *should* this moment of sim time be on screen?
+        target = wall_start + (data.time - sim_start) / speed
+        wait = target - time.perf_counter()
+        if wait &gt; 0:
+            time.sleep(wait)                  # early: wait for the wall clock
+        else:
+            late_frames += 1                  # late: the PC can't keep up
+    wall = time.perf_counter() - wall_start
+    sim = data.time - sim_start
+    print(f"speed {speed:&lt;4} draw {draw_cost * 1000:2.0f} ms, {steps_per_frame:2d} steps/frame: "
+          f"sim {sim:.2f} s in {wall:.2f} s wall -&gt; factor {sim / wall:.2f}, "
+          f"{frames / wall:.0f} fps, late frames {late_frames}/{frames}")
+
+
+run(2.0)                    # real time
+run(1.0, speed=0.25)        # slow motion: 1 s of sim takes 4 s
+run(4.0, speed=4.0)         # fast forward: 4 s of sim in 1 s
+run(2.0, draw_cost=0.030)   # a "slow PC": every frame costs 30 ms to draw</code></pre>
+<pre class="output">speed 1.0  draw  2 ms,  8 steps/frame: sim 2.00 s in 2.00 s wall -&gt; factor 1.00, 62 fps, late frames 0/125
+speed 0.25 draw  2 ms,  2 steps/frame: sim 1.00 s in 4.00 s wall -&gt; factor 0.25, 62 fps, late frames 0/250
+speed 4.0  draw  2 ms, 33 steps/frame: sim 4.03 s in 1.01 s wall -&gt; factor 4.00, 61 fps, late frames 0/61
+speed 1.0  draw 30 ms,  8 steps/frame: sim 2.00 s in 3.85 s wall -&gt; factor 0.52, 33 fps, late frames 125/125</pre>
+
+<p>How the loop works, one frame at a time:</p>
+<ol>
+<li>Do <code>steps_per_frame</code> physics steps.</li>
+<li>Draw (here: pretend to).</li>
+<li>Compute when this moment of simulated time <em>should</em> be on screen:
+<code>target = wall_start + (data.time - sim_start) / speed</code>.</li>
+<li>If we are early, sleep the difference. If we are late, don't sleep — and count a late frame.</li>
+</ol>
+
+<p>Because the target is computed from the <em>start</em> of the run, small timing errors never accumulate: if one
+sleep overshoots by half a millisecond, the next one is half a millisecond shorter. That's why the first line shows a
+real-time factor of exactly 1.00.</p>
+
+<p>The <code>speed</code> factor gives slow motion and fast forward for free. The trick is to change the amount of
+physics per frame, not the frame rate:</p>
+
+<table>
+<tr><th>speed</th><th>sim time per frame</th><th>steps per frame</th><th>effect</th></tr>
+<tr><td>1.0</td><td>16.7 ms</td><td>8</td><td>real time</td></tr>
+<tr><td>0.25</td><td>4.2 ms</td><td>2</td><td>4× slow motion, still ~60 fps</td></tr>
+<tr><td>4.0</td><td>66.7 ms</td><td>33</td><td>4× fast forward, still ~60 fps</td></tr>
+</table>
+
+<p>(Because 16.7&nbsp;ms isn't a whole number of 2&nbsp;ms steps, 8 steps give 16&nbsp;ms per frame, which is why the
+output shows 62&nbsp;fps rather than 60. Nobody can see the difference.) The handful of late frames you may see in the
+slow-motion line are the operating system occasionally waking the program up a little late; they are harmless because
+the next frame catches up. Timing output like this varies from run to run.</p>
+
+<div class="callout note"><div class="callout-title">Note</div><p>On Windows, Python 3.11 and newer use a
+high-resolution timer for <code>time.sleep</code>, so sleeps of a few milliseconds are reasonably accurate. Older Python
+versions on Windows were often limited by the default Windows timer tick of about 15&nbsp;ms, which made smooth
+real-time loops much harder.</p></div>
+
+<h2>When the PC can't keep up</h2>
+
+<p>Look at the last line of the output: every frame costs 30&nbsp;ms to "draw", but a frame is supposed to last only
+16&nbsp;ms. The loop can never sleep, all 125 frames are late, and 2&nbsp;s of simulation take about 3.8&nbsp;s: a real-time
+factor of 0.52. The simulation is still <em>correct</em> — exactly the same physics, the same final state — it is just
+shown in slow motion.</p>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div><p>Running slower than real time never
+changes the physics. <code>data.time</code> and the results depend only on the number of steps, not on how long they
+took. Real time is purely about <em>presentation</em>.</p></div>
+
+<p>When your loop is too slow, the choices are:</p>
+<ul>
+<li><strong>Accept slow motion.</strong> Often fine for debugging.</li>
+<li><strong>Draw less often.</strong> Sync every 2nd or 3rd frame (e.g. 30&nbsp;fps): fewer draws per simulated
+second.</li>
+<li><strong>Make each step cheaper.</strong> A bigger timestep (if stable), simpler collision geometry, fewer contacts
+— chapter 6 covers this.</li>
+<li><strong>Don't run in real time at all.</strong> Simulate as fast as possible and record a video afterwards
+(lesson <a href="04-07-videos.html">4.7</a>).</li>
+</ul>
+
+<h2>The real-time viewer loop</h2>
+
+<p>Here is the same loop with a real viewer, set to half speed:</p>
+
+<pre data-file="examples/ch04/realtime_viewer.py"><code class="language-python">"""A real-time passive-viewer loop with a speed factor (slow motion / fast forward)."""
+import time
+from pathlib import Path
+
+import mujoco
+import mujoco.viewer
+
+XML_PATH = Path(__file__).parent / "demo_scene.xml"
+SPEED = 0.5          # 1.0 = real time, 0.5 = half speed, 2.0 = double speed
+FRAME_DT = 1 / 60    # draw about 60 frames per second
+MAX_LAG = 0.1        # if we fall this far behind (s), stop trying to catch up
+
+model = mujoco.MjModel.from_xml_path(str(XML_PATH))
+data = mujoco.MjData(model)
+steps_per_frame = max(1, round(SPEED * FRAME_DT / model.opt.timestep))
+
+with mujoco.viewer.launch_passive(model, data) as viewer:
+    wall_start, sim_start = time.perf_counter(), data.time
+    while viewer.is_running():
+        for _ in range(steps_per_frame):
+            mujoco.mj_step(model, data)
+        viewer.sync()
+
+        target = wall_start + (data.time - sim_start) / SPEED
+        wait = target - time.perf_counter()
+        if wait &gt; 0:
+            time.sleep(wait)
+        elif -wait &gt; MAX_LAG:
+            # Badly behind (slow PC, window dragged, breakpoint...): re-sync
+            # the clocks instead of fast-forwarding to catch up.
+            wall_start, sim_start = time.perf_counter(), data.time</code></pre>
+
+<p>Run it and the ball rolls down the ramp in graceful slow motion; change <code>SPEED</code> to 1.0 or 3.0 and run
+again. There is one addition compared with the measuring script: the <strong>re-sync</strong> rule. Suppose the loop
+gets stuck for a second — you dragged the window, or stopped at a breakpoint in VS Code. When it resumes it is a whole
+second behind, and our "never sleep when late" rule would make it run flat-out until it catches up: a sudden
+fast-forward burst. Instead, if we're more than <code>MAX_LAG</code> = 0.1&nbsp;s behind, we restart the reference
+clocks from "now" and continue in real time from there.</p>
+
+<div class="callout note"><div class="callout-title">Note</div><p>This is also how MuJoCo's own managed viewer
+(<code>launch</code>) paces itself. In <code>mujoco/viewer.py</code> you'll find <code>MAX_SYNC_MISALIGN = 0.1</code>
+(re-sync when more than 0.1&nbsp;s out of step) and a list of speed settings, <code>PERCENT_REALTIME</code>, from 100%
+down to 0.1% — the values the <kbd>=</kbd> and <kbd>-</kbd> keys step through. So the managed viewer can slow down, but
+never runs faster than real time. Reading the source of the tools you use is a superpower; it's plain Python.</p></div>
+
+<div class="callout warning"><div class="callout-title">Warning</div><p>Never put real-time pacing (any
+<code>sleep</code>) in code that trains a policy, runs a parameter sweep, or produces data. It just wastes time: those
+loops should run as fast as the CPU allows. Keep pacing in the "watch it" scripts only.</p></div>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div><p>A real flight controller runs its control
+loop at a fixed rate, say 500&nbsp;Hz, against <em>its</em> clock. In simulation, tie your controller to
+<strong>simulated</strong> time — compute new motor commands every N steps — never to <code>perf_counter</code>.
+Then your controller behaves identically whether the sim runs at 0.25×, 1× or 300× real time, and the results you get
+while watching match the results you get while training.</p></div>
+
+<div class="callout ros2"><div class="callout-title">Looking ahead to ROS 2</div><p>ROS 2 has the same distinction
+built in: nodes can run on wall time or on a <code>/clock</code> topic published by the simulator
+(<code>use_sim_time:=true</code>). A MuJoCo bridge publishes <code>data.time</code> on <code>/clock</code>, and every
+other node then lives on simulated time — fast or slow.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>Your timestep is 0.001&nbsp;s and you want to draw at
+50&nbsp;fps in real time. How many physics steps per frame? And at <code>speed = 2</code>?</p>
+<details class="solution"><summary>Show Solution</summary><p>A frame lasts 1/50 = 0.02&nbsp;s, so 0.02 / 0.001 =
+20 steps per frame. At double speed each frame must cover 0.04&nbsp;s of simulated time: 40 steps per
+frame.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>A classmate's slow laptop shows your simulation at 0.4×
+real time. Will their final ball position differ from yours?</p>
+<details class="solution"><summary>Show Solution</summary><p>No. The physics depends only on the model, the initial
+state and the number of steps. Real-time pacing only decides <em>when</em> frames are shown, not what is
+computed.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>Why does the pacing loop compute
+<code>target = wall_start + (data.time - sim_start) / speed</code> instead of simply calling
+<code>time.sleep(FRAME_DT)</code> after each frame?</p>
+<details class="solution"><summary>Show Solution</summary><p><code>sleep(FRAME_DT)</code> ignores the time spent
+stepping and drawing, so every frame would last longer than <code>FRAME_DT</code> and the simulation would drift slower
+than real time. Sleeping until an absolute target accounts for that work automatically and stops small errors from
+adding up.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

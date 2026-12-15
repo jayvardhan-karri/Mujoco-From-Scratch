@@ -1,0 +1,226 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="1.5">
+<article class="lesson">
+
+<p>"The camera is 10 cm in front of the drone." "The goal is 3 m north of the start." "The gripper is at
+(0.4, 0.1, 0.3)." Every position is <em>relative to something</em>. In robotics that "something" is a
+<strong>coordinate frame</strong>, and much of the work — and many of the bugs — is converting positions between frames.
+This lesson introduces frames, MuJoCo's conventions, and the two formulas you'll use for the rest of the course. Lesson
+1.6 then looks closely at the rotation part.</p>
+
+<h2>What is a frame?</h2>
+
+<p>A <strong>coordinate frame</strong> is an origin (a point) plus three perpendicular axes, x, y and z, each a unit
+direction. A position "in frame A" means "how far along A's x, y and z axes you have to go from A's origin".</p>
+
+<p>Two kinds of frames matter most:</p>
+<ul>
+<li>The <strong>world frame</strong>: fixed, shared by everything. In MuJoCo it's the frame of the
+<code>&lt;worldbody&gt;</code>.</li>
+<li><strong>Body frames</strong>: every body carries its own frame, which moves and rotates with it. For a drone: x
+forward, y left, z up through the top of the drone.</li>
+</ul>
+
+<figure><img src="../img/ch01/frames.png" alt="Two coordinate frames drawn as red, green and blue arrows: the world frame at the origin on a checkered floor, and a rotated body frame at a translucent blue box. The body's red x axis is parallel to the world's green y axis." width="600">
+<figcaption>The world frame (front) and a body frame (at the blue box), drawn by MuJoCo with
+<strong>red = x, green = y, blue = z</strong>. The box is at (2, 1, 0.5) and turned 90° about z, so its x axis points
+along the world's y axis. Made by <code>examples/ch01/render_frames.py</code>.</figcaption></figure>
+
+<h2>MuJoCo's conventions</h2>
+
+<ul>
+<li><strong>Z is up.</strong> Gravity points along −z. (Some graphics tools use y-up; MuJoCo, ROS and most robotics
+software use z-up.)</li>
+<li><strong>Right-handed axes.</strong> Point your right hand's index finger along x, middle finger along y: your thumb
+gives z. Equivalently, x × y = z (lesson 1.4). Never mix in a left-handed frame.</li>
+<li><strong>Positive rotation follows the right-hand rule</strong>: point your right thumb along the axis; your fingers
+curl in the positive direction. A positive rotation about z turns x towards y (counter-clockwise seen from above).</li>
+<li><strong>Units</strong>: metres and radians in the API (MJCF angles default to degrees, <a href="02-05-pos-orientation.html">lesson 2.5</a>).</li>
+<li>The colours above — <strong>x red, y green, z blue</strong> ("RGB = XYZ") — are the same in MuJoCo, RViz and most
+robotics tools.</li>
+</ul>
+
+<div class="callout ros2"><div class="callout-title">Looking ahead to ROS 2</div>
+<p>ROS uses the same conventions (<a href="https://www.ros.org/reps/rep-0103.html">REP 103</a>): right-handed,
+z up, body frames with x forward, y left, z up, SI units. That's convenient: MuJoCo and ROS agree out of the box. Beware
+of PX4 and many flight controllers, which use NED (x north/forward, y east/right, <strong>z down</strong>);
+<a href="https://www.ros.org/reps/rep-0103.html">REP 103</a> and the PX4 docs describe the conversion. You'll handle it
+in chapter 14.</p></div>
+
+<h2>From body frame to world frame</h2>
+
+<p>Describe a body's frame relative to the world by two things:</p>
+<ul>
+<li>its <strong>position</strong> <code>t</code>: where the body's origin is, in world coordinates (a 3-vector);</li>
+<li>its <strong>orientation</strong> <code>R</code>: a 3×3 <strong>rotation matrix</strong> whose <em>columns</em> are
+the body's x, y and z axes written in world coordinates.</li>
+</ul>
+
+<p>Then a point with body coordinates <code>p_body</code> has world coordinates</p>
+<p style="text-align:center"><strong>p_world = R · p_body + t</strong></p>
+<p>Read it as: "rotate the offset into world directions, then add the body's position". The reverse, world to body:</p>
+<p style="text-align:center"><strong>p_body = Rᵀ · (p_world − t)</strong></p>
+<p>"Subtract the body's position, then rotate back". The transpose <code>Rᵀ</code> undoes a rotation (for rotation
+matrices, the transpose <em>is</em> the inverse — lesson 1.6 shows why).</p>
+
+<pre data-file="examples/ch01/frames_point_in_body.py"><code class="language-python"># A point given in a body's frame, expressed in the world frame - and back again.
+import numpy as np
+
+
+def rot_z(angle):
+    """Rotation matrix for a rotation of `angle` radians about the z axis."""
+    c, s = np.cos(angle), np.sin(angle)
+    return np.array([[c, -s, 0.0],
+                     [s,  c, 0.0],
+                     [0.0, 0.0, 1.0]])
+
+
+# The body (say, a robot base) sits at t in the world, turned 90 degrees to the left (about +z).
+t = np.array([2.0, 1.0, 0.0])
+R = rot_z(np.radians(90))
+
+# A camera mounted 1 m in front of the body and 0.5 m up, in BODY coordinates.
+p_body = np.array([1.0, 0.0, 0.5])
+
+p_world = R @ p_body + t                      # body -&gt; world
+print("camera in world frame:", p_world.round(6))
+
+p_back = R.T @ (p_world - t)                  # world -&gt; body (R.T is the inverse of R)
+print("back in body frame   :", p_back.round(6))
+
+# The same with one 4x4 homogeneous transform
+T = np.eye(4)
+T[:3, :3] = R
+T[:3, 3] = t
+p_world_h = T @ np.append(p_body, 1.0)        # append a 1 -&gt; [x, y, z, 1]
+print("with 4x4 transform   :", p_world_h.round(6))
+print("T =\n", T.round(6))
+print("inverse transform    :", (np.linalg.inv(T) @ p_world_h).round(6))</code></pre>
+
+<pre class="output">camera in world frame: [2.  2.  0.5]
+back in body frame   : [1.  0.  0.5]
+with 4x4 transform   : [2.  2.  0.5 1. ]
+T =
+ [[ 0. -1.  0.  2.]
+ [ 1.  0.  0.  1.]
+ [ 0.  0.  1.  0.]
+ [ 0.  0.  0.  1.]]
+inverse transform    : [1.  0.  0.5 1. ]</pre>
+
+<p>Check it in your head with the figure: the body sits at (2, 1, 0) facing world +y (turned 90° left). A camera 1 m
+"in front" of it is therefore 1 m further along world y: (2, 2, 0.5). ✔</p>
+
+<h2>Homogeneous transforms: one 4×4 matrix</h2>
+
+<p>Carrying <code>R</code> and <code>t</code> around separately gets tedious, especially when you chain several frames
+(world → drone → gimbal → camera). The standard trick packs both into one 4×4 <strong>homogeneous
+transform</strong>:</p>
+
+<pre data-label="homogeneous transform"><code class="language-text">    ⎡ R   t ⎤        ⎡ x ⎤
+T = ⎣ 0   1 ⎦,  p̃ =  ⎢ y ⎥      (a point gets a 4th coordinate equal to 1)
+                     ⎢ z ⎥
+                     ⎣ 1 ⎦</code></pre>
+
+<p>Then <code>T @ p̃</code> computes R·p + t in a single matrix product, chaining frames is just multiplying matrices
+(<code>T_world_camera = T_world_drone @ T_drone_camera</code>), and <code>np.linalg.inv(T)</code> goes the other way. The
+program above shows both. You'll meet 4×4 transforms in ROS (<code>tf2</code>) and in many robotics libraries; MuJoCo
+itself stores position and orientation separately.</p>
+
+<div class="callout tip"><div class="callout-title">Tip</div>
+<p>Name transforms by their two frames, e.g. <code>T_world_body</code> = "maps body coordinates to world coordinates".
+Then chains are easy to check: in <code>T_a_b @ T_b_c</code> the inner letters match and cancel, giving
+<code>T_a_c</code>.</p></div>
+
+<h2>Checking against MuJoCo</h2>
+
+<p>MuJoCo computes every body's world frame for you (in <code>mj_forward</code>/<code>mj_step</code>):
+<code>data.xpos</code> holds the positions <code>t</code> and <code>data.xmat</code> the rotation matrices
+<code>R</code>, stored as 9 numbers in row order — use <code>.reshape(3, 3)</code> to get the matrix. A
+<strong>site</strong> is a named point attached to a body (<a href="02-12-sites-frames.html">lesson 2.12</a>), and MuJoCo
+also computes its world position, <code>data.site_xpos</code>. Let's verify our formula against it:</p>
+
+<pre data-file="examples/ch01/frames_check_mujoco.py"><code class="language-python"># Check our frame maths against MuJoCo: compute a site's world position by hand.
+import mujoco
+import numpy as np
+
+XML = """
+&lt;mujoco&gt;
+  &lt;worldbody&gt;
+    &lt;body name="base" pos="2 1 0" euler="0 0 90"&gt;
+      &lt;geom type="box" size="0.3 0.2 0.1"/&gt;
+      &lt;site name="camera" pos="1 0 0.5"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;
+"""
+model = mujoco.MjModel.from_xml_string(XML)
+data = mujoco.MjData(model)
+mujoco.mj_forward(model, data)                 # compute world positions/orientations
+
+t = data.body("base").xpos                     # body origin in the world frame
+R = data.body("base").xmat.reshape(3, 3)       # body orientation: stored as 9 numbers, row by row
+p_site_local = model.site("camera").pos        # site position in the body frame (from the XML)
+
+print("R =\n", R.round(6))
+print("by hand :", (R @ p_site_local + t).round(6))
+print("MuJoCo  :", data.site("camera").xpos.round(6))
+
+# World -&gt; body: where is a goal at the world origin, as seen from the base?
+goal_world = np.zeros(3)
+print("goal in base frame:", (R.T @ (goal_world - t)).round(6))</code></pre>
+
+<pre class="output">R =
+ [[ 0. -1.  0.]
+ [ 1.  0.  0.]
+ [ 0.  0.  1.]]
+by hand : [2.  2.  0.5]
+MuJoCo  : [2.  2.  0.5]
+goal in base frame: [-1.  2.  0.]</pre>
+
+<p>Our hand computation matches MuJoCo exactly. The last line converts a world point into the body frame: the world
+origin is 1 m <em>behind</em> the base (x = −1) and 2 m to its <em>left</em> (y = +2). That is the kind of number a robot
+actually needs: "where is the goal, relative to me?"</p>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div>
+<p>Two formulas cover most frame questions: <strong>body → world: R·p + t</strong> and <strong>world → body:
+Rᵀ·(p − t)</strong>. In MuJoCo, <code>t = data.xpos[i]</code> and <code>R = data.xmat[i].reshape(3, 3)</code> for
+body <code>i</code>. Lesson <a href="03-05-global-quantities.html">3.5</a> lists all the world-frame quantities MuJoCo
+provides.</p></div>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>Drone controllers constantly switch frames. Position errors are computed in the world frame ("I'm 2 m west of the
+waypoint"), but motor commands act in the body frame ("tilt forward"), and the IMU measures in the body frame. Converting
+a world-frame velocity into the body frame, <code>Rᵀ @ v_world</code>, is one of the first lines of most attitude and
+position controllers you'll write in chapter 11.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>A body is at <code>t = (1, 0, 0)</code> with no rotation
+(<code>R = I</code>). Where in the world is the point (0, 0, 2) of the body frame?</p>
+<details class="solution"><summary>Show Solution</summary><p>R·p + t = (0, 0, 2) + (1, 0, 0) = <strong>(1, 0, 2)</strong>.
+With no rotation, converting frames is just adding the offset.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>A drone faces world −x (yawed 180°). A tree is at world
+position 5 m in front of the drone, along world −x. In the drone's body frame, what is the tree's x coordinate: +5 or
+−5?</p>
+<details class="solution"><summary>Show Solution</summary><p><strong>+5</strong>. In the body frame, x is "forward",
+and the tree is in front of the drone. Formally, Rᵀ·(p − t) with R = Rz(180°) flips the sign of the world −5 offset.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>Use your right hand: which world direction does a positive
+rotation about +z turn the +y axis towards?</p>
+<details class="solution"><summary>Show Solution</summary><p>Towards <strong>−x</strong>. A positive rotation about z
+turns x → y and y → −x (counter-clockwise seen from above).</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

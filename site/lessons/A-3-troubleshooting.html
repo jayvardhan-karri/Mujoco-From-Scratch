@@ -1,0 +1,346 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="A.3">
+<article class="lesson">
+
+<p>When something goes wrong, search this page for the first line of your error message. Every MuJoCo message below
+is real: it was produced on purpose by the programs in <code>examples/chA/</code> with MuJoCo 4.1 (or, where noted, by
+Windows/PowerShell itself or quoted from MuJoCo's source code). Each entry gives the cause and the fix.</p>
+
+<h2>Reading a MuJoCo error</h2>
+<p>Model errors arrive as a Python <code>ValueError</code> whose text has two parts: what went wrong, and
+<strong>where</strong> — the element type, its name (or <code>''</code> if unnamed), its index, and the XML line number. The
+line number is the fastest way to the bug; giving elements names makes the message clearer still.</p>
+
+<h2>Errors triggered on purpose</h2>
+<pre data-file="examples/chA/trigger_errors.py"><code class="language-python">"""Trigger the most common MuJoCo errors on purpose and print the real messages.
+
+Every case catches its exception, so the script exits normally (exit code 0).
+"""
+import sys
+
+import mujoco
+import numpy as np
+
+sys.stdout.reconfigure(line_buffering=True)  # keep our prints in order with MuJoCo's C warnings
+
+
+def show(title, fn):
+    print(f"--- {title}")
+    try:
+        fn()
+        print("(no error)")
+    except Exception as e:
+        lines = [line for line in str(e).splitlines() if line.strip()]
+        print(f"{type(e).__name__}: " + "\n    ".join(lines[:3]))
+
+
+OK = "&lt;mujoco&gt;&lt;worldbody&gt;&lt;body name='b'&gt;&lt;freejoint/&gt;&lt;geom size='.1'/&gt;&lt;/body&gt;&lt;/worldbody&gt;&lt;/mujoco&gt;"
+model = mujoco.MjModel.from_xml_string(OK)
+data = mujoco.MjData(model)
+
+show("1. malformed XML (missing closing tag)",
+     lambda: mujoco.MjModel.from_xml_string("&lt;mujoco&gt;&lt;worldbody&gt;&lt;geom size='.1'&gt;&lt;/worldbody&gt;&lt;/mujoco&gt;"))
+show("2. misspelled attribute",
+     lambda: mujoco.MjModel.from_xml_string("&lt;mujoco&gt;&lt;worldbody&gt;&lt;geom szie='.1'/&gt;&lt;/worldbody&gt;&lt;/mujoco&gt;"))
+show("3. misspelled element",
+     lambda: mujoco.MjModel.from_xml_string("&lt;mujoco&gt;&lt;worldbody&gt;&lt;gemo size='.1'/&gt;&lt;/worldbody&gt;&lt;/mujoco&gt;"))
+show("4. moving body without mass",
+     lambda: mujoco.MjModel.from_xml_string(
+         "&lt;mujoco&gt;&lt;worldbody&gt;&lt;body&gt;&lt;joint/&gt;&lt;site/&gt;&lt;/body&gt;&lt;/worldbody&gt;&lt;/mujoco&gt;"))
+show("5. free joint not at the top level",
+     lambda: mujoco.MjModel.from_xml_string(
+         "&lt;mujoco&gt;&lt;worldbody&gt;&lt;body&gt;&lt;body&gt;&lt;freejoint/&gt;&lt;geom size='.1'/&gt;&lt;/body&gt;&lt;/body&gt;&lt;/worldbody&gt;&lt;/mujoco&gt;"))
+show("6. file not found", lambda: mujoco.MjModel.from_xml_path("no_such_model.xml"))
+show("7. mesh file not found",
+     lambda: mujoco.MjModel.from_xml_string(
+         "&lt;mujoco&gt;&lt;asset&gt;&lt;mesh file='missing.stl'/&gt;&lt;/asset&gt;&lt;worldbody/&gt;&lt;/mujoco&gt;"))
+show("8. wrong name in named access", lambda: data.body("robot"))
+show("9. wrong-sized array (qpos has 7 numbers here)", lambda: data.qpos.__setitem__(slice(None), [0, 0, 1]))
+show("10. Renderer bigger than the offscreen buffer", lambda: mujoco.Renderer(model, 1080, 1920))
+show("11. forgot `import mujoco.viewer`", lambda: mujoco.viewer)
+
+
+def jpg_texture():
+    with mujoco.MjVfs() as vfs:
+        vfs["wood.jpg"] = b"\xff\xd8\xff\xe0 (pretend JPEG bytes)"
+        mujoco.MjModel.from_xml_string(
+            "&lt;mujoco&gt;&lt;asset&gt;&lt;texture name='wood' type='2d' file='wood.jpg'/&gt;&lt;/asset&gt;&lt;worldbody/&gt;&lt;/mujoco&gt;", vfs=vfs)
+
+
+show("12. JPEG texture (only PNG and KTX are supported)", jpg_texture)
+
+
+def explode():
+    xml = """&lt;mujoco&gt;&lt;option timestep="0.05"/&gt;&lt;worldbody&gt;&lt;body&gt;&lt;joint type="slide" stiffness="1e7"/&gt;
+             &lt;geom size=".1" mass=".01"/&gt;&lt;/body&gt;&lt;/worldbody&gt;&lt;/mujoco&gt;"""
+    m = mujoco.MjModel.from_xml_string(xml)
+    d = mujoco.MjData(m)
+    d.qpos[0] = 0.1
+    resets, last_t = 0, 0.0
+    for _ in range(100):
+        mujoco.mj_step(m, d)
+        if d.time &lt; last_t:        # time jumped backwards: MuJoCo reset the data
+            resets += 1
+        last_t = d.time
+    print(f"100 steps done, but time is only {d.time:.2f} s: MuJoCo reset the simulation {resets} times")
+
+
+show("13. unstable simulation (very stiff spring, big timestep)", explode)</code></pre>
+<pre class="output">--- 1. malformed XML (missing closing tag)
+ValueError: XML parse error 14:
+    Error=XML_ERROR_MISMATCHED_ELEMENT ErrorID=14 (0xe) Line number=1: XMLElement name=geom
+--- 2. misspelled attribute
+ValueError: XML Error: Schema violation: unrecognized attribute: 'szie'
+    Element 'geom', line 1
+--- 3. misspelled element
+ValueError: XML Error: Schema violation: unrecognized element
+    Element 'gemo', line 1
+--- 4. moving body without mass
+ValueError: Error: mass and inertia of moving bodies must be larger than mjMINVAL
+    Element name '', id 1, line 1
+--- 5. free joint not at the top level
+ValueError: Error: free joint can only be used on top level
+    Element name '', id 2, line 1
+--- 6. file not found
+ValueError: ParseXML: Error opening file 'no_such_model.xml'
+--- 7. mesh file not found
+ValueError: Error: Error opening file 'missing.stl'
+--- 8. wrong name in named access
+KeyError: "Invalid name 'robot'. Valid names: ['b', 'world']"
+--- 9. wrong-sized array (qpos has 7 numbers here)
+ValueError: could not broadcast input array from shape (3,) into shape (7,)
+--- 10. Renderer bigger than the offscreen buffer
+ValueError: Image width 1920 &gt; framebuffer width 640. Either reduce the image
+    width or specify a larger offscreen framebuffer in the model XML using the
+    clause:
+--- 11. forgot `import mujoco.viewer`
+AttributeError: module 'mujoco' has no attribute 'viewer'
+--- 12. JPEG texture (only PNG and KTX are supported)
+ValueError: Error: unsupported content type: ''
+    Element name 'wood', id 0, line 1
+--- 13. unstable simulation (very stiff spring, big timestep)
+100 steps done, but time is only 0.05 s: MuJoCo reset the simulation 49 times
+(no error)
+WARNING: Nan, Inf or huge value in QACC at DOF 0. The simulation is unstable. Time = 0.0500.</pre>
+
+<h3>1. <code>XML parse error ... XML_ERROR_MISMATCHED_ELEMENT</code></h3>
+<p><strong>Cause:</strong> the file is not well-formed XML: an element opened with <code>&lt;geom ...&gt;</code> was never
+closed, so the parser met <code>&lt;/worldbody&gt;</code> while still inside <code>geom</code>. Other variants: unquoted
+attribute values, a stray <code>&lt;</code> or <code>&amp;</code>.
+<strong>Fix:</strong> use self-closing tags (<code>&lt;geom .../&gt;</code>) and check the line given. VS Code's XML
+highlighting shows mismatches immediately (lesson <a href="02-01-mjcf-xml-primer.html">2.1</a>).</p>
+
+<h3>2–3. <code>Schema violation: unrecognized attribute: 'szie'</code> / <code>unrecognized element</code></h3>
+<p><strong>Cause:</strong> a typo, or an attribute/element that does not exist in this MuJoCo version (many removed
+3.x attributes look like this — see lesson <a href="15-03-porting.html">15.3</a>).
+<strong>Fix:</strong> check the spelling against the <a href="https://mujoco.readthedocs.io/en/latest/XMLreference.html">XML
+reference</a>. Note that attributes valid elsewhere are still rejected in the wrong element (e.g. <code>mass</code> on a
+<code>joint</code>).</p>
+
+<h3>4. <code>mass and inertia of moving bodies must be larger than mjMINVAL</code></h3>
+<p><strong>Cause:</strong> a body with a joint has no mass — no geoms (sites have no mass), geoms with
+<code>density="0"</code>, or an imported URDF link with zero/tiny inertia.
+<strong>Fix:</strong> add a geom or an <code>&lt;inertial pos mass diaginertia/&gt;</code>. For messy imported models,
+<code>&lt;compiler boundmass="0.001" boundinertia="1e-6"/&gt;</code> clamps tiny values, and
+<code>balanceinertia="true"</code> repairs inertias that violate the triangle inequality.</p>
+
+<h3>5. <code>free joint can only be used on top level</code></h3>
+<p><strong>Cause:</strong> a <code>&lt;freejoint/&gt;</code> inside a body that is itself inside another body.
+<strong>Fix:</strong> move the body directly under <code>&lt;worldbody&gt;</code>. To position it relative to something,
+use a <code>&lt;frame&gt;</code> (which is not a body) or compute the world pose.</p>
+
+<h3>6–7. <code>ParseXML: Error opening file</code> / <code>Error opening file 'missing.stl'</code></h3>
+<p><strong>Cause:</strong> a wrong path. Relative paths are resolved against the <em>current working directory</em> for the
+model file, and against the model's folder (plus <code>meshdir</code>/<code>texturedir</code>/<code>assetdir</code>) for
+assets. A <code>package://</code> path from a ROS URDF is also "not found" (lesson <a href="14-04-urdf-mjcf.html">14.4</a>).
+<strong>Fix:</strong> build paths from the script's location:
+<code>Path(__file__).parent / "model.xml"</code>, and pass <code>str(path)</code>. Check <code>meshdir</code>.</p>
+
+<h3>8. <code>KeyError: "Invalid name 'robot'. Valid names: [...]"</code></h3>
+<p><strong>Cause:</strong> named access with a name that does not exist (typo, a body merged away by
+<code>fusestatic</code>, or a Menagerie model whose names differ from what you expected).
+<strong>Fix:</strong> read the "Valid names" list in the message; print all names with
+<code>[model.body(i).name for i in range(model.nbody)]</code> (lesson <a href="09-02-exploring-a-robot.html">9.2</a>).</p>
+
+<h3>9. <code>could not broadcast input array from shape (3,) into shape (7,)</code></h3>
+<p><strong>Cause:</strong> assigning the wrong number of values to <code>qpos</code>, <code>qvel</code> or <code>ctrl</code>.
+Typically forgetting that a free joint has 7 <code>qpos</code> entries (position + quaternion) but 6 <code>qvel</code>
+entries. <strong>Fix:</strong> check <code>model.nq</code>, <code>model.nv</code>, <code>model.nu</code>; use named access
+(<code>data.joint("j").qpos</code>) instead of slicing by hand.</p>
+
+<h3>10. <code>Image width 1920 &gt; framebuffer width 640</code></h3>
+<p>The full message is:</p>
+<pre class="output">Image width 1920 &gt; framebuffer width 640. Either reduce the image
+width or specify a larger offscreen framebuffer in the model XML using the
+clause:
+&lt;visual&gt;
+  &lt;global offwidth="my_width"/&gt;
+&lt;/visual&gt;</pre>
+<p><strong>Cause:</strong> <code>mujoco.Renderer</code> images cannot exceed the model's offscreen buffer (640×480 by
+default). Also check you didn't swap the arguments: it is <code>Renderer(model, height, width)</code>.
+<strong>Fix:</strong> add <code>&lt;visual&gt;&lt;global offwidth="1920" offheight="1080"/&gt;&lt;/visual&gt;</code>, or set
+<code>model.vis.global_.offwidth</code>/<code>offheight</code> before creating the renderer.</p>
+
+<h3>11. <code>AttributeError: module 'mujoco' has no attribute 'viewer'</code></h3>
+<p><strong>Cause:</strong> <code>mujoco.viewer</code> is a submodule that is not imported automatically.
+<strong>Fix:</strong> add <code>import mujoco.viewer</code>.</p>
+
+<h3>12. <code>unsupported content type: ''</code> for a texture</h3>
+<p><strong>Cause:</strong> since 3.12, textures can only be loaded from PNG or KTX files; a <code>.jpg</code> is rejected.
+<strong>Fix:</strong> convert the image to PNG (e.g. with Pillow: <code>Image.open("a.jpg").save("a.png")</code>).</p>
+
+<h3>13. <code>WARNING: Nan, Inf or huge value in QACC at DOF 0. The simulation is unstable.</code></h3>
+<p><strong>Cause:</strong> the simulation exploded: the timestep is too large for the stiffness/mass in the model (here a
+very stiff spring on a 10 g body with a 50 ms step), a body is extremely light relative to its constraints, or your
+controller commands enormous forces. MuJoCo prints the warning once and <strong>automatically resets</strong>
+<code>data</code> — that is why the program found time jumping backwards 49 times. Your robot "teleports" back to its
+start pose; there is no exception.
+<strong>Fix:</strong> reduce <code>timestep</code>; use <code>integrator="implicitfast"</code>; add
+<code>armature</code>/damping to light joints; limit actuator forces (<code>forcerange</code>); check masses and units.
+Detect it in code with <code>data.warning[mujoco.mjtWarning.mjWARN_BADQACC].number</code> or by watching
+<code>data.time</code>. Lesson <a href="06-06-integrators-stability.html">6.6</a> covers stability in depth.</p>
+
+<h2>Graphics and viewer problems</h2>
+
+<h3><code>RuntimeError: invalid value for environment variable MUJOCO_GL: egl</code></h3>
+<pre data-file="examples/chA/mujoco_gl_check.py"><code class="language-python">"""Which OpenGL backend does mujoco.Renderer use? Try MUJOCO_GL values in child processes.
+
+On Linux servers without a display you set MUJOCO_GL=egl (GPU) or osmesa (CPU).
+Here we show what each value does on the current OS (the child process prints the result).
+"""
+import os
+import platform
+import subprocess
+import sys
+
+CHILD = """
+import mujoco
+m = mujoco.MjModel.from_xml_string("&lt;mujoco&gt;&lt;worldbody&gt;&lt;geom size='.1'/&gt;&lt;/worldbody&gt;&lt;/mujoco&gt;")
+with mujoco.Renderer(m, 48, 64) as r:
+    r.update_scene(mujoco.MjData(m))
+    print("rendered", r.render().shape)
+"""
+
+print("OS:", platform.system())
+for value in ["", "glfw", "egl"]:
+    env = dict(os.environ, MUJOCO_GL=value)
+    p = subprocess.run([sys.executable, "-c", CHILD], env=env, capture_output=True, text=True)
+    lines = (p.stdout + p.stderr).strip().splitlines()
+    print(f"MUJOCO_GL={value!r:8s} -&gt; {lines[-1] if lines else '(no output)'}")</code></pre>
+<pre class="output">OS: Windows
+MUJOCO_GL=''       -&gt; rendered (48, 64, 3)
+MUJOCO_GL='glfw'   -&gt; rendered (48, 64, 3)
+MUJOCO_GL='egl'    -&gt; RuntimeError: invalid value for environment variable MUJOCO_GL: egl</pre>
+<p><strong>Background:</strong> the environment variable <code>MUJOCO_GL</code> chooses the OpenGL backend for
+<code>mujoco.Renderer</code>. According to MuJoCo's source (<code>gl_context.py</code>), <code>egl</code> and
+<code>osmesa</code> are only valid on Linux (and <code>wgl</code> on Windows, <code>cgl</code> on macOS); the empty default
+uses GLFW. <strong>On Linux</strong>, when there is no display (SSH, Docker, a cluster): set
+<code>MUJOCO_GL=egl</code> to render on an NVIDIA/AMD GPU without a window, or <code>MUJOCO_GL=osmesa</code> for slow
+CPU-only rendering (needs the OSMesa library installed). Do not copy <code>MUJOCO_GL=egl</code> from a Linux tutorial
+into a Windows terminal — that is exactly the error above.</p>
+<pre><code class="language-bash">export MUJOCO_GL=egl          # Linux, headless GPU rendering
+python render_script.py</code></pre>
+
+<h3><code>could not initialize GLFW</code> / no window opens on Linux</h3>
+<p><strong>Cause:</strong> the interactive viewer needs a display; over SSH or in a container there is none (the viewer
+source raises <code>mujoco.FatalError('could not initialize GLFW')</code> in this case).
+<strong>Fix:</strong> run the viewer on a machine with a desktop session, or render offscreen with
+<code>MUJOCO_GL=egl</code> and save images/videos instead (lessons <a href="04-06-offscreen-renderer.html">4.6</a>,
+<a href="04-07-videos.html">4.7</a>). On WSL2 with Windows 11, WSLg provides a display for GUI apps.</p>
+
+<h3><code>`launch_passive` requires that the Python script be run under `mjpython` on macOS</code></h3>
+<p>(Quoted from MuJoCo's <code>viewer.py</code>; it only occurs on a Mac.) <strong>Cause:</strong> macOS requires GUI calls
+on the main thread. <strong>Fix:</strong> run the script with <code>mjpython my_script.py</code> instead of
+<code>python my_script.py</code>; <code>mjpython</code> is installed with the <code>mujoco</code> package.
+<code>mujoco.viewer.launch</code> (blocking) does not need it.</p>
+
+<h3>MuJoCo Studio: <code>ValueError: Target not found:</code></h3>
+<p><strong>When:</strong> right after a Studio window opens, from <code>mujoco-studio model.xml</code> or from Python
+(<code>launch_native</code>), with the default, <code>opengl</code> or <code>vulkan</code> graphics mode (MuJoCo 4.1.0,
+Windows). The error is raised in <code>mujoco/rendering/filament/renderer.py</code>.
+<strong>Fix:</strong> use <code>--gfx=opengl_headless</code> on the command line or
+<code>gfx="opengl_headless"</code> in <code>ViewerConfig</code>; you still get a normal window. The author checked
+that it does not depend on which GPU renders (same result with Python forced to the NVIDIA GPU and to the integrated
+GPU). <code>tools/gpu_display_check.py</code> tries every mode for you (lesson
+<a href="00-09-ubuntu-setup.html">0.9</a>).</p>
+
+<h3>Slow or stuttering viewer on a laptop with two GPUs</h3>
+<p><strong>Cause:</strong> the program renders on the integrated GPU instead of the NVIDIA GPU.
+<strong>Check:</strong> <code>tools/gpu_display_check.py</code> prints which GPU the classic OpenGL path uses.
+<strong>Fix:</strong> Windows: Settings → System → Display → Graphics → <code>python.exe</code> → High performance.
+Ubuntu: <code>prime-run python ...</code> or <code>sudo prime-select nvidia</code>. Details and a Wayland-versus-Xorg note
+are in lesson <a href="00-09-ubuntu-setup.html">0.9</a>.</p>
+
+<h3>Black or empty images from <code>mujoco.Renderer</code></h3>
+<p>Not an error message, but common. <strong>Causes:</strong> the camera looks away from the scene (cameras look along
+their −z axis); no light and the headlight disabled; you forgot <code>update_scene</code> before <code>render</code>; or you
+rendered before <code>mj_forward</code>, so all bodies are still at the origin. <strong>Fix:</strong> render with the
+default free camera first (<code>camera=-1</code>), then switch to yours; call <code>mj_forward</code> after setting
+<code>qpos</code> (lesson <a href="03-06-forward-reset.html">3.6</a>).</p>
+
+<h2>Python environment problems (Windows)</h2>
+
+<h3><code>Activate.ps1 cannot be loaded because running scripts is disabled on this system</code></h3>
+<p>Real PowerShell output (produced by starting a PowerShell process with the <code>Restricted</code> policy):</p>
+<pre class="output">File D:\Robotics\mujoco-from-scratch\.venv\Scripts\Activate.ps1 cannot be loaded because running scripts is
+disabled on this system. For more information, see about_Execution_Policies at
+https:/go.microsoft.com/fwlink/?LinkID=135170.
+    + CategoryInfo          : SecurityError: (:) [], ParentContainsErrorRecordException
+    + FullyQualifiedErrorId : UnauthorizedAccess</pre>
+<p><strong>Cause:</strong> Windows' PowerShell execution policy blocks scripts, including the venv's activation script.
+<strong>Fix (choose one):</strong> allow locally created scripts for your user only —
+<code>Set-ExecutionPolicy -Scope CurrentUser RemoteSigned</code> (a deliberate security setting change; read Microsoft's
+<code>about_Execution_Policies</code> page first) — or skip activation entirely and call the venv's interpreter directly,
+<code>.venv\Scripts\python.exe script.py</code>, as this course does.</p>
+
+<h3><code>ModuleNotFoundError: No module named 'mujoco'</code></h3>
+<p>Real output from running <code>import mujoco</code> with a different Python installed on the same PC
+(<code>py -3.13 -c "import mujoco"</code>):</p>
+<pre class="output">  File "&lt;string&gt;", line 1, in &lt;module&gt;
+    import mujoco
+ModuleNotFoundError: No module named 'mujoco'</pre>
+<p><strong>Cause:</strong> MuJoCo is installed in your venv, but the code ran with another interpreter. In VS Code this
+happens when the selected interpreter (bottom-right of the status bar) is a global Python, or when the "Run" button uses
+a different one than the terminal. <strong>Fix:</strong> <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>P</kbd> → "Python: Select
+Interpreter" → choose <code>.venv\Scripts\python.exe</code> (lesson <a href="00-06-vscode.html">0.6</a>). Check from inside
+Python with <code>import sys; print(sys.executable)</code>. On Ubuntu with ROS, run
+<code>examples/ch14/check_env.py</code> (lesson <a href="14-02-ubuntu-ros-python.html">14.2</a>).</p>
+
+<h3><code>import mujoco</code> fails right after upgrading from 3.x to 4.x</h3>
+<p><strong>Cause:</strong> MuJoCo 4.0 split the package; upgrading in place lets pip remove files that moved to
+<code>mujoco-core</code> (described in the 4.0 changelog; the author did not reproduce it, as the course venv was created
+fresh). <strong>Fix:</strong> <code>python -m pip uninstall -y mujoco</code> then <code>python -m pip install mujoco</code>,
+or <code>python -m pip install --force-reinstall --no-deps mujoco mujoco-core mujoco-studio</code>. Also check
+<code>python --version</code> is 3.11+ (MuJoCo 4 dropped 3.10). See lesson <a href="15-03-porting.html">15.3</a>.</p>
+
+<h2>Code that runs but is wrong</h2>
+<table>
+<tr><th>Symptom</th><th>Likely cause</th><th>Lesson</th></tr>
+<tr><td>Logged values are all identical</td><td>stored a view (<code>data.qpos</code>) instead of a copy (<code>data.qpos.copy()</code>)</td><td><a href="01-03-views-vs-copies.html">1.3</a></td></tr>
+<tr><td>Joint limits seem 57× too large</td><td>radians in XML while <code>compiler angle</code> is degrees (or vice versa)</td><td><a href="02-10-option-compiler.html">2.10</a></td></tr>
+<tr><td>Object twice as big as expected</td><td>geom sizes are half-sizes</td><td><a href="02-03-geoms.html">2.3</a></td></tr>
+<tr><td><code>xpos</code> doesn't match the <code>qpos</code> you just set</td><td>no <code>mj_forward</code> after changing <code>qpos</code>; or reading after <code>mj_step</code> (one-step lag)</td><td><a href="03-06-forward-reset.html">3.6</a></td></tr>
+<tr><td>Robot sags below the target</td><td>pure P position servo vs gravity; add gravity compensation or integral action</td><td><a href="10-04-gravity-compensation.html">10.4</a></td></tr>
+<tr><td>Rotation wrong in ROS/SciPy</td><td>quaternion order <code>[w,x,y,z]</code> vs <code>[x,y,z,w]</code></td><td><a href="14-03-bridge-node.html">14.3</a></td></tr>
+<tr><td>Fast object passes through a wall</td><td>tunnelling; smaller timestep or <code>&lt;flag speculative="enable"/&gt;</code></td><td><a href="15-02-whats-new.html">15.2</a></td></tr>
+<tr><td>Arm collides with its own base</td><td>bodies whose parent is the world collide with world geoms; use contype/conaffinity or <code>&lt;exclude&gt;</code></td><td><a href="06-02-collision-filtering.html">6.2</a></td></tr>
+</table>
+
+<h2>Getting help</h2>
+<p>If this page doesn't solve it: search the MuJoCo <a href="https://github.com/google-deepmind/mujoco/discussions">GitHub
+Discussions</a> and <a href="https://github.com/google-deepmind/mujoco/issues">issues</a> with the exact message; when
+asking, include your MuJoCo version (<code>mujoco.__version__</code>), OS, the smallest XML that reproduces the problem,
+and the full error text. More places to look are in appendix <a href="A-4-resources.html">A.4</a>.</p>
+
+</article>
+</body>
+</html>

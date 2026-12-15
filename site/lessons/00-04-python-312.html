@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="0.4">
+<article class="lesson">
+
+<p>Here is a situation that wastes more beginner hours than any physics bug: you install a package, run your script, and
+get <code>ModuleNotFoundError: No module named 'mujoco'</code>. You installed it a minute ago! What happened is almost
+always the same: your computer has <strong>several Pythons</strong>, the install went into one of them, and the script
+ran with another. This lesson shows you how to see every Python on a Windows PC, how Windows decides which one the word
+<code>python</code> means, and how to pick Python 3.12 on purpose. The next lesson then builds the course environment on
+top of it.</p>
+
+<h2>Why 3.12, specifically?</h2>
+
+<p>This course uses <strong>Python 3.12</strong> everywhere, even though newer versions exist. The reason is your
+future setup: <strong>Ubuntu 24.04</strong>, the platform for <strong>ROS 2 Jazzy</strong>, ships Python 3.12 as its
+system Python, and ROS 2's Python library <code>rclpy</code> is built for exactly that version. Code and environments
+you build on 3.12 now will carry over unchanged. MuJoCo 4 needs Python 3.11 or newer, and every package in this course
+(NumPy, SciPy, Matplotlib, Gymnasium, Stable-Baselines3, PyTorch) publishes ready-made 3.12 builds for Windows and Linux.</p>
+
+<div class="callout ros2"><div class="callout-title">Looking ahead to ROS 2</div>
+<p>On Ubuntu you won't need to choose a Python: <code>python3</code> <em>is</em> 3.12. A virtual environment created with
+<code>--system-site-packages</code> can then see the ROS 2 packages installed by <code>apt</code>. That's a preview of
+<a href="00-09-ubuntu-setup.html">lesson 0.9</a> and <a href="14-02-ubuntu-ros-python.html">lesson 14.2</a>.</p></div>
+
+<h2>The many ways Python lands on a Windows PC</h2>
+
+<table>
+<tr><th>Source</th><th>Typical location</th><th>Notes</th></tr>
+<tr><td><strong>python.org installer</strong></td><td><code>C:\Users\&lt;you&gt;\AppData\Local\Programs\Python\Python313\</code></td>
+<td>The "classic" install. Optionally adds itself to <code>PATH</code>. Installs the <code>py</code> launcher.</td></tr>
+<tr><td><strong>Microsoft Store</strong></td><td><code>C:\Program Files\WindowsApps\PythonSoftwareFoundation.Python.3.12_…\</code>,
+reached through <code>C:\Users\&lt;you&gt;\AppData\Local\Microsoft\WindowsApps\python.exe</code></td>
+<td>Installed by the Store, sometimes automatically the first time you type <code>python</code>. Runs in a light sandbox.</td></tr>
+<tr><td><strong>uv-managed</strong></td><td><code>C:\Users\&lt;you&gt;\AppData\Roaming\uv\python\cpython-3.12.13-windows-x86_64-none\</code></td>
+<td>Downloaded by the <code>uv</code> tool on demand. Not on <code>PATH</code> by default; used to create venvs.</td></tr>
+<tr><td>Others</td><td>Anaconda/Miniconda, Visual Studio, other programs</td><td>Each brings its own Python and sometimes edits <code>PATH</code>.</td></tr>
+</table>
+
+<p>Having several is perfectly normal and harmless — <em>as long as you always know which one you are using</em>.</p>
+
+<h3>The Microsoft Store "aliases"</h3>
+
+<p>Windows ships with tiny placeholder programs called <strong>app execution aliases</strong> in
+<code>…\AppData\Local\Microsoft\WindowsApps\</code>, named <code>python.exe</code> and <code>python3.exe</code>. If the
+Store Python is <em>not</em> installed, typing <code>python</code> opens the Microsoft Store page instead of running
+anything (or prints nothing at all). If it <em>is</em> installed, the alias forwards to it. Because the WindowsApps
+folder is usually early on your <code>PATH</code>, these aliases often win over a python.org install. You can switch
+them off in <strong>Settings → Apps → Advanced app settings → App execution aliases</strong> (toggle off "python.exe"
+and "python3.exe").</p>
+
+<h2>How Windows decides what <code>python</code> means: PATH</h2>
+
+<p>When you type a command like <code>python</code>, Windows searches the folders listed in the environment variable
+<code>PATH</code>, <strong>in order</strong>, and runs the first <code>python.exe</code> it finds. Your user
+<code>PATH</code> is appended after the system <code>PATH</code>, and installers add their folders at different
+positions. To see every match in PATH order, use <code>where.exe</code>:</p>
+
+<pre><code class="language-powershell">where.exe python</code></pre>
+
+<p>Here is what the author's laptop printed (user name replaced by <code>&lt;you&gt;</code>). It has Python 3.13 from
+python.org, Python 3.12 from the Microsoft Store, and a uv-managed CPython 3.12.13:</p>
+
+<pre class="output">C:\Users\&lt;you&gt;\AppData\Local\Microsoft\WindowsApps\python.exe
+C:\Users\&lt;you&gt;\AppData\Local\Programs\Python\Python313\python.exe</pre>
+
+<p>The first line wins. So on this machine:</p>
+
+<pre><code class="language-powershell">python --version</code></pre>
+<pre class="output">Python 3.12.10</pre>
+
+<p>…<code>python</code> is the <strong>Store</strong> 3.12, even though 3.13 was installed on purpose from python.org, and
+the uv Python isn't listed at all. This is exactly the "it's not the Python I think it is" trap.</p>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p>In PowerShell, type <code>where.exe</code>, not <code>where</code>. Plain <code>where</code> is a PowerShell alias for
+<code>Where-Object</code> (a filtering command), so <code>where python</code> silently prints nothing. Alternatively,
+<code>Get-Command python</code> shows the one that will actually run.</p></div>
+
+<h2>The <code>py</code> launcher</h2>
+
+<p>The python.org installer also installs <code>py.exe</code>, the <strong>Python launcher for Windows</strong>. It does
+not use <code>PATH</code>; instead it finds Pythons registered in the Windows registry and lets you choose by version.
+<code>py -0p</code> lists them with paths (the <code>*</code> marks the default):</p>
+
+<pre><code class="language-powershell">py -0p</code></pre>
+<pre class="output"> -V:3.13 *        C:\Users\&lt;you&gt;\AppData\Local\Programs\Python\Python313\python.exe
+ -V:3.12          C:\Program Files\WindowsApps\PythonSoftwareFoundation.Python.3.12_3.12.2800.0_x64__qbz5n2kfra8p0\python3.12.exe
+ -V:Astral/CPython3.12.13 C:\Users\&lt;you&gt;\AppData\Roaming\uv\python\cpython-3.12.13-windows-x86_64-none\python.exe</pre>
+
+<p>Now all three show up — including the uv one (uv registers its Pythons so <code>py</code> can find them). Plain
+<code>py</code> runs the newest (3.13 here); <code>py -3.12</code> runs a 3.12. So on this one machine, <code>python</code>
+means 3.12 (Store), <code>py</code> means 3.13 (python.org), and the best 3.12 (uv's 3.12.13) is reachable only by
+asking for it. You can see why "just type python" is not a plan.</p>
+
+<div class="callout note"><div class="callout-title">Note</div>
+<p>Recent python.org releases are moving to a new "Python install manager" for Windows, which also provides the
+<code>py</code> command. If your <code>py -0p</code> output looks slightly different, that's why; the idea — list
+installed Pythons, pick one by version — is the same.</p></div>
+
+<h2>Asking Python itself: <code>sys.executable</code></h2>
+
+<p>The most reliable way to know which Python runs your code is to ask it. This tiny script prints where the running
+interpreter lives (you'll use the "in a venv?" line in the next lesson):</p>
+
+<pre data-file="examples/ch00/which_python.py"><code class="language-python"># Which Python is running this script? Run it with different interpreters and compare.
+import sys
+
+print("executable :", sys.executable)            # the python.exe that is running
+print("version    :", sys.version.split()[0])    # e.g. 3.12.13
+print("prefix     :", sys.prefix)                # the environment (a venv, if active)
+print("base_prefix:", sys.base_prefix)           # the installation the venv was made from
+print("in a venv? :", sys.prefix != sys.base_prefix)</code></pre>
+
+<p>Run it with the project's environment (created in lesson 0.5):</p>
+
+<pre><code class="language-powershell">.venv\Scripts\python.exe examples\ch00\which_python.py</code></pre>
+
+<pre class="output">executable : D:\Robotics\mujoco-from-scratch\.venv\Scripts\python.exe
+version    : 3.12.13
+prefix     : D:\Robotics\mujoco-from-scratch\.venv
+base_prefix: C:\Users\&lt;you&gt;\AppData\Roaming\uv\python\cpython-3.12-windows-x86_64-none
+in a venv? : True</pre>
+
+<p>Try it with <code>python</code>, <code>py</code> and <code>py -3.12</code> instead of
+<code>.venv\Scripts\python.exe</code>: each prints a different <code>executable</code>. If a package seems to be
+"missing", print <code>sys.executable</code> first — nine times out of ten the answer is right there.</p>
+
+<div class="callout tip"><div class="callout-title">Tip</div>
+<p>The same check works for <code>pip</code>: <code>python -m pip --version</code> prints which Python that pip belongs
+to. Always prefer <code>python -m pip</code> over a bare <code>pip</code>, so the pip and the Python are guaranteed to
+match.</p></div>
+
+<h2>Recommended: let uv manage Python for you</h2>
+
+<p><a href="https://docs.astral.sh/uv/">uv</a> is a fast, modern tool (written in Rust by Astral) that installs Python
+versions, creates virtual environments and installs packages. For this course it solves the "many Pythons" problem
+neatly: you ask for "3.12" and uv finds or downloads a clean, current 3.12, independent of the Store and of
+<code>PATH</code>.</p>
+
+<h3>Install uv</h3>
+
+<p>Either command works (pick one) in PowerShell:</p>
+
+<pre><code class="language-powershell"># Official installer script
+powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
+
+# ...or with winget, Windows' package manager
+winget install --id=astral-sh.uv -e</code></pre>
+
+<p>Close and reopen the terminal, then check it: <code>uv --version</code> (the author has <code>uv 0.13.1</code>).</p>
+
+<h3>See, install and pin Python versions</h3>
+
+<pre><code class="language-powershell">uv python list                  # every Python uv can see, plus versions it could download
+uv python list --only-installed # only the ones already on this PC
+uv python install 3.12          # download a uv-managed CPython 3.12 (if you don't have one)</code></pre>
+
+<p>On the author's PC, <code>uv python list --only-installed</code> finds all of them — uv also discovers the python.org
+and Store installs (output trimmed and user name replaced):</p>
+
+<pre class="output">cpython-3.13.15-windows-x86_64-none    C:\Users\&lt;you&gt;\AppData\Local\Programs\Python\Python313\python.exe
+cpython-3.12.13-windows-x86_64-none    C:\Users\&lt;you&gt;\AppData\Roaming\uv\python\cpython-3.12.13-windows-x86_64-none\python.exe
+cpython-3.12.10-windows-x86_64-none    C:\Users\&lt;you&gt;\AppData\Local\Microsoft\WindowsApps\python.exe
+...</pre>
+
+<p>Notice the versions: the Store Python is 3.12.10, uv's is 3.12.13. Python 3.12 is now in its security-fix-only
+phase, and python.org no longer publishes Windows installers for new 3.12 releases, while uv provides current 3.12 builds.
+That's one more reason to let uv supply your 3.12.</p>
+
+<p>Finally, inside your project folder you can <strong>pin</strong> the version:</p>
+
+<pre><code class="language-powershell">cd "D:\Robotics\mujoco-from-scratch"
+uv python pin 3.12</code></pre>
+
+<p>This writes a small file named <code>.python-version</code> containing <code>3.12</code>. From then on, uv commands
+run in this folder (like <code>uv venv</code> in the next lesson) automatically use 3.12, so you can't accidentally build
+the environment with 3.13.</p>
+
+<div class="callout best-practice"><div class="callout-title">Best practice</div>
+<p>Never rely on whatever <code>python</code> happens to mean on a given day. Create one virtual environment per project
+from a Python version you chose explicitly (<code>uv venv --python 3.12</code> or <code>py -3.12 -m venv</code>), and
+then always run that environment's Python. The next lesson does exactly this.</p></div>
+
+<h2>The alternative without uv: python.org + <code>py</code></h2>
+
+<p>If you prefer the classic tools, install Python 3.12 (64-bit) from python.org, or use the Store 3.12 you may already
+have, then create the environment with the launcher:</p>
+
+<pre><code class="language-powershell">py -3.12 -m venv .venv</code></pre>
+
+<p>That gives you the same kind of <code>.venv</code> folder as uv. The rest of the course doesn't care which way you
+created it.</p>
+
+<div class="callout note"><div class="callout-title">Note</div>
+<p>Other courses may use Anaconda/conda. Conda environments work with MuJoCo too, but mixing conda and pip packages has
+its own pitfalls, and ROS 2 on Ubuntu does not use conda. We stick to venv + uv (or pip) for a setup that transfers
+directly to ROS 2.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>In PowerShell you type <code>where python</code> and see
+nothing at all. Does that mean Python is not installed?</p>
+<details class="solution"><summary>Show Solution</summary><p>No. In PowerShell <code>where</code> is an alias for
+<code>Where-Object</code>, which filters pipeline input and prints nothing here. Use <code>where.exe python</code> or
+<code>Get-Command python</code>.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p><code>where.exe python</code> lists
+<code>…\WindowsApps\python.exe</code> first and <code>…\Python313\python.exe</code> second. Which one runs when you type
+<code>python</code>? What does <code>py</code> run on the same machine?</p>
+<details class="solution"><summary>Show Solution</summary><p><code>python</code> runs the first match on PATH: the
+WindowsApps alias (the Store Python, or the Store page if it isn't installed). <code>py</code> ignores PATH and runs the
+newest registered Python by default (3.13 here) — <code>py -0p</code> shows which one has the <code>*</code>.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>Why does this course insist on 3.12 rather than the newest
+Python?</p>
+<details class="solution"><summary>Show Solution</summary><p>Because Ubuntu 24.04 (the ROS 2 Jazzy platform) uses
+Python 3.12 as its system Python, and ROS 2's <code>rclpy</code> is built for it. Matching versions means the same
+environments and code work on both Windows now and Ubuntu + ROS 2 later.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

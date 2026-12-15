@@ -1,0 +1,307 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="11.8">
+<article class="lesson">
+
+<p>So far our drone has flown in a vacuum. That is why it glided forever after you levelled it in lesson
+<a href="11-04-attitude-mixer.html">11.4</a>. Real drones fly through air that pushes back (drag) and moves on its own
+(wind and gusts). This lesson shows MuJoCo's built-in fluid models, how much force they produce on our drone, how the
+controller copes with steady wind and gusts, and how to add effects MuJoCo does not model, such as rotor drag and ground
+effect, as your own forces.</p>
+
+<h2>Air in MuJoCo: density, viscosity and wind</h2>
+
+<p>Three global options in <code>&lt;option&gt;</code> (lesson <a href="02-10-option-compiler.html">2.10</a>) describe
+the medium every body moves through:</p>
+
+<pre data-label="snippet"><code class="language-xml">&lt;option density="1.225" viscosity="1.8e-5" wind="0 0 0"/&gt;
+&lt;!-- air at sea level: 1.225 kg/m^3, 1.8e-5 Pa s; wind velocity in m/s (world frame) --&gt;</code></pre>
+
+<p>Both default to zero, which is why nothing happened so far. As soon as density or viscosity is positive, MuJoCo adds
+fluid forces with one of two models, described in the
+<a href="https://mujoco.readthedocs.io/en/latest/computation/fluid.html">fluid forces chapter of the documentation</a>:</p>
+<ul>
+<li><strong>Inertia-based model</strong> (the default): each body is replaced by a box with the same mass and inertia,
+and gets quadratic drag (from density) and linear viscous drag (from viscosity) on that box. Simple, but the box is
+only as realistic as your mass distribution.</li>
+<li><strong>Ellipsoid model</strong>: enabled per geom with <code>fluidshape="ellipsoid"</code>. Each such geom is
+approximated by an ellipsoid of its own size and gets drag, plus lift and added-mass effects, controlled by the five
+numbers of <code>fluidcoef</code> (defaults "0.5 0.25 1.5 1.0 1.0": blunt drag, slender drag, angular drag, Kutta lift,
+Magnus lift). Enabling it on any geom of a body switches that body from the inertia model to the ellipsoid model.</li>
+</ul>
+<p>Wind is simply subtracted from the body's velocity: a drone hovering in a 5 m/s wind feels the same air speed as one
+flying at 5 m/s through still air. The documentation recommends the <code>implicit</code> or
+<code>implicitfast</code> integrator with fluid forces, which is why <code>quadrotor.xml</code> uses
+<code>implicitfast</code>. Remember from lesson <a href="11-06-menagerie-drones.html">11.6</a> that both Menagerie
+drones set density and viscosity, so they already fly with inertia-based drag.</p>
+
+<p>To compare the models on our drone, a helper loads <code>quadrotor.xml</code> through MjSpec and switches the air on.
+In MjSpec the geom attributes are called <code>fluid_ellipsoid</code> and <code>fluid_coefs</code>; we enable the
+ellipsoid model on the airframe geoms only (propellers and legs are tiny or not real surfaces):</p>
+
+<pre data-label="examples/ch11/quadlib.py (excerpt)"><code class="language-python">def load_quadrotor_in_air(model_type=&quot;ellipsoid&quot;, path=HERE / &quot;quadrotor.xml&quot;):
+    &quot;&quot;&quot;quadrotor.xml with air: density/viscosity on, optionally ellipsoid drag.
+
+    model_type: &quot;none&quot; (vacuum), &quot;inertia&quot; (MuJoCo&#x27;s default box model) or
+    &quot;ellipsoid&quot; (per-geom model, same as fluidshape=&quot;ellipsoid&quot; in XML).
+    Returns (model, data) reset to the hover keyframe.
+    &quot;&quot;&quot;
+    spec = mujoco.MjSpec.from_file(str(path))
+    if model_type != &quot;none&quot;:
+        spec.option.density = 1.225        # air at sea level [kg/m^3]
+        spec.option.viscosity = 1.8e-5     # air [Pa s]
+    if model_type == &quot;ellipsoid&quot;:
+        airframe = [&quot;hub&quot;, &quot;battery&quot;] + [f&quot;arm{i}&quot; for i in range(1, 5)] + [f&quot;motor{i}&quot; for i in range(1, 5)]
+        for name in airframe:
+            spec.geom(name).fluid_ellipsoid = 1    # XML: fluidshape=&quot;ellipsoid&quot;
+    model = spec.compile()
+    data = mujoco.MjData(model)
+    mujoco.mj_resetDataKeyframe(model, data, model.key(&quot;hover&quot;).id)
+    mujoco.mj_forward(model, data)
+    return model, data</code></pre>
+
+<p>In XML you would write the same as <code>&lt;geom name="hub" ... fluidshape="ellipsoid"/&gt;</code>. Fluid forces
+are <em>passive</em> forces, so they show up in <code>data.qfrc_passive</code>; for a free joint the first three entries
+are the world-frame force. A wind tunnel in a few lines:</p>
+
+<pre data-file="examples/ch11/fluid_drag.py"><code class="language-python">&quot;&quot;&quot;How much force does the wind put on our drone? Three fluid settings compared.&quot;&quot;&quot;
+import mujoco
+import numpy as np
+
+import quadlib as ql
+
+print(&quot;wind [m/s] |  vacuum  | inertia model | ellipsoid model   (drag force along x [N])&quot;)
+results = {}
+for model_type in [&quot;none&quot;, &quot;inertia&quot;, &quot;ellipsoid&quot;]:
+    model, data = ql.load_quadrotor_in_air(model_type)
+    results[model_type] = []
+    for wind in [2.0, 5.0, 10.0]:
+        model.opt.wind[:] = [wind, 0.0, 0.0]   # wind blowing towards +x
+        mujoco.mj_forward(model, data)         # computes forces, does not step
+        results[model_type].append(data.qfrc_passive[0])   # fluid forces are passive forces
+for i, wind in enumerate([2.0, 5.0, 10.0]):
+    print(f&quot;{wind:9.0f}  | {results[&#x27;none&#x27;][i]:7.3f}  | {results[&#x27;inertia&#x27;][i]:12.3f}  |&quot;
+          f&quot; {results[&#x27;ellipsoid&#x27;][i]:10.3f}&quot;)
+
+# what tilt does the drone need to hold position in 10 m/s of wind?
+force = results[&quot;ellipsoid&quot;][2]
+weight = ql.total_mass(model) * ql.G
+print(f&quot;\nto cancel {force:.2f} N the drone leans {np.degrees(np.arctan(force / weight)):.1f} deg&quot;
+      &quot; into the wind&quot;)</code></pre>
+<pre class="output">wind [m/s] |  vacuum  | inertia model | ellipsoid model   (drag force along x [N])
+        2  |   0.000  |        0.041  |      0.052
+        5  |   0.000  |        0.254  |      0.323
+       10  |   0.000  |        1.015  |      1.290
+
+to cancel 1.29 N the drone leans 8.2 deg into the wind</pre>
+
+<p>The two models agree to within about 25 %, and both scale with the square of the wind speed, as quadratic drag
+should (2 → 10 m/s is 5× the speed and 25× the force). In 10 m/s of wind, our drone must lean about 8° into it just to
+stay put. A sanity check with the textbook formula F = ½ρC_D A v²: with C_D ≈ 1 and a frontal area of roughly
+0.02 m² (hub, battery, arms and motors seen from the side) you get about 1.2 N at 10 m/s, the same ballpark.</p>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p>MuJoCo's fluid models compute drag on the <em>shapes</em> you give them. They know nothing about spinning propellers,
+which on a real multirotor are often the largest source of drag (next section). Treat the built-in models as a
+reasonable starting point for body drag, not as a complete multirotor aerodynamics model.</p></div>
+
+<h2>Holding position in wind and gusts</h2>
+
+<p>Let's put the drone in a realistic wind: 8 m/s from t = 1 s, blowing 30° off the x axis, plus a gust that adds
+another 6 m/s for two seconds. The gust uses the "1-cosine" shape common in aircraft gust-load analysis: it rises and
+falls smoothly. Wind is just a number in <code>model.opt</code>, so we can change it at every step. We compare our
+FlightController with and without the velocity-loop integral:</p>
+
+<pre data-file="examples/ch11/wind_hover.py"><code class="language-python">&quot;&quot;&quot;Holding position in wind: steady wind + a &#x27;1-cosine&#x27; gust, with and without integral action.&quot;&quot;&quot;
+import matplotlib.pyplot as plt
+import mujoco
+import numpy as np
+
+import plotstyle
+import quadlib as ql
+
+DIRECTION = np.array([np.cos(np.radians(30)), np.sin(np.radians(30)), 0.0])
+
+
+def wind_speed(t):
+    &quot;&quot;&quot;8 m/s steady wind from t = 1 s, plus a 6 m/s 1-cosine gust between t = 6 and 8 s.&quot;&quot;&quot;
+    steady = 8.0 * min(max(t - 1.0, 0.0) / 0.5, 1.0)       # ramps up over 0.5 s
+    gust = 0.0
+    if 6.0 &lt;= t &lt;= 8.0:
+        gust = 6.0 * 0.5 * (1 - np.cos(2 * np.pi * (t - 6.0) / 2.0))
+    return steady + gust
+
+
+def fly(use_integral, seconds=14.0):
+    model, data = ql.load_quadrotor_in_air(&quot;ellipsoid&quot;)
+    ctrl = ql.FlightController(model, dt=0.004, use_integral=use_integral)
+    target = np.array([0.0, 0.0, 1.0])
+    log = []
+    while data.time &lt; seconds:
+        model.opt.wind[:] = wind_speed(data.time) * DIRECTION   # wind can change every step
+        s = ql.read_state(data)
+        data.ctrl[:] = ctrl.update(s, target)
+        mujoco.mj_step(model, data, 2)
+        log.append([data.time, np.linalg.norm(s[&quot;pos&quot;] - target), wind_speed(data.time)])
+    return np.array(log)
+
+
+plotstyle.use()
+fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(8, 4.8), sharex=True, height_ratios=[1, 2])
+for use_integral, label in [(False, &quot;PD only (no integral)&quot;), (True, &quot;with integral&quot;)]:
+    log = fly(use_integral)
+    steady = log[(log[:, 0] &gt; 4.5) &amp; (log[:, 0] &lt; 6.0)]
+    print(f&quot;{label:22s}: error in steady wind {steady[:, 1].mean()*100:5.1f} cm, &quot;
+          f&quot;worst during gust {log[:, 1].max()*100:5.1f} cm, at the end {log[-1, 1]*100:4.1f} cm&quot;)
+    ax2.plot(log[:, 0], log[:, 1] * 100, label=label)
+ax1.plot(log[:, 0], log[:, 2], color=plotstyle.COLORS[3])
+ax1.set_ylabel(&quot;wind [m/s]&quot;)
+ax2.set_ylabel(&quot;position error [cm]&quot;)
+ax2.set_xlabel(&quot;time [s]&quot;)
+ax2.legend()
+fig.savefig(plotstyle.IMG / &quot;wind_hover.png&quot;)</code></pre>
+<pre class="output">PD only (no integral) : error in steady wind  16.0 cm, worst during gust  41.4 cm, at the end 16.1 cm
+with integral         : error in steady wind   8.2 cm, worst during gust  28.7 cm, at the end  0.4 cm</pre>
+
+<figure><img src="../img/ch11/wind_hover.png" alt="Top: wind speed ramps to 8 m/s at 1.5 s, with a smooth bump to 14 m/s between 6 and 8 s. Bottom: position error; without integral it settles at 16 cm and peaks at 41 cm during the gust; with integral it decays towards zero, peaks at 29 cm in the gust and ends at 0.4 cm." width="640">
+<figcaption>Without integral action the drone is pushed 16 cm downwind and stays there. With integral action the error
+decays to zero, and the gust also does less damage.</figcaption></figure>
+
+<p>This is the textbook reason for the integral term. Without it, the controller can only produce the extra tilt needed
+to fight the wind <em>if there is a position error</em>, so a steady error remains (16 cm). With it, the integral slowly
+accumulates exactly the acceleration needed to cancel the drag, and the error goes to zero. The integral is deliberately
+slow (it takes several seconds), so gusts, which come and go faster, are mostly handled by the P terms. That is the
+right division of labour: P/D for fast disturbances, I for persistent ones.</p>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>To test a controller properly, randomise the wind: a different steady wind direction and speed per episode, plus
+random gusts. That is exactly the "domain randomisation" you will use when training RL policies in chapter
+<a href="13-01-rl-in-one-page.html">13</a>, and it only takes one line, <code>model.opt.wind[:] = ...</code>.</p></div>
+
+<h2>Your own aerodynamics with xfrc_applied</h2>
+
+<p>Any force MuJoCo doesn't compute, you can compute yourself and apply through <code>data.xfrc_applied</code>: one row
+of 6 numbers per body, a world-frame force and torque applied at the body's centre of mass. You set it before each <code>mj_step</code>; MuJoCo leaves it alone, so it
+stays until you change it.</p>
+
+<div class="callout advanced"><div class="callout-title">For advanced readers: rotor drag and ground effect</div>
+<p>Two well-known multirotor effects, both easy to add:</p>
+<ul>
+<li><strong>Rotor drag</strong> ("H-force"): a propeller moving edgewise through air produces a force opposing the
+in-plane airspeed, roughly proportional to thrust × airspeed. Faessler, Franchi and Scaramuzza showed it is
+significant for accurate high-speed flight
+(<a href="https://arxiv.org/abs/1712.02402">arXiv:1712.02402</a>). Our coefficient 0.04 s/m is an illustrative value
+of the right order for a 1 kg drone (it gives about 0.4 m/s² of deceleration per m/s of airspeed in hover); identify
+your own from flight data.</li>
+<li><strong>Ground effect</strong>: close to the ground a rotor makes more thrust for the same power. The classic
+Cheeseman-Bennett formula (1955) for a rotor of radius R at height z is T_IGE / T = 1 / (1 − (R / 4z)²).</li>
+</ul>
+<pre data-file="examples/ch11/custom_aero.py"><code class="language-python">&quot;&quot;&quot;Custom aerodynamics with data.xfrc_applied: ground effect and rotor drag.
+
+Neither effect is part of MuJoCo; we compute them ourselves every step and
+push them into the simulation as external forces on the drone body.
+&quot;&quot;&quot;
+import mujoco
+import numpy as np
+
+import quadlib as ql
+
+PROP_RADIUS = 0.1      # [m], matches the prop discs in quadrotor.xml
+ROTOR_DRAG = 0.04      # [s/m] illustrative value: F_drag = -ROTOR_DRAG * thrust * airspeed
+
+
+def aero_forces(model, data, ground_effect=True, rotor_drag=True):
+    &quot;&quot;&quot;Return the extra world-frame force on the drone [N].&quot;&quot;&quot;
+    quad = model.body(&quot;quad&quot;).id
+    R = data.xmat[quad].reshape(3, 3)
+    thrust = data.act.sum()                       # current total rotor thrust [N]
+    force = np.zeros(3)
+    if ground_effect:                             # Cheeseman &amp; Bennett (1955)
+        z_rotor = max(data.site(&quot;rotor1&quot;).xpos[2], PROP_RADIUS / 4 + 1e-3)
+        ratio = 1.0 / (1.0 - (PROP_RADIUS / (4.0 * z_rotor)) ** 2)
+        force += (ratio - 1.0) * thrust * R[:, 2]     # extra thrust along body z
+    if rotor_drag:                                # &#x27;H-force&#x27;: opposes in-plane airspeed
+        v_air = data.qvel[:3] - model.opt.wind    # velocity relative to the air (world)
+        v_body = R.T @ v_air
+        v_body[2] = 0.0                           # only the part in the rotor plane
+        force += R @ (-ROTOR_DRAG * thrust * v_body)
+    return force
+
+
+def hover_thrust_at(height, ground_effect):
+    model, data = ql.load_quadrotor()
+    data.qpos[2] = height
+    ctrl = ql.FlightController(model)
+    thrusts = []
+    while data.time &lt; 4.0:
+        data.xfrc_applied[model.body(&quot;quad&quot;).id, :3] = aero_forces(model, data, ground_effect, False)
+        data.ctrl[:] = ctrl.update(ql.read_state(data), [0, 0, height])
+        mujoco.mj_step(model, data, 2)
+        if data.time &gt; 3.0:
+            thrusts.append(data.ctrl.sum())
+    return np.mean(thrusts)
+
+
+print(&quot;height  thrust needed (no ground effect / with ground effect)&quot;)
+for h in [1.0, 0.4, 0.2, 0.12]:
+    print(f&quot;{h:5.2f} m   {hover_thrust_at(h, False):6.3f} N  /  {hover_thrust_at(h, True):6.3f} N&quot;)
+
+model, data = ql.load_quadrotor_in_air(&quot;ellipsoid&quot;)
+model.opt.wind[:] = [8.0, 0.0, 0.0]
+for drag in [False, True]:
+    mujoco.mj_resetDataKeyframe(model, data, model.key(&quot;hover&quot;).id)
+    ctrl = ql.FlightController(model)
+    while data.time &lt; 8.0:
+        data.xfrc_applied[model.body(&quot;quad&quot;).id, :3] = aero_forces(model, data, False, drag)
+        data.ctrl[:] = ctrl.update(ql.read_state(data), [0, 0, 1])
+        mujoco.mj_step(model, data, 2)
+    tilt = np.degrees(np.arccos(data.xmat[model.body(&quot;quad&quot;).id][8]))
+    print(f&quot;8 m/s wind, rotor drag {&#x27;on &#x27; if drag else &#x27;off&#x27;}: lean {tilt:4.1f} deg into the wind&quot;)</code></pre>
+<pre class="output">height  thrust needed (no ground effect / with ground effect)
+ 1.00 m    8.966 N  /   8.961 N
+ 0.40 m    8.966 N  /   8.935 N
+ 0.20 m    8.966 N  /   8.855 N
+ 0.12 m    8.966 N  /   8.713 N
+8 m/s wind, rotor drag off: lean  5.3 deg into the wind
+8 m/s wind, rotor drag on : lean 22.2 deg into the wind</pre>
+<p>Near the ground the drone needs up to 3 % less thrust to hover (at 12 cm), which is why drones "float" just before
+touching down and why landing controllers must expect it. With rotor drag switched on, the drone has to lean 22° into an
+8 m/s wind instead of 5°: rotor drag dominates the body drag computed by MuJoCo's fluid model. For simplicity we apply
+both forces at the centre of mass; to apply a force at a specific point (e.g. each rotor), use
+<code>mujoco.mj_applyFT</code>, which adds the matching torque for you.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>You set <code>&lt;option wind="5 0 0"/&gt;</code> but the
+drone feels no force at all. What is missing?</p>
+<details class="solution"><summary>Show Solution</summary><p>Density and viscosity are still zero (the defaults), so
+no fluid forces are computed at all. Wind only matters through the fluid model: set e.g.
+<code>density="1.225" viscosity="1.8e-5"</code>.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>The drone hovers in steady wind with a pure PD position
+controller and sits 16 cm downwind. You double the position gain. Roughly what happens to the steady error, and why is
+an integral still the better fix?</p>
+<details class="solution"><summary>Show Solution</summary><p>The steady error is the drag force divided by the
+"stiffness" of the controller, so doubling the stiffness roughly halves it (about 8 cm). It never reaches zero, and
+higher gains amplify sensor noise and push the loop closer to instability (lesson 11.3). An integral removes the
+error completely without raising the high-frequency gain.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>Where do MuJoCo's fluid forces appear in
+<code>MjData</code>, and where should <em>your</em> custom aerodynamic forces go?</p>
+<details class="solution"><summary>Show Solution</summary><p>Fluid forces are passive forces:
+<code>data.qfrc_passive</code>. Custom forces go into <code>data.xfrc_applied[body_id]</code> (Cartesian force and
+torque at the centre of mass, world frame) or <code>data.qfrc_applied</code> (generalised forces, e.g. filled with
+<code>mj_applyFT</code>), set before every <code>mj_step</code>.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

@@ -1,0 +1,336 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="10.5">
+<article class="lesson">
+
+<p>The controllers of lesson <a href="10-04-gravity-compensation.html">10.4</a> work in joint space: you give them joint
+angles. But tasks live in Cartesian space — "slide the sponge along the table", "insert the peg", "push the button
+with 10 N". And when the robot touches the world, <em>stiffness</em> becomes the critical property: a stiff position
+controller commanded 5 cm into a wall will push as hard as its motors can. This lesson controls the hand directly in
+Cartesian space, and makes it behave like a <strong>spring</strong> you can design.</p>
+
+<h2>From forces at the hand to joint torques: τ = J<sup>T</sup>F</h2>
+
+<p>Lesson <a href="10-02-jacobians.html">10.2</a> showed that the Jacobian maps joint velocities to hand velocities:
+v = J q̇. Its transpose maps the other way for forces: if you want the hand to push on the world with a force/torque
+F (6 numbers), the joints must apply</p>
+
+<p style="text-align:center">τ = J<sup>T</sup> F</p>
+
+<p>Why? Power is the same whether you count it at the joints or at the hand: τ<sup>T</sup>q̇ = F<sup>T</sup>v =
+F<sup>T</sup>J q̇ for every q̇, hence τ = J<sup>T</sup>F. This is the most useful formula in manipulation: it needs no matrix
+inversion and is valid in any configuration (even singular ones).</p>
+
+<h2>Cartesian impedance control: a virtual spring on the hand</h2>
+
+<p>Choose F to be a spring-damper pulling the hand toward a target x<sub>d</sub>:</p>
+
+<p style="text-align:center">F = K (x<sub>d</sub> − x) − D ẋ &nbsp;&nbsp;&nbsp;&nbsp; τ = J<sup>T</sup> F + c(q, q̇)</p>
+
+<p>with K a stiffness (N/m) and D a damping (N·s/m), plus gravity compensation from lesson 10.4 so the spring doesn't
+have to hold the arm up. For orientation, the same thing with a rotational stiffness (N·m/rad) acting on the
+orientation error of lesson 10.3. Neville Hogan called this <strong>impedance control</strong>: instead of prescribing a
+position or a force, you prescribe the <em>relationship</em> between them — how much the robot gives way when pushed.
+(N. Hogan, <a href="https://doi.org/10.1115/1.3140702">"Impedance Control: An Approach to Manipulation"</a>, ASME J. Dyn.
+Sys. Meas. Control, 1985.)</p>
+
+<p>Two more details complete the controller:</p>
+<ul>
+<li><strong>Nullspace posture.</strong> The 6-D Cartesian task leaves the Panda's 7th DoF free; a weak joint-space spring
+toward <code>home</code>, projected with N = I − J<sup>T</sup>(J<sup>T</sup>)<sup>+</sup>, keeps the elbow from drifting without
+disturbing the hand (the torque version of the nullspace trick in lesson 10.3).</li>
+<li><strong>Damping.</strong> We pick D = 2√(K·m) with m ≈ 3 kg, a rough guess of the arm's effective mass at the hand, for
+roughly critical damping.</li>
+</ul>
+
+<h2>Pushing against a wall</h2>
+
+<p>The demo adds a wall to the scene with its surface at x = 0.70 m, turns the gripper to point forward (+x), and then
+moves the spring's target from x = 0.55 m to x = 0.75 m — 5 cm <em>behind</em> the wall surface. We measure the total
+contact force between robot and wall with <code>mj_contactForce</code> (<a href="06-05-reading-contacts.html">lesson
+6.5</a>), for two stiffnesses.</p>
+
+<pre data-file="examples/ch10/impedance_wall.py"><code class="language-python">"""Cartesian impedance control: push the gripper into a wall and feel the spring.
+
+The target is moved 5 cm *behind* the wall surface (wall at x = 0.70 m, target x = 0.75 m). A stiff position controller would
+push as hard as it can; an impedance controller pushes with roughly K * 0.05 newtons.
+"""
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import mujoco
+import numpy as np
+
+from ik import orientation_error
+from panda_utils import panda_torque_spec
+
+spec = panda_torque_spec()
+spec.worldbody.add_geom(name="wall", type=mujoco.mjtGeom.mjGEOM_BOX, pos=[0.75, 0, 0.4],
+                        size=[0.05, 0.4, 0.4], rgba=[0.6, 0.6, 0.7, 1])   # surface at x = 0.7
+model = spec.compile()
+data = mujoco.MjData(model)
+site, wall = model.site("ee").id, model.geom("wall").id
+HOME = model.key("home").qpos[:7].copy()
+FORWARD = np.array([np.cos(np.pi / 4), 0, np.sin(np.pi / 4), 0])   # gripper z axis -&gt; world +x
+jacp, jacr = np.zeros((3, model.nv)), np.zeros((3, model.nv))
+
+
+def wall_force():
+    """Total normal force (N) of all contacts that involve the wall."""
+    total, f6 = 0.0, np.zeros(6)
+    for i in range(data.ncon):
+        if wall in data.contact[i].geom:
+            mujoco.mj_contactForce(model, data, i, f6)
+            total += f6[0]                      # f6[0] = normal component
+    return total
+
+
+fig, ax = plt.subplots(figsize=(6.4, 3.4))
+for K in [300.0, 1000.0]:                       # translational stiffness (N/m)
+    D = 2 * np.sqrt(K * 3.0)                    # damping for an assumed ~3 kg effective mass
+    KR, DR = 30.0, 4.0                          # rotational stiffness (N m/rad) and damping
+    mujoco.mj_resetDataKeyframe(model, data, model.key("home").id)
+    log_t, log_f = [], []
+    while data.time &lt; 4.0:
+        mujoco.mj_step1(model, data)
+        x_target = 0.55 + 0.20 * np.clip((data.time - 1.5) / 1.0, 0, 1)   # 0.55 -&gt; 0.75 m
+        target = np.array([x_target, 0.0, 0.45])
+        mujoco.mj_jacSite(model, data, jacp, jacr, site)
+        J = np.vstack([jacp[:, :7], jacr[:, :7]])               # 6x7
+        twist = J @ data.qvel[:7]                               # [v; omega] of the site
+        force = K * (target - data.site_xpos[site]) - D * twist[:3]
+        torque = KR * orientation_error(FORWARD, data.site_xquat[site]) - DR * twist[3:]
+        tau = J.T @ np.concatenate([force, torque]) + data.qfrc_bias[:7]
+        # spare 7th DoF: weak pull toward home, projected so it doesn't disturb the gripper
+        null = np.eye(7) - J.T @ np.linalg.pinv(J.T)
+        tau += null @ (5.0 * (HOME - data.qpos[:7]) - 1.0 * data.qvel[:7])
+        data.ctrl[:7] = tau
+        mujoco.mj_step2(model, data)
+        log_t.append(data.time)
+        log_f.append(wall_force())
+    f_end = np.mean(log_f[-250:])               # average over the last 0.5 s
+    print(f"K = {K:6.0f} N/m: gripper x = {data.site_xpos[site][0]:.3f} m, "
+          f"wall force = {f_end:5.1f} N,  K * (0.75 - x) = {K * (0.75 - data.site_xpos[site][0]):5.1f} N")
+    ax.plot(log_t, log_f, label=f"K = {K:.0f} N/m")
+ax.set(xlabel="time (s)", ylabel="wall contact force (N)")
+ax.legend()
+fig.tight_layout()
+fig.savefig(Path(__file__).resolve().parents[2] / "site/img/ch10/impedance_wall.png", dpi=110)</code></pre>
+<pre class="output">K =    300 N/m: gripper x = 0.688 m, wall force =  18.8 N,  K * (0.75 - x) =  18.5 N
+K =   1000 N/m: gripper x = 0.689 m, wall force =  62.1 N,  K * (0.75 - x) =  61.2 N</pre>
+
+<figure><img src="../img/ch10/impedance_wall.png" alt="Wall contact force over time for K = 300 and K = 1000 N/m: zero until contact around 2.3-2.7 s, a short impact spike, then a steady 19 N and 62 N" width="640">
+<figcaption>Contact force between gripper and wall. After a short impact spike, each controller pushes with a steady,
+predictable force.</figcaption></figure>
+
+<p>The hand stops at the wall (the TCP at x ≈ 0.69 m, because the fingertips stick out about a centimetre beyond it), and
+the steady force is K times the remaining distance to the target: 300 × 0.062 ≈ 18.5 N and 1000 × 0.061 ≈ 61 N, matching the
+measured 18.8 N and 62.1 N. <strong>You chose the contact force by choosing K and the target.</strong> That's the whole idea of
+impedance control.</p>
+
+<p>For comparison, here is what the stiff Menagerie position servos do when IK sends them to the same point behind the
+wall:</p>
+
+<pre data-file="examples/ch10/position_into_wall.py"><code class="language-python">"""For comparison: the stiff position servos, commanded (via IK) to the same point behind the wall."""
+import mujoco
+import numpy as np
+
+from ik import solve_ik
+from panda_utils import panda_spec
+
+spec = panda_spec()                                   # Menagerie's position actuators
+spec.worldbody.add_geom(name="wall", type=mujoco.mjtGeom.mjGEOM_BOX, pos=[0.75, 0, 0.4],
+                        size=[0.05, 0.4, 0.4], rgba=[0.6, 0.6, 0.7, 1])
+model = spec.compile()
+data = mujoco.MjData(model)
+mujoco.mj_resetDataKeyframe(model, data, model.key("home").id)
+wall = model.geom("wall").id
+FORWARD = np.array([np.cos(np.pi / 4), 0, np.sin(np.pi / 4), 0])
+q_goal, _ = solve_ik(model, data, "ee", np.array([0.75, 0, 0.45]), FORWARD,
+                     q_posture=model.key("home").qpos[:7])      # IK knows nothing about the wall
+q_start = data.qpos[:7].copy()
+f6 = np.zeros(6)
+while data.time &lt; 4.0:
+    s = np.clip((data.time - 0.5) / 2.0, 0, 1)
+    data.ctrl[:7] = q_start + (q_goal - q_start) * (10 * s**3 - 15 * s**4 + 6 * s**5)
+    mujoco.mj_step(model, data)
+force = 0.0
+for i in range(data.ncon):
+    if wall in data.contact[i].geom:
+        mujoco.mj_contactForce(model, data, i, f6)
+        force += f6[0]
+print(f"gripper x = {data.site('ee').xpos[0]:.3f} m, wall force = {force:.1f} N")
+print("actuator forces (N m):", data.actuator_force[:7].round(1))</code></pre>
+<pre class="output">gripper x = 0.689 m, wall force = 242.5 N
+actuator forces (N m): [-23.7 -25.2 -16.   75.7 -12.   12.  -12. ]</pre>
+
+<p>242 N, with three wrist actuators saturated at their ±12 N·m limits — the robot is pushing as hard as it can. On a real
+Panda this triggers a collision reflex; on a cheaper robot it breaks something. The spike at impact in the impedance plot
+also tells you something: on contact, the hand's momentum has to be absorbed in a few milliseconds. Approaching slowly,
+or lowering K just before contact, reduces it.</p>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div>
+<p>Position control is right in free space; impedance control is right in contact. A stiff controller turns small
+position errors (the wall is 1 cm closer than you thought) into huge forces. A compliant one turns them into small,
+bounded forces. That's why robots that work around people and fragile objects are torque-controlled with impedance
+laws.</p></div>
+
+<h2>Operational-space control: also accounting for inertia</h2>
+
+<p>The impedance controller treats the hand as if it had one fixed mass. In reality the arm's inertia, seen at the hand,
+depends on the configuration and on the direction you push: it's a 6×6 matrix, the <strong>task-space (operational-space)
+mass matrix</strong></p>
+
+<p style="text-align:center">Λ(q) = (J M<sup>−1</sup> J<sup>T</sup>)<sup>−1</sup></p>
+
+<p>where M is the joint-space mass matrix from <code>mj_fullM</code>. Λ answers "if I push the hand with force F, how does
+it accelerate?": ẍ = Λ<sup>−1</sup>F (plus velocity terms). Oussama Khatib's <strong>operational-space control</strong> (OSC)
+uses it to make the hand behave like a unit mass with the spring-damper you want:</p>
+
+<p style="text-align:center">F = Λ (ẍ<sub>d</sub> + K<sub>p</sub> e + K<sub>d</sub> ė − J̇ q̇), &nbsp;&nbsp; τ = J<sup>T</sup>F + c(q, q̇) + N<sup>T</sup>τ<sub>posture</sub></p>
+
+<p>This is computed torque (lesson 10.4) moved to Cartesian space: substituting it into the dynamics gives
+ë + K<sub>d</sub>ė + K<sub>p</sub>e = 0 for the hand's pose error, the same in every direction and every configuration. The term
+J̇q̇ (from <code>mj_jacDot</code>) is the hand acceleration that happens even at constant joint speeds, because the Jacobian
+changes as the arm moves. The nullspace projector uses the "dynamically consistent" pseudo-inverse
+J̄ = M<sup>−1</sup>J<sup>T</sup>Λ, so posture torques produce no hand acceleration at all. (O. Khatib,
+<a href="https://doi.org/10.1109/JRA.1987.1087068">"A unified approach for motion and force control of robot manipulators:
+The operational space formulation"</a>, IEEE J. Robotics and Automation, 1987.)</p>
+
+<p>The program tracks a 44 cm diagonal move in 1 s with both controllers, using the same gains (the impedance controller
+gets K = 3 kg × K<sub>p</sub>, i.e. our guess of the mass):</p>
+
+<pre data-file="examples/ch10/osc_vs_impedance.py"><code class="language-python">"""Track a straight-line gripper motion with (a) Jacobian-transpose impedance and (b) OSC."""
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import mujoco
+import numpy as np
+
+from ik import orientation_error
+from panda_utils import load_panda
+
+model, data = load_panda(torque=True)
+site = model.site("ee").id
+HOME = model.key("home").qpos[:7].copy()
+HOME_QUAT = data.site_xquat[site].copy()             # keep the home orientation
+P0 = data.site_xpos[site].copy()
+P1 = P0 + np.array([-0.15, 0.30, -0.25])           # 44 cm diagonal move in 1 s
+jacp, jacr, M = np.zeros((3, model.nv)), np.zeros((3, model.nv)), np.zeros((model.nv,) * 2)
+jdp, jdr = np.zeros((3, model.nv)), np.zeros((3, model.nv))      # for the Jacobian derivative
+KP, KD = 400.0, 40.0                                # task-space gains (1/s^2, 1/s)
+
+
+def reference(t, T=1.0):
+    s = min(t / T, 1.0)
+    pos = P0 + (P1 - P0) * (10 * s**3 - 15 * s**4 + 6 * s**5)
+    vel = (P1 - P0) * (30 * s**2 - 60 * s**3 + 30 * s**4) / T if t &lt; T else np.zeros(3)
+    acc = (P1 - P0) * (60 * s - 180 * s**2 + 120 * s**3) / T**2 if t &lt; T else np.zeros(3)
+    return pos, vel, acc
+
+
+fig, ax = plt.subplots(figsize=(6.4, 3.4))
+for name in ["impedance (J^T F)", "OSC (J^T Lambda a)"]:
+    mujoco.mj_resetDataKeyframe(model, data, model.key("home").id)
+    log_t, log_e = [], []
+    while data.time &lt; 1.5:
+        mujoco.mj_step1(model, data)
+        mujoco.mj_jacSite(model, data, jacp, jacr, site)
+        J = np.vstack([jacp[:, :7], jacr[:, :7]])
+        mujoco.mj_fullM(model, data, M)
+        Minv = np.linalg.inv(M[:7, :7])
+        Lam = np.linalg.inv(J @ Minv @ J.T)         # task-space mass matrix (6x6)
+        x_d, v_d, a_d = reference(data.time)
+        twist = J @ data.qvel[:7]
+        e = np.concatenate([x_d - data.site_xpos[site],
+                            orientation_error(HOME_QUAT, data.site_xquat[site])])
+        e_dot = np.concatenate([v_d, np.zeros(3)]) - twist
+        if name.startswith("impedance"):           # spring-damper force, "mass" guessed as 3 kg
+            F = 3.0 * (KP * e + KD * e_dot)
+        else:                                       # desired acceleration, scaled by true Lambda
+            # Jdot @ qdot: the gripper accelerates a bit even at constant joint speeds
+            mujoco.mj_jacDot(model, data, jdp, jdr, data.site_xpos[site], model.site_bodyid[site])
+            Jdqd = np.vstack([jdp[:, :7], jdr[:, :7]]) @ data.qvel[:7]
+            F = Lam @ (np.concatenate([a_d, np.zeros(3)]) + KP * e + KD * e_dot - Jdqd)
+        tau = J.T @ F + data.qfrc_bias[:7] - data.qfrc_passive[:7]   # gravity, Coriolis, damping
+        Jbar = Minv @ J.T @ Lam                     # dynamically consistent pseudo-inverse
+        null = np.eye(7) - J.T @ Jbar.T             # torques that don't disturb the gripper
+        tau += null @ (10.0 * (HOME - data.qpos[:7]) - 2.0 * data.qvel[:7])
+        data.ctrl[:7] = tau
+        mujoco.mj_step2(model, data)
+        log_t.append(data.time)
+        log_e.append(np.linalg.norm(e[:3]) * 1000)
+    print(f"{name:20s} max position error {max(log_e):6.2f} mm, final {log_e[-1]:.3f} mm")
+    ax.plot(log_t, log_e, label=name)
+
+mujoco.mj_resetDataKeyframe(model, data, model.key("home").id)
+mujoco.mj_forward(model, data)
+mujoco.mj_jacSite(model, data, jacp, jacr, site)
+mujoco.mj_fullM(model, data, M)
+Lam_pos = np.linalg.inv(jacp[:, :7] @ np.linalg.inv(M[:7, :7]) @ jacp[:, :7].T)
+print("felt mass at home along x, y, z (kg):", np.diag(Lam_pos).round(2))
+ax.set(xlabel="time (s)", ylabel="position error (mm)")
+ax.legend()
+fig.tight_layout()
+fig.savefig(Path(__file__).resolve().parents[2] / "site/img/ch10/osc_vs_impedance.png", dpi=110)</code></pre>
+<pre class="output">impedance (J^T F)    max position error  19.71 mm, final 6.899 mm
+OSC (J^T Lambda a)   max position error   0.23 mm, final 0.000 mm
+felt mass at home along x, y, z (kg): [3.37 2.31 5.3 ]</pre>
+
+<figure><img src="../img/ch10/osc_vs_impedance.png" alt="Position error during a 1 s Cartesian move: impedance control reaches about 20 mm, OSC stays below 0.3 mm" width="640">
+<figcaption>Hand position error while tracking the same Cartesian trajectory.</figcaption></figure>
+
+<p>The last line explains why a fixed mass guess can't be right: at home, the hand "feels" 3.4 kg along x, 2.3 kg along y
+and 5.3 kg along z. OSC tracks to 0.23 mm; the impedance controller lags by up to 20 mm. To be fair, most of that
+difference comes from OSC's <em>feed-forward</em> (ẍ<sub>d</sub>, Λ, J̇q̇) — the impedance controller only reacts to errors.
+That's also the trade-off: OSC needs an accurate model (M, Λ) and is sensitive to its errors, while pure impedance control
+is simpler and more robust, and is what you want when contact, not tracking accuracy, is the point.</p>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p>Λ = (J M<sup>−1</sup>J<sup>T</sup>)<sup>−1</sup> blows up near singularities, just like the pseudo-inverse in IK. Real
+implementations damp the inversion (add a small λ²I before inverting, as in DLS) or switch to Jacobian-transpose control
+near singular poses.</p></div>
+
+<div class="callout advanced"><div class="callout-title">For advanced readers</div>
+<p>The dual of impedance control is <strong>admittance control</strong>: measure the contact force with a force/torque
+sensor and move a stiff position-controlled robot as if it were a mass-spring-damper responding to that force. It is used
+on robots that can't be torque-controlled (most industrial arms). In MuJoCo you can try it with a <code>force</code> sensor on
+the wrist site and the Menagerie position servos. Kevin Zakka's
+<a href="https://github.com/kevinzakka/mjctrl">mjctrl</a> repository has compact OSC and differential-IK examples for
+Menagerie robots.</p></div>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>The same ideas appear when drones touch things: perching, contact inspection, or "physical human–drone interaction"
+use impedance or admittance laws on the drone's position loop so that a push makes the drone yield instead of fighting
+back. Even without contact, thinking of a position controller as "a spring and damper on the error" is the right
+intuition for tuning the outer loop in <a href="11-05-position-waypoints.html">lesson 11.5</a>.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>The hand must push down on a table with 10 N, and nothing
+else. Ignoring gravity compensation, what joint torques do you apply?</p>
+<details class="solution"><summary>Show Solution</summary><p>τ = J<sup>T</sup>F with F = (0, 0, −10, 0, 0, 0) — the force the
+hand exerts on the table points down. Only the third column of J<sup>T</sup> (the third row of J<sub>p</sub>) matters:
+τ = −10 · J<sub>p</sub>[2, :]. (Add <code>qfrc_bias</code> for gravity.)</p></details></div>
+<div class="question"><p><strong>Question #2</strong></p><p>With K = 500 N/m, the target is 3 cm behind a rigid wall. Roughly
+what force does the hand exert at steady state?</p>
+<details class="solution"><summary>Show Solution</summary><p>About 500 × 0.03 = 15 N (slightly different if the contact point
+isn't exactly the controlled point, as in our demo).</p></details></div>
+<div class="question"><p><strong>Question #3</strong></p><p>Why does the impedance controller in <code>impedance_wall.py</code>
+not need any matrix inversion, while OSC does?</p>
+<details class="solution"><summary>Show Solution</summary><p>Impedance control only maps a force through J<sup>T</sup>. OSC
+needs Λ = (J M<sup>−1</sup>J<sup>T</sup>)<sup>−1</sup>, which requires inverting both M and the 6×6 matrix J M<sup>−1</sup>J<sup>T</sup>
+(and is therefore sensitive near singularities).</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

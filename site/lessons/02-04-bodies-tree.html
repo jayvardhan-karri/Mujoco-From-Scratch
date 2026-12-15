@@ -1,0 +1,231 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="2.4">
+<article class="lesson">
+
+<p>A geom is a shape, but a shape alone cannot move: in the previous lesson our drone frame was fourteen geoms glued
+to the world. What moves in MuJoCo is a <strong>body</strong>: a rigid object with a position, an orientation, a mass
+and an inertia. Geoms are attached to bodies, and bodies are attached to other bodies. This lesson is about that
+second kind of attachment, which turns a list of parts into a robot.</p>
+
+<h2>What a body is</h2>
+
+<p>A <code>&lt;body&gt;</code> element defines a rigid body and, at the same time, a <strong>coordinate frame</strong>
+(an origin plus three axes, see <a href="01-05-coordinate-frames.html">lesson 1.5</a>). Everything written inside the
+body element is attached to that body and positioned <em>in that body's frame</em>:</p>
+
+<ul>
+<li><strong>geoms</strong>: the body's shape (and, by default, the source of its mass);</li>
+<li><strong>joints</strong>: how the body may move relative to its parent (<a href="02-06-joints.html">lesson 2.6</a>);</li>
+<li><strong>sites, cameras, lights</strong>: things that ride along with the body (lessons 2.9, 2.12);</li>
+<li><strong>other bodies</strong>: its children.</li>
+</ul>
+
+<p>The last item is what makes MuJoCo models <em>trees</em>.</p>
+
+<h2>The kinematic tree</h2>
+
+<p>Because body elements nest inside each other, the bodies of a model form a tree, called the
+<strong>kinematic tree</strong>. The root is always the <strong>world body</strong>, written as
+<code>&lt;worldbody&gt;</code>. Every other body has exactly one parent. A robot arm is a chain (each link has one
+child); a humanoid or a quadruped is a branching tree (the torso has legs, arms and a head as children). Here is a
+three-link chain:</p>
+
+<pre data-file="examples/ch02/chain3.xml"><code class="language-xml">&lt;mujoco model="three-link chain"&gt;
+  &lt;!-- Lesson 2.4: three bodies nested inside each other. No joints yet, so nothing moves. --&gt;
+  &lt;worldbody&gt;
+    &lt;light pos="0 -1 2" dir="0 0.5 -1"/&gt;
+    &lt;geom type="plane" size="1 1 0.1" rgba="0.85 0.85 0.8 1"/&gt;
+    &lt;geom name="base" type="cylinder" size="0.08 0.05" pos="0 0 0.05" rgba="0.3 0.3 0.3 1"/&gt;
+
+    &lt;body name="link1" pos="0 0 0.1"&gt;              &lt;!-- relative to the world --&gt;
+      &lt;geom type="capsule" fromto="0 0 0  0 0 0.4" size="0.04" rgba="0.9 0.3 0.3 1"/&gt;
+
+      &lt;body name="link2" pos="0 0 0.4"&gt;            &lt;!-- relative to link1 --&gt;
+        &lt;geom type="capsule" fromto="0 0 0  0.3 0 0" size="0.035" rgba="0.3 0.7 0.4 1"/&gt;
+
+        &lt;body name="link3" pos="0.3 0 0"&gt;          &lt;!-- relative to link2 --&gt;
+          &lt;geom type="capsule" fromto="0 0 0  0 0 -0.2" size="0.03" rgba="0.3 0.5 0.9 1"/&gt;
+        &lt;/body&gt;
+      &lt;/body&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;</code></pre>
+
+<p>The tree it describes:</p>
+
+<pre data-label="diagram"><code>world            (body 0: the floor and the base geoms belong to it)
+└── link1        (red, vertical)
+    └── link2    (green, horizontal)
+        └── link3   (blue, hanging down)</code></pre>
+
+<figure><img src="../img/ch02/chain3.png" alt="A red vertical capsule on a dark base, a green horizontal capsule from its top, and a blue capsule hanging from the green one's end; each body origin shows red, green and blue axis arrows" width="640"><figcaption>chain3.xml with body frames drawn (red = x, green = y, blue = z). Each body's frame sits at the start of its capsule, because each <code>fromto</code> starts at 0 0 0 in body coordinates.</figcaption></figure>
+
+<h2>Positions are relative to the parent</h2>
+
+<p>This is the most important rule of the lesson: <strong>a body's <code>pos</code> is measured in its parent's
+frame</strong>, not in world coordinates. <code>link2</code> has <code>pos="0 0 0.4"</code>, which means "0.4 m above
+<em>link1's</em> origin", and link1 is itself 0.1 m above the world origin, so link2 ends up at z = 0.5 in the world.
+The same rule applies to geoms inside a body: their <code>pos</code> and <code>fromto</code> are in the body's frame.</p>
+
+<p>The program below prints both views. <code>model.body_pos</code> holds what you wrote in the XML (relative to the
+parent); <code>data.xpos</code> holds where each body actually is in the world. <code>mj_forward</code> is the function
+that computes such world quantities from the model without moving time forward. (It's covered in
+<a href="03-06-forward-reset.html">lesson 3.6</a>; the "x" in <code>xpos</code> stands for "global", see
+<a href="03-05-global-quantities.html">lesson 3.5</a>.)</p>
+
+<pre data-file="examples/ch02/tree_positions.py"><code class="language-python">"""Body positions: relative to the parent (model) vs. in the world (data). Lesson 2.4."""
+from pathlib import Path
+
+import mujoco
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "chain3.xml"))
+data = mujoco.MjData(model)
+mujoco.mj_forward(model, data)       # compute world positions without advancing time
+
+print("number of bodies:", model.nbody)
+for i in range(model.nbody):
+    name = model.body(i).name
+    parent = model.body(model.body_parentid[i]).name
+    print(f"body {i} {name:6s} parent={parent:6s} "
+          f"pos in parent={model.body_pos[i]}  pos in world={data.xpos[i]}")</code></pre>
+
+<pre class="output">number of bodies: 4
+body 0 world  parent=world  pos in parent=[0. 0. 0.]  pos in world=[0. 0. 0.]
+body 1 link1  parent=world  pos in parent=[0.  0.  0.1]  pos in world=[0.  0.  0.1]
+body 2 link2  parent=link1  pos in parent=[0.  0.  0.4]  pos in world=[0.  0.  0.5]
+body 3 link3  parent=link2  pos in parent=[0.3 0.  0. ]  pos in world=[0.3 0.  0.5]</pre>
+
+<p>Notice <code>model.nbody</code> is 4: our three links plus the world body. Body 0 is always the world, and
+<code>model.body_parentid</code> records the tree: each body's parent number. (The world lists itself as its own
+parent.) link3's world position (0.3, 0, 0.5) is the sum of the three relative offsets 0.1 + 0.4 in z and 0.3 in x.
+Once bodies are rotated, as in the next lesson, "sum" becomes "rotate, then add", exactly the frame composition you
+practised in <a href="01-05-coordinate-frames.html">lesson 1.5</a>.</p>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div>
+<p>Relative positions are what make trees convenient. Change <code>link1</code>'s <code>pos</code> and the whole arm
+moves with it, without touching link2 or link3. Later, when a joint rotates link1, MuJoCo uses exactly the same
+mechanism to carry link2 and link3 along.</p></div>
+
+<h2>Bodies without joints are welded</h2>
+
+<p>If you open <code>chain3.xml</code> in the viewer and press play, nothing happens, even though gravity is on. A body
+with no joint is rigidly <em>welded</em> to its parent: it moves only if its parent moves. Here everything is welded,
+link by link, all the way down to the world, so the whole chain is as static as the floor.</p>
+
+<p>Two ways to change that:</p>
+
+<ul>
+<li>Add joints between the links so they can rotate relative to each other: that makes an arm or a pendulum
+(<a href="02-06-joints.html">lesson 2.6</a>).</li>
+<li>Add a <code>&lt;freejoint/&gt;</code> to <code>link1</code>, the child of the world. Then link1 can fly freely, and
+link2 and link3, still welded to link1, come along as one rigid L-shaped object. Try it: the whole chain tips over and
+falls onto the floor in one piece.</li>
+</ul>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p>A free joint may only be used in a body whose parent is the world. If you put one deeper in the tree, the compiler
+stops with <code>Error: free joint can only be used on top level</code>. To drop a whole robot, give its
+<em>root</em> body the free joint.</p></div>
+
+<h2>One body, many geoms</h2>
+
+<p>A body can hold any number of geoms. They are all rigidly attached to it, and together they define its shape and its
+mass. This is the right way to model a rigid object made of several parts, such as a drone frame:</p>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>A quadrotor frame is <em>one</em> rigid body: the arms don't move relative to the core. So the right model is one
+body with a free joint, holding all fourteen geoms. Compare with <code>quad_frame_geoms.xml</code> from the last lesson:
+the height <code>0.1</code> no longer appears in every geom. It is said once, in the body's <code>pos</code>, and every
+geom position is now relative to the drone's centre, which is how you would measure the parts on a real frame.</p></div>
+
+<pre data-file="examples/ch02/quad_frame_body.xml"><code class="language-xml">&lt;mujoco model="quad frame (one body)"&gt;
+  &lt;!-- Lesson 2.4: the same frame as quad_frame_geoms.xml, now as ONE free body.
+       All geom positions are relative to the body "quad". --&gt;
+  &lt;worldbody&gt;
+    &lt;light pos="0 -0.5 2" dir="0 0.25 -1"/&gt;
+    &lt;geom type="plane" size="0.5 0.5 0.05" rgba="0.85 0.85 0.8 1"/&gt;
+
+    &lt;body name="quad" pos="0 0 0.3"&gt;
+      &lt;freejoint/&gt;
+      &lt;geom name="core" type="box" size="0.06 0.04 0.02" rgba="0.2 0.2 0.25 1"/&gt;
+
+      &lt;geom name="arm_fr" type="capsule" size="0.01" fromto="0 0 0   0.106 -0.106 0" rgba="0.8 0.2 0.2 1"/&gt;
+      &lt;geom name="arm_fl" type="capsule" size="0.01" fromto="0 0 0   0.106  0.106 0" rgba="0.8 0.2 0.2 1"/&gt;
+      &lt;geom name="arm_bl" type="capsule" size="0.01" fromto="0 0 0  -0.106  0.106 0" rgba="0.3 0.3 0.3 1"/&gt;
+      &lt;geom name="arm_br" type="capsule" size="0.01" fromto="0 0 0  -0.106 -0.106 0" rgba="0.3 0.3 0.3 1"/&gt;
+
+      &lt;geom name="motor_fr" type="cylinder" size="0.015 0.012" pos=" 0.106 -0.106 0.01" rgba="0.1 0.1 0.1 1"/&gt;
+      &lt;geom name="motor_fl" type="cylinder" size="0.015 0.012" pos=" 0.106  0.106 0.01" rgba="0.1 0.1 0.1 1"/&gt;
+      &lt;geom name="motor_bl" type="cylinder" size="0.015 0.012" pos="-0.106  0.106 0.01" rgba="0.1 0.1 0.1 1"/&gt;
+      &lt;geom name="motor_br" type="cylinder" size="0.015 0.012" pos="-0.106 -0.106 0.01" rgba="0.1 0.1 0.1 1"/&gt;
+
+      &lt;geom name="prop_fr" type="cylinder" size="0.06 0.002" pos=" 0.106 -0.106 0.025" rgba="0.6 0.8 1 0.4"/&gt;
+      &lt;geom name="prop_fl" type="cylinder" size="0.06 0.002" pos=" 0.106  0.106 0.025" rgba="0.6 0.8 1 0.4"/&gt;
+      &lt;geom name="prop_bl" type="cylinder" size="0.06 0.002" pos="-0.106  0.106 0.025" rgba="0.6 0.8 1 0.4"/&gt;
+      &lt;geom name="prop_br" type="cylinder" size="0.06 0.002" pos="-0.106 -0.106 0.025" rgba="0.6 0.8 1 0.4"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;</code></pre>
+
+<pre><code class="language-powershell">.venv\Scripts\python.exe examples\ch02\check_model.py examples\ch02\quad_frame_body.xml</code></pre>
+
+<pre class="output">loaded examples\ch02\quad_frame_body.xml
+bodies: 2   geoms: 14   joints: 1
+nq: 7   nv: 6   timestep: 0.002 s</pre>
+
+<p>Open it in the viewer: the frame drops from 30 cm and lands flat on the underside of its central box. Two bodies (world + quad), one
+free joint, and the 7 position numbers of a free body (3 for position, 4 for the orientation quaternion).</p>
+
+<p>Why not make each arm its own body? You could, but without joints between them they would be welded together
+anyway. You would gain nothing except four extra bodies for MuJoCo to keep track of. Use separate bodies only for
+parts that move relative to each other.</p>
+
+<div class="callout best-practice"><div class="callout-title">Best practice</div>
+<p>One body per independently moving part. Give the body a sensible name (<code>upper_arm</code>,
+<code>quad</code>): you will refer to bodies by name from Python constantly, starting in chapter 3.</p></div>
+
+<div class="callout ros2"><div class="callout-title">Looking ahead to ROS 2</div>
+<p>In URDF, the equivalent of a body is a <code>&lt;link&gt;</code>, but URDF writes the tree differently: links are
+listed flat, and separate <code>&lt;joint&gt;</code> elements name a parent link and a child link. MJCF expresses the
+same tree by nesting. The ROS <em>tf</em> tree you will meet later is this same idea: frames attached to frames.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>In the model below, where is body <code>c</code> in world
+coordinates? What is <code>model.nbody</code>?</p>
+<pre><code class="language-xml">&lt;worldbody&gt;
+  &lt;body name="a" pos="1 0 0"&gt;
+    &lt;body name="b" pos="0 2 0"&gt;
+      &lt;body name="c" pos="0 0 3"/&gt;
+    &lt;/body&gt;
+  &lt;/body&gt;
+&lt;/worldbody&gt;</code></pre>
+<details class="solution"><summary>Show Solution</summary><p>(1, 2, 3): the offsets add up because none of the bodies is
+rotated. <code>model.nbody</code> is 4 (world, a, b, c). Note that body <code>c</code> has no geoms, which is allowed
+for a body that doesn't move (it's welded to b).</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>A student builds a robot arm with three bodies but no joints,
+and adds <code>&lt;freejoint/&gt;</code> to the third (innermost) body "so the gripper can move". What happens?</p>
+<details class="solution"><summary>Show Solution</summary><p>The model doesn't compile: <code>free joint can only be used
+on top level</code>. A free joint makes a body float freely; it can only go in a direct child of the world body. A
+gripper that moves relative to the arm needs hinge or slide joints (lesson 2.6).</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>You want to place the whole <code>chain3.xml</code> arm 1 m
+further along the x axis. Which single attribute do you change?</p>
+<details class="solution"><summary>Show Solution</summary><p><code>link1</code>'s <code>pos</code>: change it to
+<code>"1 0 0.1"</code>. link2 and link3 are positioned relative to link1, so they follow. (The <code>base</code> geom is
+part of the world body, so you'd move it separately.)</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

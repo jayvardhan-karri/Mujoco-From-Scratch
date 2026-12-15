@@ -1,0 +1,283 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="6.4">
+<article class="lesson">
+
+<p>Lesson <a href="06-01-contact-model.html">6.1</a> said that MuJoCo's contacts are <em>soft</em> constraints: a
+small penetration is allowed and corrected over time, like a stiff spring–damper. Two attributes control how that
+spring–damper behaves: <code>solref</code> ("solver reference": how fast and how bouncy) and <code>solimp</code>
+("solver impedance": how strong, depending on how deep). They appear on geoms, joint limits
+(<code>solreflimit</code>), equality constraints and tendons, and they all mean the same thing. This lesson builds
+intuition with experiments; the exact equations are in the
+<a href="https://mujoco.readthedocs.io/en/latest/modeling.html">Modeling chapter</a> (section "Solver parameters")
+and the <a href="https://mujoco.readthedocs.io/en/latest/computation/index.html">Computation chapter</a>.</p>
+
+<h2>solref: a time constant and a damping ratio</h2>
+
+<p>The default <code>solref="0.02 1"</code> means:</p>
+<ul>
+<li><strong>timeconst = 0.02 s</strong>: a violation (penetration) is corrected on a time scale of about 20 ms. Smaller
+→ stiffer, harder contact; larger → softer, squishier contact.</li>
+<li><strong>dampratio = 1</strong>: critically damped, like the ζ = 1 PD controller of
+<a href="05-03-pd-controller.html">lesson 5.3</a>. The contact pushes the object out without bouncing back. Smaller
+values make the contact bouncy.</li>
+</ul>
+
+<p>Internally, MuJoCo converts these two numbers into a stiffness and a damping for the constraint. The time constant
+sets the damping, and the damping ratio then sets the stiffness, so lowering <code>dampratio</code> makes the contact
+both bouncier <em>and</em> stiffer. You can also bypass this conversion with the "direct" format: if both numbers are
+negative, <code>solref="-k -b"</code> gives the stiffness k and damping b directly. With b = 0 you can even make a
+perfectly elastic collision. Let's drop a ball with four settings:</p>
+
+<pre data-file="examples/ch06/bouncing_ball.py"><code class="language-python">"""solref decides how a contact behaves: stiff or soft, dead or bouncy."""
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import mujoco
+import numpy as np
+
+XML = """
+&lt;mujoco&gt;
+  &lt;option timestep="0.001"/&gt;
+  &lt;worldbody&gt;
+    &lt;geom name="floor" type="plane" size="2 2 0.1" solref="{solref}"/&gt;
+    &lt;body name="ball" pos="0 0 1"&gt;
+      &lt;freejoint/&gt;
+      &lt;geom type="sphere" size="0.05" mass="0.1" solref="{solref}"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;
+"""
+cases = [("0.02 1", "default: 20 ms, critically damped", "#191919"),
+         ("0.1 1", "soft: 100 ms, critically damped", "#00b894"),
+         ("0.02 0.1", "bouncy: 20 ms, damping ratio 0.1", "#257de0"),
+         ("-20000 -20", "direct: stiffness 20000, damping 20", "#f47230")]
+
+fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(6.4, 5.4), sharex=True)
+for solref, label, color in cases:
+    model = mujoco.MjModel.from_xml_string(XML.format(solref=solref))
+    data = mujoco.MjData(model)
+    t, z, pen = [], [], []
+    while data.time &lt; 3.0:
+        mujoco.mj_step(model, data)
+        t.append(data.time)
+        z.append(data.qpos[2])
+        pen.append(-1000 * min(0.0, data.qpos[2] - 0.05))      # penetration in mm
+    z = np.array(z)
+    after = z[np.array(t) &gt; 0.5]                               # after the first impact
+    impacts = np.sum((z[1:] &lt; 0.05) &amp; (z[:-1] &gt;= 0.05))        # times the ball reached the floor
+    print(f"solref={solref:11s}: deepest penetration {max(pen):5.1f} mm, "
+          f"highest bounce {after.max():.3f} m, impacts in 3 s: {impacts}")
+    ax1.plot(t, z, color=color, lw=1.5, label=f'"{solref}"  {label}')
+    ax2.plot(t, pen, color=color, lw=1.5)
+ax1.set_ylabel("ball height [m]")
+ax2.set_ylabel("penetration [mm]")
+ax2.set_xlabel("time [s]")
+ax2.set_xlim(0.3, 1.5)
+for ax in (ax1, ax2):
+    ax.grid(color="#e7e7e7")
+ax1.legend(fontsize=7.5, loc="upper right")
+fig.tight_layout()
+fig.savefig(Path(__file__).parents[2] / "site" / "img" / "ch06" / "bouncing_ball.png", dpi=110)</code></pre>
+<pre class="output">solref=0.02 1     : deepest penetration  30.2 mm, highest bounce 0.050 m, impacts in 3 s: 1
+solref=0.1 1      : deepest penetration 158.5 mm, highest bounce 0.045 m, impacts in 3 s: 1
+solref=0.02 0.1   : deepest penetration   7.0 mm, highest bounce 0.556 m, impacts in 3 s: 23
+solref=-20000 -20 : deepest penetration  27.3 mm, highest bounce 0.662 m, impacts in 3 s: 6</pre>
+
+<figure><img src="../img/ch06/bouncing_ball.png" alt="Top: ball height vs time for four solref settings; the default and soft settings stop dead after the first impact, the bouncy and direct settings bounce to 0.55 and 0.66 m. Bottom: penetration vs time; the soft setting sinks 158 mm, the default 30 mm, the bouncy one only 7 mm." width="640">
+<figcaption>Height (top) and penetration (bottom) of a ball dropped from 1 m, for four <code>solref</code>
+settings.</figcaption></figure>
+
+<p>Reading the results:</p>
+<ul>
+<li><strong>Default</strong>: the ball stops dead on the first impact (no bounce) and penetrates 30 mm during the
+impact, before settling just below 0.05.</li>
+<li><strong>Soft (0.1 s)</strong>: a very squishy floor; the 4.3 m/s impact pushes the ball 16 cm into it before it
+slowly comes back up. Too soft for most uses, but this is how you'd model a foam mat.</li>
+<li><strong>Bouncy (dampratio 0.1)</strong>: lightly damped, so the ball bounces back to 0.56 m and keeps bouncing
+(23 impacts in 3 s). Note the penetration is <em>smaller</em> (7 mm): lower damping ratio, higher stiffness.</li>
+<li><strong>Direct (−20000 −20)</strong>: stiffness 20000 and damping 20 (in MuJoCo's units, per unit of mass):
+damping ratio 20 / (2·√20000) ≈ 0.07, so it bounces even higher.</li>
+</ul>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div>
+<p><code>solref</code> doesn't set a stiffness in N/m: MuJoCo formulates constraints in terms of accelerations, so the
+same <code>solref</code> gives the same behaviour for a 100 g ball and a 100 kg crate. That is usually what you want
+(one setting works for everything), but it means you cannot copy a "contact stiffness in N/m" from a datasheet
+directly.</p></div>
+
+<p>Here is that mass-independence measured, along with the effect of <code>solref</code> on the resting penetration of
+a box:</p>
+
+<pre data-file="examples/ch06/resting_penetration.py"><code class="language-python">"""How deep does a resting box sink into the floor? Effect of mass, solref and solimp."""
+import mujoco
+
+XML = """
+&lt;mujoco&gt;
+  &lt;worldbody&gt;
+    &lt;geom name="floor" type="plane" size="1 1 0.1" solref="{solref}" solimp="{solimp}"/&gt;
+    &lt;body name="box" pos="0 0 0.1"&gt;
+      &lt;freejoint/&gt;
+      &lt;geom type="box" size="0.1 0.1 0.1" mass="{mass}" solref="{solref}" solimp="{solimp}"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;
+"""
+
+
+def resting_penetration(mass=1.0, solref="0.02 1", solimp="0.9 0.95 0.001"):
+    model = mujoco.MjModel.from_xml_string(XML.format(mass=mass, solref=solref, solimp=solimp))
+    data = mujoco.MjData(model)
+    for _ in range(1000):                                   # 2 s to settle
+        mujoco.mj_step(model, data)
+    return (0.1 - data.qpos[2]) * 1000                      # mm below the touching height
+
+
+print("mass   0.1 kg: %.3f mm" % resting_penetration(mass=0.1))
+print("mass   1   kg: %.3f mm" % resting_penetration(mass=1.0))
+print("mass 100   kg: %.3f mm" % resting_penetration(mass=100.0))
+print()
+for solref in ["0.04 1", "0.02 1", "0.01 1", "0.004 1"]:
+    print(f"solref {solref:8s}: {resting_penetration(solref=solref):.3f} mm")
+print()
+for solimp in ["0.9 0.95 0.001", "0.95 0.99 0.001", "0.99 0.999 0.001", "0.5 0.95 0.01"]:
+    print(f"solimp {solimp:16s}: {resting_penetration(solimp=solimp):.3f} mm")</code></pre>
+<pre class="output">mass   0.1 kg: 0.108 mm
+mass   1   kg: 0.108 mm
+mass 100   kg: 0.108 mm
+
+solref 0.04 1  : 0.367 mm
+solref 0.02 1  : 0.108 mm
+solref 0.01 1  : 0.027 mm
+solref 0.004 1 : 0.004 mm
+
+solimp 0.9 0.95 0.001  : 0.108 mm
+solimp 0.95 0.99 0.001 : 0.053 mm
+solimp 0.99 0.999 0.001: 0.010 mm
+solimp 0.5 0.95 0.01   : 1.555 mm</pre>
+
+<p>The first block shows the same 0.108 mm sink for 0.1 kg and 100 kg. The second shows the resting penetration
+shrinking roughly with the square of the time constant (0.37 mm at 40 ms, 0.004 mm at 4 ms).</p>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p>You can't make contacts arbitrarily stiff. A time constant shorter than about two timesteps makes the
+spring–damper faster than the integrator can follow, and the simulation becomes unstable. MuJoCo protects you: by
+default (the <code>refsafe</code> flag) it silently uses max(timeconst, 2·timestep). So with the default 2 ms timestep,
+<code>solref="0.001 1"</code> behaves exactly like <code>"0.004 1"</code>. To get stiffer contacts, reduce the
+timestep too.</p></div>
+
+<h2>solimp: how strong, depending on depth</h2>
+
+<p><code>solimp</code> has five numbers, default <code>"0.9 0.95 0.001 0.5 2"</code>. It defines the constraint's
+<strong>impedance</strong> d, a number between 0 and 1 that says how strongly the constraint is enforced: close to 1
+means "almost hard", close to 0 means "barely there". The impedance can depend on the penetration depth:</p>
+
+<ul>
+<li>the first number (0.9) is d at zero penetration,</li>
+<li>the second (0.95) is d once the penetration reaches the <em>width</em>,</li>
+<li>the third (0.001 m = 1 mm) is that width,</li>
+<li>the last two (0.5, 2) shape the smooth curve between them (midpoint and power).</li>
+</ul>
+
+<p>So by default, a contact gets a bit stronger as it goes from 0 to 1 mm deep. Raising the first two numbers towards
+1 makes the contact harder at all depths — the third block of the output shows 0.108 mm → 0.053 mm → 0.010 mm as d
+goes from 0.9/0.95 to 0.99/0.999. Lowering the first number and widening the range (<code>"0.5 0.95 0.01"</code>)
+makes a contact that starts soft and stiffens as it compresses: 1.6 mm at rest, like a rubber pad.</p>
+
+<div class="callout tip"><div class="callout-title">Tip</div>
+<p>When you need harder contacts (a gripper that must not let objects sink into its fingers, or feet that shouldn't
+sink into the ground), a common recipe — used for example by Menagerie's Robotiq gripper for its constraints — is
+<code>solref="0.005 1" solimp="0.95 0.99 0.001"</code>, together with a small enough timestep (≤ 2.5 ms here). Change
+one thing at a time and measure penetration as above.</p></div>
+
+<h2>When two geoms disagree: solmix</h2>
+
+<p>Like friction, <code>solref</code> and <code>solimp</code> live on each geom, and a contact between two geoms needs
+one value. If one geom has a higher <code>priority</code>, its values win. Otherwise they are mixed, and MuJoCo 4.1
+offers two global rules with <code>&lt;option solmix="..."/&gt;</code>:</p>
+
+<ul>
+<li><code>average</code> (default): the element-wise average of the two geoms' parameters.</li>
+<li><code>series</code>: combines the two like two springs in series, so the softer surface dominates — physically
+closer to a soft object pressed against a hard one.</li>
+</ul>
+
+<pre data-file="examples/ch06/solmix_demo.py"><code class="language-python">"""MuJoCo 4.1: how solref of two touching geoms is combined (global option solmix)."""
+import mujoco
+
+XML = """
+&lt;mujoco&gt;
+  &lt;option solmix="{solmix}"/&gt;
+  &lt;worldbody&gt;
+    &lt;geom name="floor" type="plane" size="1 1 0.1"/&gt;                 &lt;!-- default solref 0.02 1 --&gt;
+    &lt;body name="box" pos="0 0 0.1"&gt;
+      &lt;freejoint/&gt;
+      &lt;geom name="soft_box" type="box" size="0.1 0.1 0.1" solref="0.1 1"/&gt;   &lt;!-- a soft, rubbery box --&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;
+"""
+for solmix in ["average", "series"]:
+    model = mujoco.MjModel.from_xml_string(XML.format(solmix=solmix))
+    data = mujoco.MjData(model)
+    for _ in range(1000):
+        mujoco.mj_step(model, data)
+    print(f"solmix={solmix:7s}: contact solref = {data.contact[0].solref},"
+          f" box sinks {(0.1 - data.qpos[2]) * 1000:.3f} mm")</code></pre>
+<pre class="output">solmix=average: contact solref = [0.06 1.  ], box sinks 0.602 mm
+solmix=series : contact solref = [0.07211103 1.        ], box sinks 0.737 mm</pre>
+
+<p>A soft box (0.1 s) on a default floor (0.02 s) gets 0.06 s under <code>average</code> and about 0.072 s under
+<code>series</code>. Notice how this explains a trap from the previous experiment: if you only change the box's
+<code>solref</code>, the floor's default still gets averaged in. That's why
+<code>resting_penetration.py</code> sets the parameters on <em>both</em> geoms.</p>
+
+<div class="callout mj4"><div class="callout-title">MuJoCo 4 note</div>
+<p>MuJoCo 3.x had a per-geom <code>solmix</code> attribute (a weight used to blend the two geoms' parameters). MuJoCo
+4.1 removed it — a model containing <code>&lt;geom solmix="..."&gt;</code> no longer compiles ("unrecognized attribute")
+— and replaced it with the global <code>&lt;option solmix="average|series"/&gt;</code>. If you port an older model,
+delete the per-geom attributes; with the default <code>average</code> rule, models that never used them behave as
+before.</p></div>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>Contact softness directly changes the landing impact your drone feels. In
+<a href="06-05-reading-contacts.html">lesson 6.5</a> the same drop produces a peak ground force of about 25× the
+drone's weight with default feet, and about 5× with soft feet — the simulated equivalent of foam landing pads. Make
+sure the softness you choose is physically plausible, or your landing controller will be tuned for a world that
+doesn't exist.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>You want a rubber ball that bounces to about half its drop
+height. Which of these would you try first: <code>solref="0.02 1"</code>, <code>"0.002 1"</code>,
+<code>"0.02 0.1"</code>?</p>
+<details class="solution"><summary>Show Solution</summary><p><code>"0.02 0.1"</code>: bounciness comes from a damping
+ratio below 1 (in <code>bouncing_ball.py</code> it bounced back to 0.56 m from 1 m; with 0.2 we measured only about
+0.34 m). <code>"0.002 1"</code> is still critically damped (no bounce), and with a 2 ms timestep
+<code>refsafe</code> would raise the time constant to 0.004 anyway.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>Your timestep is 5 ms and you set
+<code>solref="0.004 1"</code> on everything to get harder contacts, but nothing changes compared with
+<code>"0.01 1"</code>. Why?</p>
+<details class="solution"><summary>Show Solution</summary><p>The refsafe rule clamps the time constant to at least
+2 × 5 ms = 0.01 s. Reduce the timestep (e.g. to 2 ms) to allow a 0.004 s time constant.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>You loaded a MuJoCo 3 model and get
+<code>XML Error: Schema violation: unrecognized attribute: 'solmix'</code>. What do you do?</p>
+<details class="solution"><summary>Show Solution</summary><p>Remove the per-geom <code>solmix</code> attributes (they
+were removed in 4.1). If the model relied on them to make one surface dominate, use the global
+<code>&lt;option solmix="series"/&gt;</code>, geom <code>priority</code>, or an explicit <code>&lt;pair&gt;</code> with
+its own <code>solref</code>/<code>solimp</code>.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

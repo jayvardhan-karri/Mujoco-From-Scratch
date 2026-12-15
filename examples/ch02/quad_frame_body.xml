@@ -1,0 +1,28 @@
+<mujoco model="quad frame (one body)">
+  <!-- Lesson 2.4: the same frame as quad_frame_geoms.xml, now as ONE free body.
+       All geom positions are relative to the body "quad". -->
+  <worldbody>
+    <light pos="0 -0.5 2" dir="0 0.25 -1"/>
+    <geom type="plane" size="0.5 0.5 0.05" rgba="0.85 0.85 0.8 1"/>
+
+    <body name="quad" pos="0 0 0.3">
+      <freejoint/>
+      <geom name="core" type="box" size="0.06 0.04 0.02" rgba="0.2 0.2 0.25 1"/>
+
+      <geom name="arm_fr" type="capsule" size="0.01" fromto="0 0 0   0.106 -0.106 0" rgba="0.8 0.2 0.2 1"/>
+      <geom name="arm_fl" type="capsule" size="0.01" fromto="0 0 0   0.106  0.106 0" rgba="0.8 0.2 0.2 1"/>
+      <geom name="arm_bl" type="capsule" size="0.01" fromto="0 0 0  -0.106  0.106 0" rgba="0.3 0.3 0.3 1"/>
+      <geom name="arm_br" type="capsule" size="0.01" fromto="0 0 0  -0.106 -0.106 0" rgba="0.3 0.3 0.3 1"/>
+
+      <geom name="motor_fr" type="cylinder" size="0.015 0.012" pos=" 0.106 -0.106 0.01" rgba="0.1 0.1 0.1 1"/>
+      <geom name="motor_fl" type="cylinder" size="0.015 0.012" pos=" 0.106  0.106 0.01" rgba="0.1 0.1 0.1 1"/>
+      <geom name="motor_bl" type="cylinder" size="0.015 0.012" pos="-0.106  0.106 0.01" rgba="0.1 0.1 0.1 1"/>
+      <geom name="motor_br" type="cylinder" size="0.015 0.012" pos="-0.106 -0.106 0.01" rgba="0.1 0.1 0.1 1"/>
+
+      <geom name="prop_fr" type="cylinder" size="0.06 0.002" pos=" 0.106 -0.106 0.025" rgba="0.6 0.8 1 0.4"/>
+      <geom name="prop_fl" type="cylinder" size="0.06 0.002" pos=" 0.106  0.106 0.025" rgba="0.6 0.8 1 0.4"/>
+      <geom name="prop_bl" type="cylinder" size="0.06 0.002" pos="-0.106  0.106 0.025" rgba="0.6 0.8 1 0.4"/>
+      <geom name="prop_br" type="cylinder" size="0.06 0.002" pos="-0.106 -0.106 0.025" rgba="0.6 0.8 1 0.4"/>
+    </body>
+  </worldbody>
+</mujoco>

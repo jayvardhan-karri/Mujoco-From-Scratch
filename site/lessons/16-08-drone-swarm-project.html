@@ -1,0 +1,605 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="16.8">
+<article class="lesson">
+
+<p>Your chapter-11 flight controller flew the obstacle course perfectly — with <em>one</em> drone, whose mass, motors
+and air the controller knew exactly. A real drone carries a payload, its motors age differently, its battery sags and
+the wind blows. Before trusting a controller (or an RL policy) with hardware, control and RL engineers run a
+<strong>robustness test</strong>: thousands of simulations, each with randomly changed physics, scored automatically,
+summarised as statistics. With one CPU core, the test below would take about 40 minutes. On the GPU of a laptop it takes under a minute, and it is
+the perfect project to tie the chapter together: batched models with per-world parameters (lesson
+<a href="16-05-batched-scripts.html">16.5</a>), statistics instead of single trajectories (lesson
+<a href="16-06-verify-gpu-vs-cpu.html">16.6</a>), and a loop that fits in 4 GB (lesson
+<a href="16-07-debug-memory-speed.html">16.7</a>).</p>
+
+<figure>
+<video controls muted loop playsinline poster="../img/ch16/swarm_grid_poster.png" width="640">
+<source src="../img/ch16/swarm_grid.mp4" type="video/mp4">
+Your browser cannot play this video.
+</video>
+<figcaption>16 of the 4096 randomized drones flying to their targets (green balls). The top three rows are random
+worlds, the bottom row the four worst: drones needing far more thrust than the controller expects, sent to low
+targets, which sag onto the ground. Labels: hover thrust needed relative to nominal, wind in m/s.</figcaption></figure>
+
+<h2>The plan</h2>
+<ol>
+<li><strong>Vectorize the controller.</strong> Rewrite <code>quadlib.FlightController</code> (lessons 11.3–11.5) so
+that one call computes the motor thrusts of all N drones with NumPy, and prove that it gives the same numbers.</li>
+<li><strong>Randomize</strong> every world: mass and inertia, the strength of each motor, the motor time constant, and a
+steady wind with random speed and direction.</li>
+<li><strong>Fly</strong>: every drone starts hovering at (0, 0, 1) and must go to its own target 1–3 m away,
+with the controller tuned for the <em>nominal</em> drone — it doesn't know about the payload or the wind.</li>
+<li><strong>Score</strong>: success rate, settling time distribution, crashes, and the worst cases with their
+parameters; plots and a video of sample worlds.</li>
+</ol>
+
+<h2>Part 1: one controller for 4096 drones</h2>
+
+<p>The chapter-11 controller works on one drone: <code>pos</code> is a 3-vector, <code>quat</code> a 4-vector. The
+batched version keeps exactly the same equations but gives every quantity a leading "drone" dimension:
+<code>pos</code> is <code>(N, 3)</code>, <code>quat</code> <code>(N, 4)</code>, the integrators <code>(N, 3)</code>.
+NumPy's broadcasting does the rest: <code>self.kp_pos * (pos_ref - pos)</code> multiplies a <code>(3,)</code> gain
+row with an <code>(N, 3)</code> error, row by row. Three places need more than search-and-replace:</p>
+<ul>
+<li><strong>Rotations.</strong> <code>mju_mat2Quat</code> and <code>mju_subQuat</code> handle one rotation per call.
+SciPy's <code>Rotation</code> class holds N rotations at once: <code>Rotation.from_matrix</code> accepts an
+<code>(N, 3, 3)</code> array, <code>R.inv() * R_des</code> composes them pairwise, and <code>.as_rotvec()</code> gives the
+<code>(N, 3)</code> attitude errors. MuJoCo stores quaternions as [w, x, y, z] and SciPy as [x, y, z, w] by default,
+hence <code>scalar_first=True</code>.</li>
+<li><strong>Branches.</strong> <code>if horiz &gt; horiz_max:</code> can't decide for 4096 drones at once. Compute both
+outcomes and pick per drone with <code>np.where(condition, a, b)</code>.</li>
+<li><strong>The mixer's loop</strong> over motors becomes array operations along axis 1, and Python's
+<code>min</code> becomes <code>np.min(..., axis=1)</code>.</li>
+</ul>
+
+<pre data-file="examples/ch16/swarm_controller.py"><code class="language-python">"""swarm_controller.py - the chapter-11 flight controller, vectorized over N drones (lesson 16.8).
+
+Same cascade and the same default gains as quadlib.FlightController (lessons 11.3-11.5):
+  position P -&gt; velocity PI -&gt; desired acceleration -&gt; thrust + attitude -&gt; rate PI -&gt; torque -&gt; mixer
+but every quantity has a leading "drone" dimension: pos is (N, 3), quat is (N, 4), and so on.
+One call computes the motor thrusts of all N drones with NumPy - no Python loop over drones.
+"""
+import numpy as np
+from scipy.spatial.transform import Rotation
+
+G = 9.81
+
+
+class BatchFlightController:
+    def __init__(self, n, mass, inertia, A, f_min, f_max, dt=0.004,
+                 kp_pos=(1.5, 1.5, 2.0), kp_vel=(4.0, 4.0, 5.0), ki_vel=(0.8, 0.8, 2.0),
+                 max_speed=(3.0, 3.0, 1.5), max_tilt_deg=35.0,
+                 kp_angle=(8.0, 8.0, 4.0), kp_rate=(20.0, 20.0, 10.0), ki_rate=(5.0, 5.0, 2.0),
+                 max_rate=(4.0, 4.0, 2.0), vel_int_limit=1.5):
+        """mass, inertia (3x3), A (4x4 allocation matrix): the NOMINAL drone, as in chapter 11."""
+        self.dt, self.mass, self.J = dt, mass, np.asarray(inertia)
+        self.A_inv = np.linalg.inv(A)
+        self.f_min, self.f_max = f_min, f_max
+        self.kp_pos, self.kp_vel, self.ki_vel = map(np.array, (kp_pos, kp_vel, ki_vel))
+        self.max_speed, self.tan_tilt = np.array(max_speed), np.tan(np.radians(max_tilt_deg))
+        self.kp_angle, self.kp_rate, self.ki_rate = map(np.array, (kp_angle, kp_rate, ki_rate))
+        self.max_rate = np.array(max_rate)
+        self.vel_int_limit = vel_int_limit                   # clamp of the velocity integrator (ch11: 1.5)
+        self.vel_integral = np.zeros((n, 3))
+        self.rate_integral = np.zeros((n, 3))
+
+    def reset(self, mask):
+        """Forget the integrators of the drones where mask is True (after a reset)."""
+        self.vel_integral[mask] = 0.0
+        self.rate_integral[mask] = 0.0
+
+    def position(self, pos, vel, pos_ref):
+        """PositionController.acceleration for all drones (zero vel_ref/acc_ref)."""
+        vel_sp = np.clip(self.kp_pos * (pos_ref - pos), -self.max_speed, self.max_speed)
+        vel_err = vel_sp - vel
+        lim = self.vel_int_limit
+        self.vel_integral = np.clip(self.vel_integral + vel_err * self.dt, -lim, lim)
+        acc = self.kp_vel * vel_err + self.ki_vel * self.vel_integral
+        acc[:, 2] = np.clip(acc[:, 2], -0.7 * G, 0.7 * G)
+        horiz = np.linalg.norm(acc[:, :2], axis=1)
+        horiz_max = self.tan_tilt * (G + acc[:, 2])
+        scale = np.where(horiz &gt; horiz_max, horiz_max / np.maximum(horiz, 1e-12), 1.0)
+        acc[:, :2] *= scale[:, None]
+        return acc
+
+    def attitude_target(self, acc, yaw, R):
+        """thrust_and_attitude: collective thrust (N,) and desired rotation (scipy Rotation)."""
+        F = self.mass * (acc + [0.0, 0.0, G])
+        z_des = F / np.linalg.norm(F, axis=1, keepdims=True)
+        x_yaw = np.stack([np.cos(yaw), np.sin(yaw), np.zeros_like(yaw)], axis=1)
+        y_des = np.cross(z_des, x_yaw)
+        y_des /= np.linalg.norm(y_des, axis=1, keepdims=True)
+        x_des = np.cross(y_des, z_des)
+        R_des = Rotation.from_matrix(np.stack([x_des, y_des, z_des], axis=2))   # columns
+        thrust = np.maximum(np.einsum("ni,ni-&gt;n", F, R.as_matrix()[:, :, 2]), 0.0)
+        return thrust, R_des
+
+    def torque(self, R, R_des, omega):
+        """AttitudeController: angle error -&gt; rate setpoint -&gt; PI on rates -&gt; torque."""
+        angle_err = (R.inv() * R_des).as_rotvec()             # = mju_subQuat(quat_des, quat)
+        omega_des = np.clip(self.kp_angle * angle_err, -self.max_rate, self.max_rate)
+        rate_err = omega_des - omega
+        self.rate_integral = np.clip(self.rate_integral + rate_err * self.dt, -0.5, 0.5)
+        alpha = self.kp_rate * rate_err + self.ki_rate * self.rate_integral
+        J_omega = omega @ self.J.T
+        return alpha @ self.J.T + np.cross(omega, J_omega)
+
+    def mix(self, thrust, torque):
+        """Mixer.mix for all drones: roll/pitch first, then thrust, then as much yaw as fits."""
+        Ai = self.A_inv
+        u = Ai[:, 0]                                          # one newton of pure thrust
+        f_T = thrust[:, None] * u
+        f_rp = torque[:, :2] @ Ai[:, 1:3].T
+        f_yaw = torque[:, 2:3] * Ai[:, 3]
+        span = self.f_max - self.f_min
+        ptp = np.ptp(f_rp, axis=1)
+        f_rp *= np.where(ptp &gt; span, span / np.maximum(ptp, 1e-12), 1.0)[:, None]
+        f = f_T + f_rp
+        c_lo = np.max((self.f_min - f) / u, axis=1)
+        c_hi = np.min((self.f_max - f) / u, axis=1)
+        f += u * np.minimum(np.maximum(0.0, c_lo), c_hi)[:, None]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            lim = np.where(f + f_yaw &gt; self.f_max, (self.f_max - f) / f_yaw,
+                           np.where(f + f_yaw &lt; self.f_min, (self.f_min - f) / f_yaw, np.inf))
+        scale = np.minimum(1.0, lim.min(axis=1))
+        f += np.maximum(scale, 0.0)[:, None] * f_yaw
+        return np.clip(f, self.f_min, self.f_max)
+
+    def update(self, qpos, qvel, pos_ref, yaw_ref=0.0):
+        """Motor thrusts (N, 4) from free-joint states qpos (N, 7), qvel (N, 6)."""
+        pos, quat, vel, omega = qpos[:, :3], qpos[:, 3:7], qvel[:, :3], qvel[:, 3:6]
+        R = Rotation.from_quat(quat, scalar_first=True)       # MuJoCo order is [w, x, y, z]
+        acc = self.position(pos, vel, pos_ref)
+        thrust, R_des = self.attitude_target(acc, np.broadcast_to(yaw_ref, len(pos)), R)
+        return self.mix(thrust, self.torque(R, R_des, omega))</code></pre>
+
+<p>Before using it on 4096 drones, test it against the original, drone by drone, for random states — including the
+integrators, so the test makes three calls in a row:</p>
+
+<pre data-file="examples/ch16/check_swarm_controller.py"><code class="language-python">"""Lesson 16.8: test the vectorized controller against chapter 11's one-drone controller.
+
+200 random drone states; for each, quadlib.FlightController (one drone at a time) and
+BatchFlightController (all 200 at once) must give the same motor thrusts, call after call.
+CPU only, runs in about a second.
+"""
+import sys
+
+import mujoco
+import numpy as np
+
+import gpu_utils as gu
+from swarm_controller import BatchFlightController
+
+sys.path.insert(0, str(gu.ROOT / "examples" / "ch11"))
+import quadlib as ql  # noqa: E402
+
+N = 200
+rng = np.random.default_rng(3)
+mjm = mujoco.MjModel.from_xml_path(str(gu.QUAD_XML))
+f_min, f_max = mjm.actuator_ctrlrange[0]
+batch = BatchFlightController(N, ql.total_mass(mjm), ql.body_inertia(mjm), ql.allocation_matrix(mjm),
+                              f_min, f_max, dt=0.004)
+singles = [ql.FlightController(mjm, dt=0.004) for _ in range(N)]
+
+qpos = np.zeros((N, 7))
+qpos[:, :3] = rng.uniform(-2, 2, (N, 3))
+qpos[:, 3:7] = rng.normal(size=(N, 4))
+qpos[:, 3:7] /= np.linalg.norm(qpos[:, 3:7], axis=1, keepdims=True)     # random attitudes
+qpos[:, 3:7] *= np.sign(qpos[:, 3:4])                                     # w &gt;= 0
+qvel = rng.normal(0, 1.0, (N, 6))
+target = rng.uniform(-2, 2, (N, 3))
+
+for call in range(3):                                  # 3 calls: the integrators must agree too
+    f_batch = batch.update(qpos, qvel, target)
+    f_single = np.array([c.update({"pos": qpos[i, :3], "quat": qpos[i, 3:7], "vel": qvel[i, :3],
+                                   "omega": qvel[i, 3:6]}, target[i]) for i, c in enumerate(singles)])
+    print(f"call {call + 1}: largest thrust difference {np.abs(f_batch - f_single).max():.2e} N, "
+          f"{(f_single == f_min).mean() * 100:.0f} % of motors at 0 N, "
+          f"{(f_single == f_max).mean() * 100:.0f} % at {f_max:.0f} N")</code></pre>
+<pre class="output">call 1: largest thrust difference 4.00e-15 N, 20 % of motors at 0 N, 1 % at 6 N
+call 2: largest thrust difference 3.55e-15 N, 20 % of motors at 0 N, 1 % at 6 N
+call 3: largest thrust difference 2.66e-15 N, 20 % of motors at 0 N, 1 % at 6 N</pre>
+
+<p>Agreement to 4·10<sup>−15</sup> N — rounding level — for random attitudes and velocities, with plenty of motors
+saturated at 0 N or 6 N, so the mixer's saturation logic is exercised too.</p>
+
+<div class="callout best-practice"><div class="callout-title">Best practice</div><p>Never trust a vectorized
+rewrite until it has been compared with the slow, readable version on random inputs. Vectorizing changes every line;
+a single wrong axis in a <code>np.cross</code> or a <code>min</code> gives a controller that "almost works" and costs
+days to find in a 4096-world experiment. Randomized comparison tests like this one take seconds to write.</p></div>
+
+<h2>Parts 2–4: randomize, fly, score</h2>
+
+<pre data-file="examples/ch16/drone_swarm.py"><code class="language-python"># check_site: skip   (GPU project, about a minute plus rendering; run it with tools/run_heavy.py)
+"""Lesson 16.8: 4,096 randomized drones on MuJoCo Warp - a domain-randomization robustness test.
+
+Every world holds a different drone (mass, inertia, motor strength, motor lag) in a different
+steady wind. Each must fly from hover at (0, 0, 1) to its own target 1-3 m away, using the
+chapter-11 cascaded controller (vectorized in swarm_controller.py) tuned for the NOMINAL drone.
+    .venv\\Scripts\\python.exe tools\\run_heavy.py examples\\ch16\\drone_swarm.py [--nworld 4096]
+Writes runs/swarm_results.npz; swarm_report.py makes the plots and the video from it.
+"""
+import argparse
+import sys
+import time
+from pathlib import Path
+
+import mujoco
+import numpy as np
+import warp as wp
+
+import gpu_utils as gu
+from swarm_controller import BatchFlightController
+
+sys.path.insert(0, str(gu.ROOT / "examples" / "ch11"))
+import quadlib as ql  # noqa: E402
+
+mjw = gu.mjw
+parser = argparse.ArgumentParser()
+parser.add_argument("--nworld", type=int, default=4096)
+parser.add_argument("--seconds", type=float, default=8.0)
+args = parser.parse_args()
+N, DT, TOL = args.nworld, 0.004, 0.10            # control period [s], "arrived" tolerance [m]
+rng = np.random.default_rng(16)
+
+# ---------------------------------------------------------------- 1. the batch, with air
+mjm = mujoco.MjModel.from_xml_path(str(gu.QUAD_XML))
+mjm.opt.density = 1.225                          # air ON before put_model, or wind does nothing
+quad = mjm.body("quad").id
+m, d = gu.make_batch(mjm, N, nconmax=8, njmax=32, keyframe=0,
+                     batch_fields=("body_mass", "body_inertia", "body_subtreemass",
+                                   "actuator_gainprm", "actuator_dynprm"))
+
+# ---------------------------------------------------------------- 2. one random drone per world
+p = {"mass": rng.uniform(0.8, 1.4, N),                        # payload / battery: -20 % ... +40 %
+     "inertia": rng.uniform(0.85, 1.15, (N, 3)),              # extra per-axis spread
+     "motor": rng.uniform(0.85, 1.10, (N, 4)),                # each motor's strength
+     "tau": rng.uniform(0.015, 0.040, N),                     # motor time constant [s] (nominal 0.02)
+     "wind_speed": rng.uniform(0.0, 10.0, N),                 # steady wind [m/s]
+     "wind_dir": rng.uniform(-np.pi, np.pi, N)}
+mass, inertia = m.body_mass.numpy(), m.body_inertia.numpy()
+gain, dynprm = m.actuator_gainprm.numpy(), m.actuator_dynprm.numpy()
+mass[:, quad] *= p["mass"]
+inertia[:, quad] *= p["mass"][:, None] * p["inertia"]
+gain[:, :, 0] *= p["motor"]
+dynprm[:, :, 0] = p["tau"][:, None]
+for field, value in ((m.body_mass, mass), (m.body_inertia, inertia),
+                     (m.actuator_gainprm, gain), (m.actuator_dynprm, dynprm)):
+    field.assign(value)
+wind = np.stack([np.cos(p["wind_dir"]), np.sin(p["wind_dir"]), np.zeros(N)], 1) * p["wind_speed"][:, None]
+m.opt.wind = wp.array(wind, dtype=wp.vec3)        # an Option array: replace it (before capturing!)
+mjw.set_const(m, d)
+
+# ---------------------------------------------------------------- 3. missions
+heading = rng.uniform(-np.pi, np.pi, N)
+dist = rng.uniform(1.0, 3.0, N)
+target = np.stack([dist * np.cos(heading), dist * np.sin(heading), 1.0 + rng.uniform(-0.5, 1.0, N)], 1)
+
+# ---------------------------------------------------------------- 4. fly
+ctl = BatchFlightController(N, ql.total_mass(mjm), ql.body_inertia(mjm), ql.allocation_matrix(mjm),
+                            *mjm.actuator_ctrlrange[0], dt=DT)
+physics = gu.capture(m, d, nsub=2)                # 2 x 2 ms = one control period
+nctrl = int(args.seconds / DT)
+err = np.zeros((nctrl, N), np.float32)            # distance to target, every control step
+tilt_max, z_min = np.zeros(N), np.full(N, np.inf)
+frames_qpos = []                                  # all worlds' qpos at 25 Hz (video)
+t0 = time.perf_counter()
+for k in range(nctrl):
+    qpos, qvel = d.qpos.numpy(), d.qvel.numpy()   # GPU -&gt; CPU: 13 numbers per drone
+    d.ctrl.assign(ctl.update(qpos, qvel, target))  # NumPy controller for all drones at once
+    wp.capture_launch(physics)                     # 2 physics steps of all worlds
+    err[k] = np.linalg.norm(qpos[:, :3] - target, axis=1)
+    tilt_max = np.maximum(tilt_max, 2 * np.arccos(np.clip(np.hypot(qpos[:, 3], qpos[:, 6]), 0, 1)))
+    z_min = np.minimum(z_min, qpos[:, 2])
+    if k % 10 == 0:
+        frames_qpos.append(qpos.astype(np.float32))
+wall = time.perf_counter() - t0
+print(f"{N} drones x {args.seconds:.0f} s ({nctrl * 2 * N / 1e6:.1f} M physics steps) in {wall:.1f} s "
+      f"-&gt; {nctrl * 2 * N / wall / 1e6:.2f} M steps/s, including the NumPy controller")
+print("overflow flags seen:", np.unique(d.overflow.numpy()))
+
+# ---------------------------------------------------------------- 5. statistics
+t = (np.arange(nctrl) + 1) * DT
+inside = err &lt; TOL
+outside_after = np.flip(np.logical_or.accumulate(np.flip(~inside, 0), 0), 0)   # leaves later?
+settled = ~outside_after                                                       # (time, world)
+settle_time = np.where(settled.any(0), t[np.argmax(settled, 0)], np.inf)
+crashed = (z_min &lt; 0.1) | (tilt_max &gt; np.radians(90)) | ~np.isfinite(err).all(0)   # hit the ground / flipped
+success = ~crashed &amp; (settle_time &lt;= args.seconds - 1.0)      # arrived and stayed for &gt;= 1 s
+print(f"success: {success.sum()} / {N} = {success.mean() * 100:.1f} %   crashed: {crashed.sum()}")
+st = settle_time[success]
+if len(st):
+    print(f"settling time (to within {TOL * 100:.0f} cm): median {np.median(st):.2f} s, "
+          f"90th percentile {np.percentile(st, 90):.2f} s, max {st.max():.2f} s")
+print(f"final error: median {np.median(err[-1]) * 100:.1f} cm, max {err[-1].max() * 100:.1f} cm; "
+      f"max tilt: median {np.degrees(np.median(tilt_max)):.0f} deg, max {np.degrees(tilt_max.max()):.0f} deg")
+badness = np.where(crashed, 2e9, np.where(success, settle_time, 1e9)) + err[-1]   # crashes first
+worst = np.argsort(badness)[::-1][:5]
+print("worst worlds:   world  settle[s]  final err[cm]  lowest z[m]  mass x  weakest motor  tau[ms]  wind[m/s]")
+for w in worst:
+    print(f"               {w:5d}  {settle_time[w]:8.2f}  {err[-1, w] * 100:12.1f}  {z_min[w]:11.2f}  {p['mass'][w]:6.2f}"
+          f"  {p['motor'][w].min():13.2f}  {p['tau'][w] * 1000:7.0f}  {p['wind_speed'][w]:9.1f}")
+
+p["thrust_needed"] = p["mass"] / p["motor"].mean(axis=1)    # hover thrust needed / what the controller assumes
+for key, edges in (("mass", [0.8, 1.1, 1.2, 1.3, 1.4]), ("thrust_needed", [0.7, 1.1, 1.2, 1.3, 1.4, 1.6]),
+                   ("wind_speed", [0, 3, 6, 10])):
+    bins = [f"{lo:g}-{hi:g}: {success[(p[key] &gt;= lo) &amp; (p[key] &lt; hi)].mean() * 100:3.0f} %"
+            for lo, hi in zip(edges[:-1], edges[1:])]
+    print(f"success by {key + ':':14s} " + "  ".join(bins))
+
+# keep the file small: error percentiles over time, and the recorded motion of 16 worlds for the video
+video = list(np.random.default_rng(0).choice(np.setdiff1d(np.arange(N), worst[:4]), 12, replace=False))
+video += list(worst[:4])                                       # 12 random worlds + the 4 worst
+out = Path(__file__).resolve().parent / "runs"
+out.mkdir(exist_ok=True)
+np.savez_compressed(out / "swarm_results.npz", t=t, err_pct=np.percentile(err, [50, 90, 99, 100], axis=1),
+                    final_err=err[-1], settle_time=settle_time, success=success, crashed=crashed,
+                    tilt_max=tilt_max, z_min=z_min, target=target, worst=worst, video_worlds=video,
+                    frames_qpos=np.array(frames_qpos)[:, video], **p)
+print("saved runs/swarm_results.npz")</code></pre>
+<pre class="output">4096 drones x 8 s (16.4 M physics steps) in 23.3 s -&gt; 0.70 M steps/s, including the NumPy controller
+overflow flags seen: [0]
+success: 3569 / 4096 = 87.1 %   crashed: 42
+settling time (to within 10 cm): median 2.53 s, 90th percentile 4.85 s, max 6.94 s
+final error: median 2.9 cm, max 35.5 cm; max tilt: median 36 deg, max 54 deg
+worst worlds:   world  settle[s]  final err[cm]  lowest z[m]  mass x  weakest motor  tau[ms]  wind[m/s]
+                 679       inf          29.1         0.08    1.39           0.86       17        7.6
+                3830       inf          27.8         0.08    1.36           0.87       34        9.5
+                2767       inf          25.1         0.08    1.36           0.88       26        6.4
+                 603       inf          24.4         0.08    1.36           0.86       29        2.1
+                  15       inf          24.4         0.07    1.39           0.85       39        7.5
+success by mass:          0.8-1.1:  99 %  1.1-1.2:  98 %  1.2-1.3:  87 %  1.3-1.4:  43 %
+success by thrust_needed: 0.7-1.1:  99 %  1.1-1.2:  98 %  1.2-1.3:  94 %  1.3-1.4:  76 %  1.4-1.6:   1 %
+success by wind_speed:    0-3:  89 %  3-6:  88 %  6-10:  85 %
+saved runs/swarm_results.npz</pre>
+
+<h3>The randomized batch</h3>
+<ul>
+<li><strong>Air first.</strong> Wind only acts through MuJoCo's fluid model, and MuJoCo Warp decides once, in
+<code>put_model</code>, whether the model has any fluid forces at all (a flag computed from the CPU model's density,
+viscosity and wind). Setting <code>mjm.opt.density = 1.225</code> <em>before</em> <code>put_model</code> is what makes
+the per-world wind work; lesson 16.7 shows the silent failure when you forget.</li>
+<li><strong>Batched fields</strong>, as in lesson 16.5: mass and inertia of the <code>quad</code> body, each motor's
+gain (<code>gainprm[0]</code>, its strength), and <code>dynprm[0]</code>, the time constant of the
+<code>filterexact</code> motor model (nominal 20 ms; slow motors are a classic cause of oscillation).
+<code>body_subtreemass</code> is batched so that <code>mjw.set_const</code> can give each world its own.</li>
+<li><strong>Wind</strong> is an option, so the whole <code>m.opt.wind</code> array is replaced by one with a
+<code>wp.vec3</code> per world — before <code>gu.capture</code>, because a CUDA graph keeps the arrays it was
+recorded with.</li>
+<li>The ranges are a design decision: here the mass goes up to +40 % (a heavy payload), motors may be 15 % weaker or
+10 % stronger, wind up to 10 m/s (a strong breeze). A robustness test is only as meaningful as these ranges; write them
+down next to the results.</li>
+</ul>
+
+<h3>The loop</h3>
+<p>Each control period (4 ms, 250 Hz as in chapter 11): download <code>qpos</code> and <code>qvel</code> (13 numbers
+per drone; for a free joint they contain position, orientation, world-frame velocity and body-frame angular velocity,
+exactly what <code>read_state</code> returned in chapter 11), compute all thrusts, upload them, replay the graph of two
+physics steps. Distances to the targets are stored every period, and every tenth period (25 Hz) the positions of all
+worlds are kept for the video.</p>
+
+<h3>Scoring</h3>
+<ul>
+<li><strong>Settling time</strong>: the first moment after which the drone stays within 10 cm of its target until the
+end. <code>outside_after</code> answers "is the drone outside the tolerance now <em>or at any later time</em>?" for
+every (time, world) pair in one line: flip the time axis, take a running logical OR
+(<code>np.logical_or.accumulate</code>), flip back. The first time where it is false is the settling time;
+<code>np.argmax</code> on a Boolean array finds it.</li>
+<li><strong>Crash</strong>: the body came within 2.5 cm of touching the ground (z below 0.1 m, the drone stands at
+0.075 m), flipped over, or produced NaN.</li>
+<li><strong>Success</strong>: no crash, and settled with at least 1 s to spare before the end of the 8 s flight.</li>
+</ul>
+
+<h2>The results</h2>
+
+<figure><img src="../img/ch16/swarm_error.png" alt="Distance to target versus time on a log axis for the median, 90th and 99th percentile and the worst world. All start near 2-3 m; the median drops below the 10 cm line at about 2.9 s and keeps falling to 3 cm; the 90 % curve flattens just above 10 cm; the 99 % and worst curves stay at 20-35 cm." width="640">
+<figcaption>Distance to target over time, summarised over all 4096 worlds. The dashed line is the 10 cm
+tolerance.</figcaption></figure>
+
+<figure><img src="../img/ch16/swarm_stats.png" alt="Three panels. Left: histogram of settling times from 1 to 7 s with a peak near 1.5 s and a long tail. Middle: histogram of final distance on a log axis, mostly between 1 and 10 cm, a smaller group up to 35 cm. Right: scatter of settling time against hover thrust needed, coloured by wind speed; settling time rises with the thrust needed, and the row of failures at the top starts at about 1.3 and covers everything above 1.4." width="760">
+<figcaption>Left: settling times of the successful worlds. Middle: final distance to target, all worlds. Right:
+settling time against the hover thrust needed (mass / mean motor strength, 1 = nominal), coloured by wind speed;
+worlds that never settled are plotted at 8.5 s.</figcaption></figure>
+
+<p>Reading the results like an engineer:</p>
+<ul>
+<li><strong>The headline</strong>: 87 % of the randomized drones (3569 of 4096) reach their target and stay there; 42 (1 %)
+touch the ground. A single nice run in chapter 11 told you none of this.</li>
+<li><strong>The cause</strong>. Mass alone is a decent predictor (success drops from 98–99 % below +20 % to 43 %
+for +30–40 %), but the decisive number combines mass and motors: the <em>hover thrust needed</em>, mass divided by
+the mean motor strength, relative to the nominal drone the controller was tuned for. Up to 1.3 the controller is
+essentially fine (94–99 %); between 1.3 and 1.4 success drops to about three in four; above 1.4 almost nobody
+succeeds, and every crash is in this group. Wind matters much less (89 % success below 3 m/s, 85 % above 6 m/s).</li>
+<li><strong>The mechanism</strong>. The controller computes thrust for the <em>nominal</em> drone, so all missing thrust
+must come from the velocity integrator. Its z part can add at most <code>ki_vel</code> × clamp = 2 × 1.5 = 3 m/s² of
+acceleration, about 30 % of g — plus a little from the proportional terms, which needs a steady error. A drone that
+needs 40 % more thrust therefore hangs 10–20 cm below its target forever (never "settled"), and one sent
+<em>down</em> to a low target sags straight into the ground on the way (the crashes). The test found a
+controller limit you could also have derived on paper — but would you have?</li>
+<li><strong>What you would do next</strong>: raise the integrator's authority (gain or clamp), estimate the hover
+thrust online and feed it forward, or add a minimum-altitude guard to the reference; then re-run the same 4096 worlds
+with the same seed and compare (the 16.x quiz does the first). Because the seed fixes every random
+draw, the comparison is fair: same drones, same winds, same targets.</li>
+</ul>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div><p>A robustness test turns "the
+controller works" into a statement with numbers and conditions: "95–99 % success while the drone needs up to 30 %
+more hover thrust than nominal, in winds up to 10 m/s; beyond 40 % it fails, because the altitude integrator's
+authority is capped". That is the sentence you
+want before flying hardware, and it is also exactly how an RL policy trained with domain randomization should be
+evaluated: on many randomized worlds, with the distribution of outcomes, not a single video.</p></div>
+
+<h3>Speed</h3>
+<p>16.4 million physics steps took 23 s on the otherwise idle GPU (earlier runs, while the GPU was also training an RL
+policy, took 26–41 s). Most of that
+time is not physics: lesson 16.7's <code>loop_budget.py</code> times the pieces of exactly this loop, and the NumPy
+controller for 4096 drones (about 7 ms per call) costs about four times as much as the two physics steps. For
+comparison, one drone with the chapter-11 controller on the CPU took 0.6 s for the same 8 s flight on this laptop:
+about 40 minutes for 4096 drones on one core, or several minutes spread over all 16 threads.</p>
+
+<div class="callout advanced"><div class="callout-title">For advanced readers</div><p>To make the loop another
+order of magnitude faster, port the controller to a Warp kernel (one thread per drone, using <code>wp.vec3</code>,
+<code>wp.quat</code> and <code>wp.mat33</code> math) as the altitude controller of lesson 16.5 did, and record
+controller + physics as one CUDA graph: that version ran at 4.5 M steps/s here. The NumPy version is kept in this
+lesson because it is easy to read and to check against chapter 11 — get it right first, then make it fast, and keep
+<code>check_swarm_controller.py</code> as the test that the fast version must pass.</p></div>
+
+<h2>The report: plots and video</h2>
+
+<p>A second script turns the saved results into the figures and the video above. It needs no GPU: the video
+re-renders 16 worlds — 12 random ones and the four worst — from the positions recorded at 25 Hz, with the classic
+<code>mujoco.Renderer</code>. The target is drawn as an extra sphere added to the scene after
+<code>update_scene</code> (lesson <a href="04-09-vis-options-markers.html">4.9</a>), and each tile is labelled with
+Pillow. The video is encoded with H.264 at <code>crf</code> 30, which keeps 16 drones × 8 s at
+0.3 MB.</p>
+
+<pre data-file="examples/ch16/swarm_report.py"><code class="language-python">"""Lesson 16.8: plots and a 4 x 4 video grid from runs/swarm_results.npz (written by drone_swarm.py).
+
+CPU only: the video re-renders 16 of the 4096 worlds from their recorded qpos with mujoco.Renderer.
+Writes site/img/ch16/swarm_stats.png, swarm_error.png, swarm_grid.mp4 (+ poster).
+"""
+from pathlib import Path
+
+import imageio.v2 as imageio
+import mujoco
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+
+import gpu_utils as gu
+
+r = np.load(Path(__file__).resolve().parent / "runs" / "swarm_results.npz")
+t, settle, success, final_err = r["t"], r["settle_time"], r["success"], r["final_err"]
+plt = gu.plot_style()
+
+# ---------------------------------------------------------------- error over time, all worlds
+fig, ax = plt.subplots(figsize=(7.5, 3.4))
+for curve, label in zip(r["err_pct"], ("median", "90 %", "99 %", "worst world")):
+    ax.plot(t, curve, label=label)
+ax.axhline(0.10, color="#666666", ls="--", lw=1)
+ax.set_yscale("log")
+ax.set_xlabel("time [s]")
+ax.set_ylabel("distance to target [m]")
+ax.legend(ncol=4, loc="upper right")
+fig.savefig(gu.IMG / "swarm_error.png")
+
+# ---------------------------------------------------------------- distributions and causes
+fig, axes = plt.subplots(1, 3, figsize=(11, 3.3))
+axes[0].hist(settle[success], bins=40, color="#257de0")
+axes[0].set_xlabel("settling time [s]")
+axes[0].set_ylabel("worlds")
+axes[1].hist(np.maximum(final_err, 1e-4), bins=np.logspace(-4, 0.5, 40), color="#00b894")
+axes[1].set_xscale("log")
+axes[1].axvline(0.10, color="#666666", ls="--", lw=1)
+axes[1].set_xlabel("final distance to target [m]")
+sc = axes[2].scatter(r["thrust_needed"], np.minimum(settle, 8.5), c=r["wind_speed"], s=3, cmap="viridis")
+axes[2].set_xlabel("hover thrust needed / nominal")
+axes[2].set_ylabel("settling time [s] (8.5 = never)")
+fig.colorbar(sc, ax=axes[2], label="wind [m/s]")
+fig.tight_layout()
+fig.savefig(gu.IMG / "swarm_stats.png")
+
+# ---------------------------------------------------------------- video: 12 random worlds + the 4 worst
+mjm = mujoco.MjModel.from_xml_path(str(gu.QUAD_XML))
+mjd = mujoco.MjData(mjm)
+worlds = list(r["video_worlds"])                         # 12 random worlds + the 4 worst
+W, H = 240, 180
+renderer = mujoco.Renderer(mjm, height=H, width=W)
+font = ImageFont.load_default(size=13)
+opt = mujoco.MjvOption()
+opt.flags[mujoco.mjtVisFlag.mjVIS_RANGEFINDER] = False
+cams = []
+for w in worlds:                         # one camera per world, looking across the flight direction
+    cam = mujoco.MjvCamera()
+    tgt = r["target"][w]
+    cam.distance, cam.elevation = 1.6, -12
+    cam.azimuth = np.degrees(np.arctan2(tgt[1], tgt[0])) - 90
+    cams.append(cam)
+
+writer = imageio.get_writer(gu.IMG / "swarm_grid.mp4", fps=25, codec="libx264", quality=None,
+                            ffmpeg_params=["-crf", "30", "-preset", "slow"], pixelformat="yuv420p",
+                            macro_block_size=8)
+for i, qpos in enumerate(r["frames_qpos"]):              # (16, nq): the 16 video worlds
+    tiles = []
+    for k, (w, cam) in enumerate(zip(worlds, cams)):
+        mjd.qpos[:] = qpos[k]
+        mujoco.mj_forward(mjm, mjd)
+        cam.lookat[:] = 0.5 * (qpos[k, :3] + r["target"][w])   # midway between drone and target
+        cam.distance = 1.2 + 0.8 * np.linalg.norm(qpos[k, :3] - r["target"][w])
+        renderer.update_scene(mjd, camera=cam, scene_option=opt)
+        scn = renderer.scene                               # add the target as a green ball
+        if scn.ngeom &lt; scn.maxgeom:
+            mujoco.mjv_initGeom(scn.geoms[scn.ngeom], mujoco.mjtGeom.mjGEOM_SPHERE, [0.07, 0, 0],
+                                r["target"][w], np.eye(3).flatten(), [0.1, 0.9, 0.2, 0.8])
+            scn.ngeom += 1
+        img = Image.fromarray(renderer.render())
+        draw = ImageDraw.Draw(img)
+        status = "OK" if success[w] else "FAIL"
+        draw.text((4, 3), f"#{w} thrust x{r['thrust_needed'][w]:.2f} wind {r['wind_speed'][w]:.0f} {status}",
+                  fill=(255, 255, 255), font=font)
+        tiles.append(np.asarray(img))
+    frame = gu.tile(tiles, ncol=4)
+    writer.append_data(frame)
+    if i == 75:
+        Image.fromarray(frame).resize((640, 480), Image.LANCZOS).save(gu.IMG / "swarm_grid_poster.png")
+writer.close()
+size = (gu.IMG / "swarm_grid.mp4").stat().st_size / 1e6
+print(f"video: {len(r['frames_qpos'])} frames of {4 * W}x{4 * H}, {size:.2f} MB; worlds {[int(w) for w in worlds]}")</code></pre>
+<pre class="output">video: 200 frames of 960x720, 0.32 MB; worlds [3474, 67, 2088, 2602, 1259, 718, 1103, 167, 2658, 3329, 3737, 307, 679, 3830, 2767, 603]</pre>
+
+<h2>Make it your own</h2>
+<ul>
+<li>Fix the weakness found above (feed the integrator forward, or raise its limit) and re-run with the same seed.
+How do the success-by-thrust numbers change? Does anything else get worse (overshoot, tilt)?</li>
+<li>Add sensor noise and a 10 ms delay to the state the controller sees (lesson
+<a href="11-07-drone-sensors.html">11.7</a>), and randomize the noise level per world.</li>
+<li>Make the wind gusty: change <code>m.opt.wind</code>'s <em>contents</em> every 0.5 s with
+<code>.assign()</code> (allowed between graph launches) instead of keeping it constant.</li>
+<li>Fly a min-jerk trajectory (lesson <a href="11-05-position-waypoints.html">11.5</a>) instead of a step to the
+target, and compare overshoot and crashes.</li>
+<li>Measure how the success rate depends on <code>nworld</code>: with 256 worlds, how much does the success rate
+change between seeds? This tells you how many worlds a robustness test needs.</li>
+</ul>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div><p>Replace the controller by a trained
+policy and this script becomes the evaluation stage of an RL drone project: randomize, fly 4096 episodes,
+report success rate and failure modes. The training stage uses the same building blocks — per-world resets from
+lesson 16.5 and a reward computed for every world — with a PyTorch policy on the GPU instead of NumPy.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>Why does the script set <code>mjm.opt.density</code>
+before <code>gu.make_batch</code>, and the wind after it?</p>
+<details class="solution"><summary>Show Solution</summary><p>MuJoCo Warp decides in <code>put_model</code>, from the
+CPU model, whether to compute fluid forces at all. With density, viscosity and wind all zero there, fluid forces are
+switched off for good and any wind set later does nothing. The wind itself must differ per world, which is only possible
+on the GPU model: <code>m.opt.wind</code> is replaced by an <code>(N,)</code> array of <code>wp.vec3</code> — and that
+must happen before the CUDA graph is captured.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>A drone reaches 5 cm from its target at t = 2 s, drifts out
+to 12 cm at t = 3 s, and comes back within 10 cm at t = 3.5 s for good. What settling time does the script report,
+and why is that the right definition?</p>
+<details class="solution"><summary>Show Solution</summary><p>3.5 s (rounded to the 4 ms control period): the first
+time after which the drone <em>stays</em> inside the tolerance. Taking the first time it is inside (2 s) would
+reward drones that pass through the target and overshoot.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>The vectorized controller uses
+<code>Rotation.from_quat(quat, scalar_first=True)</code>. What would happen without <code>scalar_first=True</code>, and
+would <code>check_swarm_controller.py</code> catch it?</p>
+<details class="solution"><summary>Show Solution</summary><p>SciPy would read MuJoCo's [w, x, y, z] as [x, y, z, w]:
+every attitude would be wrong (the hovering drone, [1, 0, 0, 0], would be read as a 180° roll), and the thrusts would
+be nonsense. Yes: the comparison with the chapter-11 controller on random attitudes would show large differences on
+the first call.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

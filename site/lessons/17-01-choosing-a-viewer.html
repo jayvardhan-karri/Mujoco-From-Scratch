@@ -1,0 +1,371 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="17.1">
+<article class="lesson">
+
+<p>For sixteen chapters you have looked at simulations in two ways: the interactive window of
+<code>mujoco.viewer</code> and offscreen pictures from <code>mujoco.Renderer</code>. MuJoCo 4 adds a third and a
+fourth: <strong>MuJoCo Studio</strong> in a desktop window, and the same Studio streamed to a browser tab. This
+chapter is about building <em>your own</em> viewer on top of these: a cockpit for your drone, a notebook figure
+generator, a dashboard for a test rig. Before you build anything you have to pick a foundation. Picking the wrong one
+is the kind of mistake that costs a week, so this lesson is only about the choice.</p>
+
+<p>Nothing here repeats the basics. If you need a refresher: the first viewer window is lesson
+<a href="00-08-first-viewer.html">0.8</a>, the viewer's mouse and keys are <a href="04-01-interactive-viewer.html">4.1</a>,
+the passive viewer is <a href="04-02-passive-viewer.html">4.2</a>, its camera <a href="04-05-viewer-camera-code.html">4.5</a>,
+offscreen rendering, videos and depth images are <a href="04-06-offscreen-renderer.html">4.6</a>–<a
+href="04-08-depth-segmentation.html">4.8</a>, and visual options and markers are <a
+href="04-09-vis-options-markers.html">4.9</a>.</p>
+
+<h2>Four viewers in one paragraph each</h2>
+
+<p><strong>The classic viewer</strong>, <code>mujoco.viewer</code>, is the <code>simulate</code> application that
+MuJoCo has shipped for years, wrapped for Python. <code>launch()</code> opens it and lets it run the physics;
+<code>launch_passive()</code> opens it on a background thread and leaves the physics to your loop. It draws with the
+classic OpenGL renderer and gives you a fixed set of hooks: text overlays, small plots, images, extra 3D markers and a
+key callback. Lesson <a href="17-02-custom-classic-viewer.html">17.2</a> uses every one of them.</p>
+
+<p><strong>Notebook style</strong> means no window at all: a <code>mujoco.Renderer</code> turns the current state into
+a NumPy image, and you show it with <code>mediapy</code> in Jupyter or Colab, or save it as a PNG or MP4. This is how
+DeepMind's tutorial notebooks work, and it is the only option on a machine without a screen. Lesson <a
+href="17-03-notebook-style.html">17.3</a> goes deep.</p>
+
+<p><strong>MuJoCo Studio (native)</strong> is the new viewer in MuJoCo 4. It draws with the Filament
+physically based renderer and builds its interface from <a href="https://github.com/ocornut/imgui">Dear ImGui</a>
+windows that you can extend with Python plugins. You start it from the command line (<code>mujoco-studio</code>) or
+from Python through the <code>mujoco.studio</code> package (lessons <a href="17-05-studio-from-python.html">17.5</a>–<a
+href="17-07-imgui-panels.html">17.7</a>).</p>
+
+<p><strong>Studio in the browser</strong> is the same Studio with <code>gfx="web"</code>: your Python process runs the
+physics and the interface without any window, and a browser tab (on the same machine or, through an SSH tunnel, on
+your laptop) draws the 3D scene with WebGL. Lesson <a href="17-08-studio-web.html">17.8</a> covers it.</p>
+
+<h2>One drone, four front ends</h2>
+
+<p>The fastest way to feel the differences is to run the same simulation through all four. This chapter uses one small
+helper module, <code>dronescene.py</code>: the chapter-11 quadrotor (<code>examples/ch11/quadrotor.xml</code> and
+<code>quadlib.py</code>) plus four coloured pillars and an autopilot that flies a figure eight. You will meet all of
+it in lesson 17.2; here we only need <code>load_world()</code> and the chapter-11 <code>FlightController</code>.</p>
+
+<pre data-file="examples/ch17/hover_any_viewer.py"><code class="language-python">"""The same hovering drone shown four ways. Compare who owns the loop in each branch.
+
+  python hover_any_viewer.py                      notebook style: no window, pictures only
+  python hover_any_viewer.py --viewer classic     mujoco.viewer passive window
+  python hover_any_viewer.py --viewer studio      MuJoCo Studio window (lessons 17.5-17.7)
+  python hover_any_viewer.py --viewer web         MuJoCo Studio in your browser (lesson 17.8)
+Every window closes by itself after --seconds.
+"""
+import argparse
+import time
+
+import mujoco
+
+import dronescene as ds
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--viewer", choices=["notebook", "classic", "studio", "web"], default="notebook")
+parser.add_argument("--seconds", type=float, default=10.0)
+args = parser.parse_args()
+
+model, data = ds.load_world()
+ctrl = ds.ql.FlightController(model, dt=0.004)
+
+
+def control_step(model, data):
+    """YOUR code: read sensors, compute thrusts, step 4 ms. Identical in every branch."""
+    data.ctrl[:] = ctrl.update(ds.ql.read_state(data), [0, 0, 1.5])
+    mujoco.mj_step(model, data, 2)
+
+
+start = time.time()
+if args.viewer == "notebook":                  # no window: you step, you take pictures
+    with mujoco.Renderer(model, height=240, width=320) as renderer:
+        frames = []
+        while data.time &lt; args.seconds:
+            control_step(model, data)
+            if len(frames) &lt; data.time * 10:   # 10 pictures per simulated second
+                renderer.update_scene(data, camera="chase")
+                frames.append(renderer.render())
+    print(f"notebook: {len(frames)} frames of {frames[0].shape} in {time.time() - start:.1f} s wall time")
+
+elif args.viewer == "classic":                 # a window on its own thread; you step and sync()
+    import mujoco.viewer
+    with mujoco.viewer.launch_passive(model, data) as viewer:
+        while viewer.is_running() and time.time() - start &lt; args.seconds:
+            tic = time.time()
+            control_step(model, data)
+            viewer.sync()
+            time.sleep(max(0.0, 0.004 - (time.time() - tic)))
+    ds.wait_for_viewer()
+
+else:                                          # Studio: you step; handle.sync() swaps model/data
+    from mujoco.studio import app as studio_app
+    from mujoco.studio import launch_passive, viewer_protocol
+    config = viewer_protocol.ViewerConfig(title="Hover", private=True,
+                                          gfx="web" if args.viewer == "web" else "opengl_headless")
+    with launch_passive.launch(config, plugins=[studio_app.App()]) as handle:
+        while handle.is_running() and time.time() - start &lt; args.seconds:
+            tic = time.time()
+            model, data = handle.sync(model, data)          # always rebind (lesson 17.5)
+            control_step(model, data)
+            time.sleep(max(0.0, 0.004 - (time.time() - tic)))
+
+print(f"{args.viewer}: drone at {data.qpos[:3].round(3)} after {data.time:.1f} s of simulation")</code></pre>
+
+<p>Here is each branch, run from the project root with <code>.venv\Scripts\python.exe examples\ch17\hover_any_viewer.py</code>
+and the options shown (the Studio branches print a few more start-up lines, trimmed here):</p>
+
+<pre class="output">&gt; python hover_any_viewer.py
+notebook: 101 frames of (240, 320, 3) in 1.2 s wall time
+notebook: drone at [0.  0.  1.5] after 10.0 s of simulation
+&gt; python hover_any_viewer.py --viewer classic --seconds 4
+classic: drone at [0.    0.    1.496] after 2.8 s of simulation
+&gt; python hover_any_viewer.py --viewer studio --seconds 6
+studio: drone at [0.    0.    1.498] after 4.8 s of simulation
+&gt; python hover_any_viewer.py --viewer web --seconds 6
++---------------------------------------------------------------------+
+| MuJoCo Web Viewer running at:                                       |
+|                                                                     |
+|   Local:  http://localhost:8081/                                    |
+...
+web: drone at [0.    0.    1.498] after 5.0 s of simulation</pre>
+
+<p>The function <code>control_step</code> is the same everywhere. What changes is the code <em>around</em> it, and
+three things in the output deserve a closer look.</p>
+<ul>
+<li>The <strong>notebook</strong> branch simulated 10&nbsp;s in 1.2&nbsp;s of wall time. With no window there is no
+clock to keep up with: the loop runs as fast as the CPU allows, and you decide how many pictures to take.</li>
+<li>The <strong>classic</strong> branch ran 4&nbsp;s of wall time but only 2.8&nbsp;s of simulation: opening the window
+takes time, and the crude <code>sleep(0.004)</code> pacing loses a little more every step. Lesson 17.2 fixes this
+properly.</li>
+<li>The <strong>Studio</strong> branches look almost identical to the classic one, but <code>handle.sync()</code>
+<em>returns</em> a model and data that you must keep using (Studio can swap them when you press Reload or drop a new
+file). That one line is the biggest API difference, and lesson 17.5 explains it.</li>
+</ul>
+
+<div class="callout warning"><div class="callout-title">Warning</div><p>On the course laptop (Windows 11, mujoco 4.1.0)
+Studio's native window with the <em>default</em> graphics mode crashes at the first frame with
+<code>ValueError: Target not found:</code>, both from <code>mujoco-studio model.xml</code> and from Python. The mode
+<code>gfx="opengl_headless"</code> (on the command line <code>--gfx=opengl_headless</code>) renders every frame into an
+image and still shows it in a normal window, and it works. That is why the script above, and the Studio lessons of this
+chapter, set it explicitly. Lesson <a href="17-05-studio-from-python.html">17.5</a> has the details; if a later
+version fixes the default mode, you can drop the setting.</p></div>
+
+<h2>Who owns the loop?</h2>
+
+<p>"Who calls <code>mj_step</code>?" is the question that decides how your program is shaped. Every viewer answers it
+differently:</p>
+
+<table>
+<tr><th>Front end</th><th>Who steps the physics</th><th>Who keeps real time</th><th>Your code runs…</th></tr>
+<tr><td><code>mujoco.viewer.launch()</code></td><td>the viewer's physics thread</td><td>the viewer</td><td>only inside
+callbacks such as <code>mujoco.set_mjcb_control</code> (lesson <a href="05-02-ctrl-loops.html">5.2</a>)</td></tr>
+<tr><td><code>mujoco.viewer.launch_passive()</code></td><td>you</td><td>you (lesson <a
+href="04-03-real-time.html">4.3</a>)</td><td>in your own <code>while viewer.is_running()</code> loop</td></tr>
+<tr><td><code>mujoco.Renderer</code> (notebook)</td><td>you</td><td>nobody: there is no clock</td><td>in a plain
+loop or a notebook cell</td></tr>
+<tr><td>Studio, <code>launch(...)</code> + <code>handle.sync()</code></td><td>you</td><td>you
+(<code>sync()</code> never sleeps)</td><td>in your own loop, like the passive viewer</td></tr>
+<tr><td>Studio, <code>run(...)</code> with its sim plugins</td><td>Studio's <code>StepControl</code> plugin</td><td>Studio</td><td>in
+plugins that react to events (lessons 17.6–17.7)</td></tr>
+</table>
+
+<p>For a drone the answer is nearly always "you": your controller, your sensor noise, your logging all live in your
+loop. The managed modes (<code>launch()</code>, Studio's <code>run()</code>) are for inspecting a model by hand, or for
+code that is already written as callbacks or plugins.</p>
+
+<h2>Which one for which machine?</h2>
+
+<p>Here is the decision table. "Works" means checked on the course laptop; the Linux and macOS rows come from the
+MuJoCo documentation bundled with the package (<code>.venv\Lib\site-packages\mujoco\doc\python.rst</code> and
+<code>doc\studio\*.rst</code>) and were not run by the author.</p>
+
+<table>
+<tr><th>Situation</th><th>Good choice</th><th>Why / watch out for</th></tr>
+<tr><td>Windows 11 desktop (this course)</td><td>any of the four</td><td>classic viewer for quick scripts; Studio
+with <code>gfx="opengl_headless"</code> (see the warning above)</td></tr>
+<tr><td>Ubuntu 24.04 desktop with ROS&nbsp;2</td><td>classic viewer or Studio</td><td>Studio's direct
+<code>opengl</code> window needs an X11 session; under Wayland it falls back to <code>opengl_headless</code></td></tr>
+<tr><td>Headless Ubuntu / ROS box over SSH</td><td>notebook style, or Studio <code>gfx="web"</code></td><td>no
+screen: set <code>MUJOCO_GL=egl</code> (GPU) or <code>osmesa</code> (CPU) for the Renderer; for Studio web forward the
+port with <code>ssh -L 8080:localhost:8080</code></td></tr>
+<tr><td>Jupyter or Colab</td><td>notebook style</td><td>a window cannot appear inside a notebook; <code>mediapy.show_image</code> /
+<code>show_video</code> can</td></tr>
+<tr><td>CI (GitHub Actions and similar)</td><td>notebook style</td><td>headless, needs <code>MUJOCO_GL</code>; check
+that images are not blank (lesson 17.3). Studio has <code>opengl_software</code> for GPU-less tests</td></tr>
+<tr><td>macOS</td><td>classic viewer via <code>mjpython</code></td><td><code>launch_passive</code> and Studio's
+non-blocking <code>launch()</code> need <code>mjpython</code>; Studio's blocking <code>run()</code> and
+<code>launch_web</code> work with plain <code>python</code></td></tr>
+<tr><td>Videos and figures for a report or RL logs</td><td>notebook style</td><td>exact, repeatable frames at any
+rate; no window, no screen recording</td></tr>
+<tr><td>A custom control panel with buttons, sliders, live plots</td><td>Studio</td><td>Dear ImGui panels (lesson
+17.7); the classic viewer only overlays text, figures and images</td></tr>
+<tr><td>Show a colleague, or watch from a tablet</td><td>Studio <code>gfx="web"</code></td><td>one URL, several
+viewers at once; plain HTTP with no password, so keep it on localhost or a tunnel</td></tr>
+</table>
+
+<h2>How much interface can you build?</h2>
+
+<table>
+<tr><th>Front end</th><th>What you can add</th><th>Lesson</th></tr>
+<tr><td>classic viewer</td><td>text boxes, 2D line plots (<code>MjvFigure</code>), pictures, 3D markers in
+<code>user_scn</code>, your own keys; hide the side panels</td><td><a href="17-02-custom-classic-viewer.html">17.2</a></td></tr>
+<tr><td>notebook style</td><td>anything you can compute with NumPy or Matplotlib; nothing interactive</td><td><a
+href="17-03-notebook-style.html">17.3</a></td></tr>
+<tr><td>Studio native</td><td>whole windows with buttons, sliders, tables and plots; your own viewport plugins</td><td><a
+href="17-05-studio-from-python.html">17.5</a>–<a href="17-07-imgui-panels.html">17.7</a></td></tr>
+<tr><td>Studio in the browser</td><td>the same plugins, drawn in a browser tab</td><td><a href="17-08-studio-web.html">17.8</a></td></tr>
+</table>
+
+<p>Lesson <a href="17-04-fog-haze-light.html">17.4</a> adds fog and light to the drone world, and shows one more
+difference you might not expect: the classic renderer and Studio's Filament renderer do not read the same fog
+settings. Lesson <a href="17-09-dashboard-project.html">17.9</a> ends the chapter with one dashboard that runs on two
+viewers.</p>
+
+<h2>Check your own machine</h2>
+
+<p>Before choosing, ask the machine. This script opens no window: it tries an offscreen render and looks for Studio and
+a screen, then prints a suggestion.</p>
+
+<pre data-file="examples/ch17/which_viewer.py"><code class="language-python">"""Which viewers can this machine use? Checks without opening a window, then suggests one."""
+import importlib.util
+import os
+import platform
+import sys
+
+import mujoco
+
+system = platform.system()                       # 'Windows', 'Linux' or 'Darwin' (macOS)
+display = system != "Linux" or bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+in_notebook = "ipykernel" in sys.modules
+print(f"{system}, Python {platform.python_version()}, mujoco {mujoco.__version__}")
+print(f"  screen available       : {display}")
+print(f"  MUJOCO_GL              : {os.environ.get('MUJOCO_GL', '(unset)')}")
+print(f"  running in a notebook  : {in_notebook}")
+
+try:                                             # offscreen rendering = notebook style works
+    model = mujoco.MjModel.from_xml_string("&lt;mujoco&gt;&lt;worldbody&gt;&lt;geom size='.1'/&gt;&lt;/worldbody&gt;&lt;/mujoco&gt;")
+    with mujoco.Renderer(model, height=32, width=32) as renderer:
+        renderer.update_scene(mujoco.MjData(model))
+        renderer.render()
+    offscreen = True
+except Exception as error:                      # e.g. no OpenGL on a headless box
+    offscreen = False
+    print(f"  offscreen render failed: {error}")
+print(f"  mujoco.Renderer        : {'works' if offscreen else 'NOT available'}")
+studio = importlib.util.find_spec("mujoco.studio") is not None
+print(f"  mujoco.studio          : {'installed' if studio else 'not installed (mujoco-core only?)'}")
+
+print("suggestion:")
+if in_notebook or not display:
+    print("  no screen here -&gt; notebook style (Renderer + mediapy), or Studio with gfx='web'"
+          " and an ssh tunnel to watch from your laptop")
+elif system == "Darwin":
+    print("  macOS -&gt; classic viewer, but run launch_passive scripts with mjpython")
+else:
+    print("  desktop -&gt; classic mujoco.viewer for quick scripts, Studio for custom panels")</code></pre>
+
+<pre class="output">Windows, Python 3.12.13, mujoco 4.1.0
+  screen available       : True
+  MUJOCO_GL              : (unset)
+  running in a notebook  : False
+  mujoco.Renderer        : works
+  mujoco.studio          : installed
+suggestion:
+  desktop -&gt; classic mujoco.viewer for quick scripts, Studio for custom panels</pre>
+
+<p><code>importlib.util.find_spec</code> checks whether a module could be imported without importing it, so the
+script stays quick. The <code>try</code>/<code>except</code> around the render matters on a headless box: there,
+creating a <code>Renderer</code> without <code>MUJOCO_GL</code> raises an error instead of returning a picture.</p>
+
+<div class="callout mj4"><div class="callout-title">MuJoCo 4 note</div><p>In MuJoCo 3 tutorials "the viewer" always
+means <code>mujoco.viewer</code>. In 4.x the <code>mujoco</code> package is a metapackage that also installs
+<code>mujoco-studio</code> (lesson <a href="00-05-venv-and-install.html">0.5</a>), so both viewers are always there.
+On a lean server install with only <code>mujoco-core[rendering]</code>, <code>mujoco.studio</code> is missing and the
+script above says so.</p></div>
+
+<div class="callout ros2"><div class="callout-title">Looking ahead to ROS 2</div><p>On the robot computer the usual
+split is: no viewer at all in the node that runs the simulation, camera images published from a
+<code>mujoco.Renderer</code> (notebook style, at the camera's rate), and RViz or a Studio web tab on your laptop for
+looking. Keeping the viewer out of the simulation process means a closed window can never stop your robot.</p></div>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div><p>A practical setup for the drone project:
+the classic viewer with the cockpit from lesson 17.2 while you tune controllers on Windows, notebook-style MP4s for
+every training run (lesson 17.3), and Studio when you want sliders for gains (lesson 17.7). They can all share the same
+<code>control_step</code> function, exactly as in <code>hover_any_viewer.py</code>.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>You want to train an RL policy on a headless Ubuntu server
+and get a video of every 100th episode. Which front end do you use, and what must you set before
+<code>import mujoco</code>?</p>
+<details class="solution"><summary>Show Solution</summary><p>Notebook style: a <code>mujoco.Renderer</code> plus
+<code>mediapy.write_video</code>. Set <code>MUJOCO_GL=egl</code> (or <code>osmesa</code> if there is no GPU) in the
+environment before importing mujoco, because the OpenGL backend is chosen at import time.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>Your teammate's script calls
+<code>mujoco.viewer.launch(model, data)</code> and then, after it, a loop that computes rotor thrusts. The drone falls
+out of the sky and the thrust loop only starts after the window is closed. Explain.</p>
+<details class="solution"><summary>Show Solution</summary><p><code>launch()</code> is the managed viewer: it blocks
+until the window closes and steps the physics itself, so the loop after it never runs while the drone is flying. Use
+<code>launch_passive()</code> and put the thrust computation inside the
+<code>while viewer.is_running()</code> loop (or install the controller as a <code>mjcb_control</code> callback).</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>Why did the notebook branch simulate 10&nbsp;s in about
+one second while the classic branch could not even keep up with the clock?</p>
+<details class="solution"><summary>Show Solution</summary><p>Without a window nothing ties the loop to wall time, so
+it runs as fast as the CPU allows. The classic branch deliberately waits (sleeps) to stay near real time, and its
+crude sleep-per-step pacing waits slightly too long every step.</p></details></div>
+
+<div class="question"><p><strong>Question #4</strong></p><p>Which single line in the Studio branch has no equivalent
+in the classic branch, and why must it be written exactly that way?</p>
+<details class="solution"><summary>Show Solution</summary><p><code>model, data = handle.sync(model, data)</code>.
+Studio may replace the model and data (Reload button, a dropped file, a plugin). Rebinding the names every iteration
+makes your loop step the objects the viewer is actually showing.</p></details></div>
+
+<div class="question"><p><strong>Question #5 (programming)</strong></p><p>Measure how much faster than real time the
+notebook style runs for 10&nbsp;s of hover with 0, 10 and 30 pictures per simulated second at 320×240. Is the
+renderer or something else the main cost?</p>
+<details class="solution"><summary>Show Solution</summary>
+<pre data-file="examples/ch17/ex_notebook_speed.py"><code class="language-python">"""Exercise 17.1: how much faster than real time is "notebook style", with and without pictures?"""
+import time
+
+import mujoco
+
+import dronescene as ds
+
+SIM_SECONDS = 10.0
+for fps in (0, 10, 30):                        # pictures per simulated second (0 = none)
+    model, data = ds.load_world()
+    ctrl = ds.ql.FlightController(model, dt=0.004)
+    frames = 0
+    start = time.perf_counter()
+    with mujoco.Renderer(model, height=240, width=320) as renderer:
+        while data.time &lt; SIM_SECONDS:
+            data.ctrl[:] = ctrl.update(ds.ql.read_state(data), [0, 0, 1.5])
+            mujoco.mj_step(model, data, 2)
+            if fps and frames &lt; data.time * fps:
+                renderer.update_scene(data, camera="chase")
+                renderer.render()
+                frames += 1
+    wall = time.perf_counter() - start
+    print(f"{fps:2d} pictures/s: {frames:3d} frames, {wall:.2f} s wall, {SIM_SECONDS / wall:5.1f}x real time")</code></pre>
+<pre class="output"> 0 pictures/s:   0 frames, 0.99 s wall,  10.1x real time
+10 pictures/s: 101 frames, 1.02 s wall,   9.8x real time
+30 pictures/s: 301 frames, 1.19 s wall,   8.4x real time</pre>
+<p>Even without any pictures the loop is "only" 10 times faster than real time, and 300 pictures add just 0.2&nbsp;s.
+The main cost is the Python flight controller that runs 2,500 times; each small render takes well under a
+millisecond.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

@@ -1,0 +1,365 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="5.2">
+<article class="lesson">
+
+<p>In <a href="05-01-actuators.html">lesson 5.1</a> you set <code>data.ctrl</code> once and let the simulation run.
+A controller does more than that: every few milliseconds it looks at the robot, decides what to do, and writes a new
+command. This lesson is about the <em>mechanics</em> of that loop — where to write the command, how often, and the two
+styles MuJoCo supports. The <em>maths</em> of a good controller comes in <a href="05-03-pd-controller.html">lesson
+5.3</a>.</p>
+
+<h2>Finding the right entry in data.ctrl</h2>
+
+<p><code>data.ctrl</code> is a NumPy array with <code>model.nu</code> entries, one per control, in the order the
+actuators appear in the XML. For the rest of this chapter we'll use a small two-link arm, saved as
+<code>examples/ch05/two_link_arm.xml</code>:</p>
+
+<pre data-file="examples/ch05/two_link_arm.xml"><code class="language-xml">&lt;mujoco model="two_link_arm"&gt;
+  &lt;option timestep="0.002"/&gt;
+  &lt;worldbody&gt;
+    &lt;light pos="0 -1 2" dir="0 0.5 -1"/&gt;
+    &lt;geom name="floor" type="plane" size="1 1 0.1" rgba="0.85 0.85 0.85 1"/&gt;
+    &lt;body name="upper" pos="0 0 0.8"&gt;
+      &lt;joint name="shoulder" type="hinge" axis="0 1 0" damping="0.05"/&gt;
+      &lt;geom type="capsule" fromto="0 0 0 0.3 0 0" size="0.03" mass="1" rgba="0.2 0.5 0.9 1"/&gt;
+      &lt;body name="lower" pos="0.3 0 0"&gt;
+        &lt;joint name="elbow" type="hinge" axis="0 1 0" damping="0.05"/&gt;
+        &lt;geom type="capsule" fromto="0 0 0 0.25 0 0" size="0.025" mass="0.6" rgba="0.9 0.5 0.2 1"/&gt;
+        &lt;site name="tip" pos="0.25 0 0" size="0.02"/&gt;
+      &lt;/body&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+  &lt;actuator&gt;
+    &lt;motor name="shoulder_motor" joint="shoulder" ctrlrange="-20 20"/&gt;
+    &lt;motor name="elbow_motor"    joint="elbow"    ctrlrange="-10 10"/&gt;
+  &lt;/actuator&gt;
+&lt;/mujoco&gt;</code></pre>
+
+<p>There are three ways to write a command for the elbow:</p>
+
+<pre data-file="examples/ch05/ctrl_by_name.py"><code class="language-python">"""Three ways to address an actuator's entry in data.ctrl."""
+from pathlib import Path
+
+import mujoco
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "two_link_arm.xml"))
+data = mujoco.MjData(model)
+
+print("nu =", model.nu, " ctrl shape =", data.ctrl.shape)
+for i in range(model.nu):
+    print(i, model.actuator(i).name, "ctrlrange", model.actuator_ctrlrange[i])
+
+# 1) by index (fast, but you must know the order)
+data.ctrl[0] = 1.5
+# 2) by name through the named-access view
+data.actuator("elbow_motor").ctrl = -0.5
+# 3) look the index up once, then use it in your loop
+elbow = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_ACTUATOR, "elbow_motor")
+print("elbow_motor has index", elbow)
+data.ctrl[elbow] += 0.25
+
+print("data.ctrl =", data.ctrl)</code></pre>
+<pre class="output">nu = 2  ctrl shape = (2,)
+0 shoulder_motor ctrlrange [-20.  20.]
+1 elbow_motor ctrlrange [-10.  10.]
+elbow_motor has index 1
+data.ctrl = [ 1.5  -0.25]</pre>
+
+<p>Indexing by number (<code>data.ctrl[1]</code>) is the fastest, but it silently breaks if someone reorders the
+actuators in the XML. Named access (<code>data.actuator("elbow_motor").ctrl</code>) is the most readable. The third
+style, looking the index up once with <code>mj_name2id</code> before the loop and then using it, gives you both
+robustness and speed. In the last line, <code>+= 0.25</code> changed -0.5 into -0.25 — the array is ordinary NumPy
+memory and you can do arithmetic on it.</p>
+
+<div class="callout best-practice"><div class="callout-title">Best practice</div>
+<p>Never hard-code actuator indices that you "know" from reading the XML. Look them up by name once, at start-up, and
+store them in variables. Menagerie models have dozens of actuators, and the order is not always what you'd guess.</p>
+</div>
+
+<h2>The control loop</h2>
+
+<p>Every controller in this course follows the same four steps, repeated forever:</p>
+<ol>
+<li><strong>Read</strong> the state (joint angles, velocities, sensors).</li>
+<li><strong>Decide</strong> what you want (a target that may change over time).</li>
+<li><strong>Compute and write</strong> the command into <code>data.ctrl</code>.</li>
+<li><strong>Step</strong> the physics with <code>mj_step</code>.</li>
+</ol>
+
+<p>Here is that loop making the arm's shoulder follow a sine wave while the elbow holds 0.8 rad:</p>
+
+<pre data-file="examples/ch05/sine_tracking.py"><code class="language-python">"""A control loop: compute a command every step, then step the physics."""
+from pathlib import Path
+
+import mujoco
+import numpy as np
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "two_link_arm.xml"))
+data = mujoco.MjData(model)
+kp, kd = 60.0, 4.0
+
+worst = 0.0
+while data.time &lt; 4.0:
+    # --- 1. read the state -------------------------------------------------
+    q, qdot = data.qpos.copy(), data.qvel.copy()
+    # --- 2. decide what we want ---------------------------------------------
+    target = np.array([0.5 * np.sin(2 * np.pi * 0.5 * data.time), 0.8])
+    # --- 3. compute and write the command -----------------------------------
+    data.ctrl[:] = kp * (target - q) - kd * qdot + data.qfrc_bias
+    # --- 4. advance the physics ---------------------------------------------
+    mujoco.mj_step(model, data)
+    if data.time &gt; 1.0:                               # ignore the start-up transient
+        worst = max(worst, np.abs(target - data.qpos).max())
+
+print(f"t = {data.time:.2f} s, q = {np.round(data.qpos, 3)}")
+print(f"worst tracking error after 1 s: {worst:.4f} rad")</code></pre>
+<pre class="output">t = 4.00 s, q = [-0.103  0.799]
+worst tracking error after 1 s: 0.1033 rad</pre>
+
+<p>Don't worry yet about the formula in step 3 — it is a PD controller plus gravity compensation, and lesson 5.3 takes
+it apart term by term. Focus on the shape of the loop: read, decide, write, step. Also notice the
+<code>.copy()</code> in step 1: <code>data.qpos</code> is a <em>view</em> into MuJoCo's memory that changes when you
+step (the bug from <a href="01-03-views-vs-copies.html">lesson 1.3</a>), so copy it if you want to keep the value.
+The worst tracking error of 0.1 rad is the price of chasing a moving target with a simple feedback controller; we'll
+see why in 5.3.</p>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div>
+<p><code>mj_step</code> never changes <code>data.ctrl</code>. Whatever you wrote stays there, step after step, until
+you write something else. So if your controller doesn't update the command in some step, the actuator simply keeps
+doing what it was told last time.</p></div>
+
+<h2>Controlling slower than you simulate</h2>
+
+<p>That "command stays until changed" behaviour is exactly what real hardware does. A real controller runs at a fixed
+rate — maybe 50 Hz for a hobby servo, a few hundred Hz to a few kHz for a drone's attitude loop — and between two
+updates the motor driver keeps applying the last command. Engineers call this a <strong>zero-order hold</strong>
+(ZOH): the command is held constant, like a staircase.</p>
+
+<p>The physics, on the other hand, wants a small timestep for accuracy (the default is 2 ms = 500 Hz). The standard
+pattern is to step the physics every iteration but run the controller only every <em>N</em>-th iteration. <em>N</em>
+is called the <strong>decimation</strong>:</p>
+
+<pre><code class="language-python">CONTROL_EVERY = 10                     # 500 Hz physics / 10 = 50 Hz control
+step = 0
+while ...:
+    if step % CONTROL_EVERY == 0:
+        data.ctrl[:] = my_controller(data)
+    mujoco.mj_step(model, data)
+    step += 1</code></pre>
+
+<p>The next program runs the same PD controller on a motor-driven pendulum (<code>examples/ch05/pendulum.xml</code>,
+used throughout lesson 5.3) at three controller rates and plots the result:</p>
+
+<pre data-file="examples/ch05/zoh_control.py"><code class="language-python">"""Run the physics at 500 Hz but the controller at a lower rate (zero-order hold)."""
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import mujoco
+import numpy as np
+
+HERE = Path(__file__).parent
+model = mujoco.MjModel.from_xml_path(str(HERE / "pendulum.xml"))
+TARGET, KP, KD = 1.0, 40.0, 3.0
+
+
+def simulate(control_hz, duration=2.0):
+    data = mujoco.MjData(model)
+    decimation = round(1.0 / (control_hz * model.opt.timestep))   # physics steps per control step
+    log = []
+    step = 0
+    while data.time &lt; duration:
+        if step % decimation == 0:                                  # controller "wakes up"
+            data.ctrl[0] = KP * (TARGET - data.qpos[0]) - KD * data.qvel[0]
+        mujoco.mj_step(model, data)                                 # ctrl is held in between
+        step += 1
+        log.append((data.time, data.qpos[0], data.actuator_force[0]))
+    return np.array(log), decimation
+
+
+fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(6.4, 5.2), sharex=True)
+for hz, color in [(500, "#257de0"), (50, "#f47230"), (10, "#00b894")]:
+    log, dec = simulate(hz)
+    print(f"{hz:4d} Hz control (every {dec:3d} physics steps): final angle {log[-1, 1]:.3f} rad,"
+          f" max angle {log[:, 1].max():.3f} rad")
+    ax1.plot(log[:, 0], log[:, 1], color=color, lw=2, label=f"{hz} Hz")
+    ax2.step(log[:, 0], log[:, 2], color=color, lw=1.5, where="post", label=f"{hz} Hz")
+ax1.axhline(TARGET, color="#666666", ls="--", lw=1)
+ax1.set_ylabel("angle [rad]")
+ax2.set_ylabel("applied torque [N·m]")
+ax2.set_xlabel("time [s]")
+ax1.legend(title="controller rate")
+for ax in (ax1, ax2):
+    ax.grid(color="#e7e7e7")
+fig.tight_layout()
+fig.savefig(HERE.parents[1] / "site" / "img" / "ch05" / "zoh_control.png", dpi=110)</code></pre>
+<pre class="output"> 500 Hz control (every   1 physics steps): final angle 0.899 rad, max angle 1.071 rad
+  50 Hz control (every  10 physics steps): final angle 0.899 rad, max angle 1.091 rad
+  10 Hz control (every  50 physics steps): final angle 0.910 rad, max angle 1.542 rad</pre>
+
+<figure><img src="../img/ch05/zoh_control.png" alt="Top: pendulum angle vs time for 500, 50 and 10 Hz controllers; the 10 Hz curve overshoots to 1.5 rad and oscillates. Bottom: applied torque, shown as staircases for the slower controllers." width="640">
+<figcaption>The same controller at three rates. At 50 Hz the response is almost identical to 500 Hz; at 10 Hz the
+staircase is so coarse that the pendulum overshoots by 50 % and rings for seconds.</figcaption></figure>
+
+<p>The lower plot shows the staircase clearly. It shows <code>data.actuator_force</code>, the torque actually applied
+— note how it is flat at 15 N·m at the start: the pendulum's motor has <code>ctrlrange="-15 15"</code>, so the
+initial command of 40 N·m is clamped. A controller that is "too slow" acts on old information and keeps pushing
+after it should have stopped. Rule of thumb: the control rate should be at least 10–20 times faster than the motion
+you want to control.</p>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>A flight stack is a cascade of loops at different rates: a fast attitude (angle-rate) loop, a slower position loop,
+and an even slower planner. In simulation you implement each with its own decimation counter on top of one physics
+loop. Simulating your real controller rate — not "every physics step" — is one of the cheapest ways to make a
+controller that also works on hardware.</p></div>
+
+<h2>The same loop with a live picture</h2>
+
+<p>Combining this loop with the passive viewer from <a href="04-02-passive-viewer.html">lesson 4.2</a> and the
+real-time pacing from <a href="04-03-real-time.html">lesson 4.3</a> gives you an interactive controller:</p>
+
+<pre data-file="examples/ch05/ctrl_loop_viewer.py"><code class="language-python">"""A control loop with a live picture: the passive viewer from lesson 4.2."""
+import time
+from pathlib import Path
+
+import mujoco
+import mujoco.viewer
+import numpy as np
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "pendulum.xml"))
+data = mujoco.MjData(model)
+CONTROL_EVERY = 10                     # 500 Hz physics, 50 Hz control
+
+with mujoco.viewer.launch_passive(model, data) as viewer:
+    step = 0
+    while viewer.is_running():
+        start = time.time()
+        if step % CONTROL_EVERY == 0:
+            target = 1.2 * np.sign(np.sin(0.5 * np.pi * data.time))   # square wave, period 4 s
+            data.ctrl[0] = 40.0 * (target - data.qpos[0]) - 3.0 * data.qvel[0]
+        mujoco.mj_step(model, data)
+        step += 1
+        viewer.sync()
+        time.sleep(max(0.0, model.opt.timestep - (time.time() - start)))   # real time (lesson 4.3)
+print("viewer closed at t =", round(data.time, 2))</code></pre>
+
+<p>When you run it, a window opens and the pendulum flips between +1.2 and −1.2 rad every two seconds, overshooting a
+little each time. You can grab the pendulum with the mouse (double-click it, then <kbd>Ctrl</kbd> + right-drag) and
+feel the controller fight back. Closing the window ends the loop.</p>
+
+<h2>The callback style: mjcb_control</h2>
+
+<p>MuJoCo offers a second way to run a controller: you give it a Python function, and MuJoCo calls that function
+<em>inside</em> every <code>mj_step</code>, right before it computes actuator forces. This is the <strong>control
+callback</strong>, installed with <code>mujoco.set_mjcb_control</code>:</p>
+
+<pre data-file="examples/ch05/control_callback.py"><code class="language-python">"""The same PD controller installed as a MuJoCo control callback."""
+from pathlib import Path
+
+import mujoco
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "pendulum.xml"))
+data = mujoco.MjData(model)
+calls = 0
+
+
+def pd_callback(m, d):
+    """MuJoCo calls this inside every mj_step (and mj_forward), right before
+    it computes actuator forces."""
+    global calls
+    calls += 1
+    d.ctrl[0] = 40.0 * (1.0 - d.qpos[0]) - 3.0 * d.qvel[0]
+
+
+mujoco.set_mjcb_control(pd_callback)      # install: affects EVERY model and data!
+try:
+    for _ in range(1000):
+        mujoco.mj_step(model, data)        # no control code in our loop any more
+finally:
+    mujoco.set_mjcb_control(None)          # always uninstall when done
+
+print(f"t = {data.time:.2f} s, angle = {data.qpos[0]:.3f} rad, callback ran {calls} times")</code></pre>
+<pre class="output">t = 2.00 s, angle = 0.899 rad, callback ran 1000 times</pre>
+
+<p>The result (0.899 rad after 2 s) is exactly what the loop-style version in <code>zoh_control.py</code> reached at
+500 Hz. The callback receives the model and data as arguments (we named them <code>m</code> and <code>d</code> to
+avoid clashing with the global variables). The <code>try</code>/<code>finally</code> block guarantees the callback is
+removed even if the loop crashes.</p>
+
+<p>So which style should you use? In this course: <strong>the loop style</strong>, almost always. Reasons:</p>
+<ul>
+<li>The callback is <em>global</em>: it runs for every model and every <code>MjData</code> in your program, including
+ones you create later for something else, until you uninstall it with <code>set_mjcb_control(None)</code>.</li>
+<li>It also runs inside <code>mj_forward</code>, so merely recomputing positions can change <code>data.ctrl</code>.</li>
+<li>Decimation, logging and state (like a counter or an integral term) are awkward inside a callback and natural in a
+loop.</li>
+<li>Python callbacks add overhead to every step.</li>
+</ul>
+
+<p>The callback earns its place in one situation: when <em>MuJoCo</em> owns the loop. The interactive viewer
+<code>mujoco.viewer.launch(model, data)</code> from <a href="04-01-interactive-viewer.html">lesson 4.1</a> runs the
+physics itself; a control callback is how you inject a controller into it. With <code>launch_passive</code> you own
+the loop, so you don't need it.</p>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p>Forgetting to uninstall a callback is a classic source of "impossible" bugs: a later experiment in the same Python
+session (a Jupyter notebook, for example) suddenly has a controller you didn't write. Always pair
+<code>set_mjcb_control(f)</code> with <code>set_mjcb_control(None)</code> in a <code>finally</code> block.</p></div>
+
+<h2>Clamping, revisited</h2>
+
+<p>Lesson 5.1 showed that <code>ctrlrange</code> clamps the command inside MuJoCo while leaving
+<code>data.ctrl</code> untouched. In a control loop this has two consequences:</p>
+<ul>
+<li>If you log <code>data.ctrl</code>, you log what you <em>asked for</em>, not what was <em>applied</em>. Log
+<code>data.actuator_force</code> (as <code>zoh_control.py</code> does) or clip yourself with
+<code>np.clip(command, lo, hi)</code> before writing.</li>
+<li>Controllers that integrate (the I in PID) must know about saturation, or they misbehave badly. That is
+"integrator windup", and lesson 5.3 shows it.</li>
+</ul>
+
+<p>Clamping can be switched off globally with <code>&lt;option&gt;&lt;flag clampctrl="disable"/&gt;&lt;/option&gt;</code>,
+but there is rarely a good reason to.</p>
+
+<div class="callout ros2"><div class="callout-title">Looking ahead to ROS 2</div>
+<p>ros2_control has exactly this structure: a <em>controller manager</em> that runs controllers at a fixed
+<code>update_rate</code>, and a hardware interface (in simulation: MuJoCo) that holds the last command between
+updates. The decimation counter you wrote here is the simulation-side version of that
+(<a href="14-05-ros2-control.html">lesson 14.5</a>).</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>The physics timestep is 1 ms and you want a 250 Hz
+controller. What decimation do you use, and how many times does the controller run in 2 s of simulated time?</p>
+<details class="solution"><summary>Show Solution</summary><p>1000 Hz / 250 Hz = 4, so update every 4th step. In 2 s
+(2000 steps) the controller runs 500 times.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>The only actuator is
+<code>&lt;motor joint="j" ctrlrange="-1 1"/&gt;</code>. What does this print?</p>
+<pre><code class="language-python">data.ctrl[0] = 3.0
+for _ in range(10):
+    mujoco.mj_step(model, data)
+print(data.ctrl[0], data.actuator_force[0])</code></pre>
+<details class="solution"><summary>Show Solution</summary><p><code>3.0 1.0</code>. The command stays at 3.0 for all
+ten steps (MuJoCo never changes <code>data.ctrl</code>), and the applied force is the clamped value 1.0 every step.</p>
+</details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>You install a control callback, run an experiment,
+then — in the same script — create a second model to test a different robot. Its actuators move even though you never
+set its <code>ctrl</code>. Why?</p>
+<details class="solution"><summary>Show Solution</summary><p>The callback is global and still installed, so MuJoCo
+calls it during every <code>mj_step</code> of the second model too. Uninstall it with
+<code>mujoco.set_mjcb_control(None)</code> when the first experiment ends.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

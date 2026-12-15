@@ -1,0 +1,426 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="14.5">
+<article class="lesson">
+
+<p>The bridge node of lesson <a href="14-03-bridge-node.html">14.3</a> invents its own topics:
+<code>/joint_commands</code> in, <code>/joint_states</code> out. Real robot arms in ROS 2 are not driven like that. Their
+drivers plug into <strong>ros2_control</strong>, a framework that runs the low-level control loop and offers standard,
+reusable controllers. If your simulation plugs into the same framework, then the controllers, their configuration and
+everything above them (MoveIt 2, your task code) are identical in simulation and on the real robot. That is what
+<strong>mujoco_ros2_control</strong> provides. This lesson explains the pieces and sets up the two-link arm with it.</p>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p><strong>Not executed by the author — requires ROS 2 Jazzy on Ubuntu 24.04.</strong> Every ROS file and command in
+this lesson was written from the official documentation of
+<a href="https://control.ros.org/jazzy/doc/mujoco_ros2_control/doc/index.html">mujoco_ros2_control</a> (version 0.1.4 is
+the Jazzy release at the time of writing), its demo package, and the
+<a href="https://control.ros.org/jazzy/doc/ros2_controllers/joint_trajectory_controller/doc/userdoc.html">joint_trajectory_controller
+docs</a>. The MuJoCo files (MJCF) and the consistency check were run on Windows. mujoco_ros2_control is young and moving
+quickly; if a parameter here disagrees with the docs for your installed version, trust the docs.</p></div>
+
+<h2>ros2_control in five terms</h2>
+<ul>
+<li><strong>Hardware interface</strong> (a "system" plugin): the code that talks to the actual motors. It exposes
+<em>state interfaces</em> (things you can read, such as <code>shoulder/position</code>, <code>shoulder/velocity</code>,
+<code>shoulder/effort</code>) and <em>command interfaces</em> (things you can write, such as
+<code>shoulder/position</code>). For a real arm this is the vendor's driver; with MuJoCo it is
+<code>mujoco_ros2_control/MujocoSystemInterface</code>.</li>
+<li><strong>Controller manager</strong>: runs the real-time loop at a fixed <code>update_rate</code>: read all state
+interfaces → update every active controller → write all command interfaces.</li>
+<li><strong>Controllers</strong>: plugins that read states and write commands. Two you always meet:
+<code>joint_state_broadcaster</code> (publishes <code>/joint_states</code> — it writes no commands) and
+<code>joint_trajectory_controller</code> ("JTC": follows a time-parameterised trajectory of joint positions; MoveIt sends
+its plans to it).</li>
+<li><strong>The <code>&lt;ros2_control&gt;</code> tag</strong> in the URDF: declares which hardware plugin to load and which
+interfaces each joint has.</li>
+<li><strong>Spawner</strong>: a small tool (<code>ros2 run controller_manager spawner &lt;name&gt;</code>) that loads,
+configures and activates a controller in a running controller manager.</li>
+</ul>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div>
+<p>In ros2_control the simulator is "just hardware". Swapping MuJoCo for the real robot means changing one
+<code>&lt;plugin&gt;</code> line in the URDF (usually via a xacro argument such as <code>use_sim:=true</code>). Controllers,
+YAML files and everything above stay the same.</p></div>
+
+<h2>What mujoco_ros2_control does</h2>
+<p>From its documentation: the package ships the hardware plugin <code>MujocoSystemInterface</code> and a slightly
+modified <code>ros2_control_node</code> (in the <code>mujoco_ros2_control</code> package) that you must use instead of
+the standard one. The node loads the MJCF you name in the <code>mujoco_model</code> parameter, runs MuJoCo's physics
+(with the classic MuJoCo "Simulate" window unless you choose <code>headless</code>), and:</p>
+<ul>
+<li>maps each ros2_control <code>&lt;joint&gt;</code> to the MJCF <em>actuator</em> driving it (in the docs' examples
+actuator and joint have the same name);</li>
+<li>publishes <code>/clock</code> from the simulation and <code>/mujoco_actuators_states</code>
+(<code>JointState</code> of every MuJoCo joint);</li>
+<li>offers services to pause, single-step, reset and teleport objects (<code>~/set_pause</code>,
+<code>~/step_simulation</code>, <code>~/reset_world</code>, <code>~/set_free_joint_state</code>);</li>
+<li>maps groups of MJCF sensors to ros2_control sensors: force–torque (MJCF <code>force</code> + <code>torque</code>
+sensors named with suffixes <code>_force</code>/<code>_torque</code>), IMU (<code>framequat</code> + <code>gyro</code> +
+<code>accelerometer</code> with suffixes <code>_quat</code>/<code>_gyro</code>/<code>_accel</code>), pose and
+magnetometer; cameras and lidar are provided by its separate plugins package.</li>
+</ul>
+<p>Which ros2_control command interface works with which MJCF actuator matters a lot, so here is the table from the
+hardware-interface docs:</p>
+<table>
+<tr><th>Command interface</th><th>MJCF <code>position</code></th><th>MJCF <code>velocity</code> / <code>intvelocity</code></th><th>MJCF <code>motor</code>, <code>general</code>, ...</th></tr>
+<tr><td><code>position</code></td><td>native</td><td>via PID</td><td>via PID</td></tr>
+<tr><td><code>velocity</code></td><td>not supported</td><td>native</td><td>via PID</td></tr>
+<tr><td><code>effort</code></td><td>not supported</td><td>not supported</td><td>native</td></tr>
+</table>
+<p>"Via PID" means the plugin runs a PID loop whose gains you provide in a YAML file named by the
+<code>pids_config_file</code> parameter. Incompatible combinations cause an error at start-up.</p>
+
+<div class="callout mj4"><div class="callout-title">MuJoCo 4 note</div>
+<p>The plugin links the MuJoCo C library from <code>mujoco_vendor</code>, pinned to <strong>MuJoCo 3.12.0</strong> at the
+time of writing — not the 4.1 you use in Python. Your MJCF must load in 3.12: avoid 4.x-only features such as
+<code>&lt;option fricmix/solmix&gt;</code> or fisheye cameras (lesson <a href="15-02-whats-new.html">15.2</a>). You can
+test a file in exactly that version with <code>ros2 run mujoco_vendor simulate path/to/scene.xml</code>.</p></div>
+
+<h2>Step 1: try the official demo</h2>
+<pre><code class="language-bash">sudo apt install ros-jazzy-mujoco-ros2-control ros-jazzy-mujoco-ros2-control-demos
+source /opt/ros/jazzy/setup.bash
+ros2 launch mujoco_ros2_control_demos 01_basic_robot.launch.py      # add headless:=true for no window</code></pre>
+<p>A MuJoCo window opens with a two-link test robot. In a second terminal (ROS sourced):</p>
+<pre><code class="language-bash">ros2 topic pub --once /position_controller/commands std_msgs/msg/Float64MultiArray "data: [0.5, -0.5]"
+ros2 topic echo /joint_states</code></pre>
+<p>If this works, the installation is fine and any later problem is in your own files.</p>
+
+<h2>Step 2: the pieces for your own robot</h2>
+<p>The example package <code>examples/ch14/simple_arm_description</code> contains everything for the two-link arm:</p>
+<table>
+<tr><th>File</th><th>Role</th></tr>
+<tr><td><code>urdf/simple_arm.urdf</code></td><td>kinematics and geometry (lesson <a href="14-04-urdf-mjcf.html">14.4</a>)</td></tr>
+<tr><td><code>urdf/simple_arm.urdf.xacro</code></td><td>the URDF plus the <code>&lt;ros2_control&gt;</code> block → becomes <code>robot_description</code></td></tr>
+<tr><td><code>mjcf/simple_arm.xml</code>, <code>mjcf/scene.xml</code></td><td>the MuJoCo model the plugin simulates</td></tr>
+<tr><td><code>config/controllers.yaml</code></td><td>controller manager rate and controller settings</td></tr>
+<tr><td><code>launch/sim.launch.py</code></td><td>starts everything</td></tr>
+<tr><td><code>package.xml</code>, <code>CMakeLists.txt</code></td><td>make it a ROS package that installs those folders</td></tr>
+</table>
+
+<h3>The <code>&lt;ros2_control&gt;</code> block</h3>
+<pre data-file="examples/ch14/simple_arm_description/urdf/simple_arm.urdf.xacro"><code class="language-xml">&lt;?xml version="1.0"?&gt;
+&lt;!-- NOT EXECUTED BY THE AUTHOR (needs ROS 2 Jazzy + mujoco_ros2_control on Ubuntu 24.04).
+     The robot description used by ROS: the plain URDF plus a &lt;ros2_control&gt; block that
+     tells ros2_control to use MuJoCo as the "hardware". --&gt;
+&lt;robot name="simple_arm" xmlns:xacro="http://www.ros.org/wiki/xacro"&gt;
+
+  &lt;xacro:include filename="$(find simple_arm_description)/urdf/simple_arm.urdf"/&gt;
+
+  &lt;ros2_control name="MujocoSystem" type="system"&gt;
+    &lt;hardware&gt;
+      &lt;plugin&gt;mujoco_ros2_control/MujocoSystemInterface&lt;/plugin&gt;
+      &lt;param name="mujoco_model"&gt;$(find simple_arm_description)/mjcf/scene.xml&lt;/param&gt;
+    &lt;/hardware&gt;
+
+    &lt;joint name="shoulder"&gt;
+      &lt;command_interface name="position"/&gt;
+      &lt;state_interface name="position"&gt;
+        &lt;param name="initial_value"&gt;0.0&lt;/param&gt;
+      &lt;/state_interface&gt;
+      &lt;state_interface name="velocity"/&gt;
+      &lt;state_interface name="effort"/&gt;
+    &lt;/joint&gt;
+
+    &lt;joint name="elbow"&gt;
+      &lt;command_interface name="position"/&gt;
+      &lt;state_interface name="position"&gt;
+        &lt;param name="initial_value"&gt;0.0&lt;/param&gt;
+      &lt;/state_interface&gt;
+      &lt;state_interface name="velocity"/&gt;
+      &lt;state_interface name="effort"/&gt;
+    &lt;/joint&gt;
+  &lt;/ros2_control&gt;
+&lt;/robot&gt;</code></pre>
+<p>The <code>&lt;hardware&gt;</code> section selects the MuJoCo plugin and points <code>mujoco_model</code> at the MJCF
+scene; <code>$(find simple_arm_description)</code> is expanded by xacro to the installed package folder. Each
+<code>&lt;joint&gt;</code> declares one command interface (<code>position</code>) and three state interfaces;
+<code>initial_value</code> sets the starting joint position. Other optional hardware parameters documented for the plugin
+include <code>headless</code>, <code>sim_speed_factor</code> (e.g. <code>5.0</code> for 5× faster than real time),
+<code>initial_keyframe</code> (start from a named MJCF keyframe — lesson <a href="03-07-keyframes.html">3.7</a>) and
+<code>pids_config_file</code>.</p>
+
+<h3>The MJCF the plugin runs</h3>
+<pre data-file="examples/ch14/simple_arm_description/mjcf/simple_arm.xml"><code class="language-xml">&lt;mujoco model="simple_arm"&gt;
+  &lt;!-- Cleaned-up version of ../../simple_arm_generated.xml (made by urdf_to_mjcf.py).
+       Kept to features that MuJoCo 3.12 (used by mujoco_ros2_control) also understands. --&gt;
+  &lt;compiler angle="radian" meshdir="../meshes"/&gt;
+
+  &lt;default&gt;
+    &lt;default class="visual"&gt;
+      &lt;geom contype="0" conaffinity="0" group="1" density="0" rgba="0.8 0.5 0.2 1"/&gt;
+    &lt;/default&gt;
+    &lt;default class="collision"&gt;
+      &lt;geom group="3"/&gt;
+    &lt;/default&gt;
+  &lt;/default&gt;
+
+  &lt;asset&gt;
+    &lt;mesh name="upper_arm" file="upper_arm.obj"/&gt;
+  &lt;/asset&gt;
+
+  &lt;worldbody&gt;
+    &lt;body name="base_link"&gt;
+      &lt;inertial pos="0 0 0.25" mass="2" diaginertia="0.04 0.04 0.0025"/&gt;
+      &lt;geom class="visual" type="cylinder" size="0.05 0.25" pos="0 0 0.25" rgba="0.4 0.4 0.4 1"/&gt;
+      &lt;body name="upper_arm" pos="0 0 0.55"&gt;
+        &lt;inertial pos="0.15 0 0" quat="0.5 0.5 0.5 0.5" mass="1" diaginertia="0.0075 0.0075 0.0005"/&gt;
+        &lt;joint name="shoulder" axis="0 1 0" range="-2.96 2.96" actuatorfrcrange="-30 30" damping="0.5"/&gt;
+        &lt;geom class="visual" type="mesh" mesh="upper_arm"/&gt;
+        &lt;geom class="collision" type="cylinder" size="0.03 0.15" pos="0.15 0 0" quat="0.707107 0 0.707107 0"/&gt;
+        &lt;body name="forearm" pos="0.3 0 0"&gt;
+          &lt;inertial pos="0.125 0 0" quat="0.5 0.5 0.5 0.5" mass="0.6" diaginertia="0.0031 0.0031 0.0003"/&gt;
+          &lt;joint name="elbow" axis="0 1 0" range="-2.96 2.96" actuatorfrcrange="-15 15" damping="0.5"/&gt;
+          &lt;geom class="visual" type="cylinder" size="0.03 0.125" pos="0.125 0 0" quat="0.707107 0 0.707107 0"/&gt;
+          &lt;geom class="collision" type="cylinder" size="0.03 0.125" pos="0.125 0 0" quat="0.707107 0 0.707107 0"/&gt;
+          &lt;body name="tool0" pos="0.25 0 0"&gt;
+            &lt;site name="tool" size="0.015" rgba="0.2 0.8 0.2 1"/&gt;
+          &lt;/body&gt;
+        &lt;/body&gt;
+      &lt;/body&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+
+  &lt;!-- Actuator names = joint names, so the ros2_control &lt;joint&gt; entries find them. --&gt;
+  &lt;actuator&gt;
+    &lt;position name="shoulder" joint="shoulder" kp="40" dampratio="1" ctrlrange="-2.96 2.96"/&gt;
+    &lt;position name="elbow" joint="elbow" kp="40" dampratio="1" ctrlrange="-2.96 2.96"/&gt;
+  &lt;/actuator&gt;
+
+  &lt;sensor&gt;
+    &lt;framepos name="tool_pos" objtype="site" objname="tool"/&gt;
+  &lt;/sensor&gt;
+&lt;/mujoco&gt;</code></pre>
+<p>The important line is the <code>&lt;actuator&gt;</code> block: one <code>position</code> actuator per joint, named like
+the joint. Visual geoms are in group 1 and never collide; collision cylinders are in group 3 so that the Simulate window
+hides them by default. <code>scene.xml</code> includes this file and adds floor, light and sky.</p>
+
+<h3>Check the pairing before you leave Windows</h3>
+<p>Mistakes in the joint/actuator pairing only show up when the controller manager starts on Ubuntu, buried in a long
+log. This script reads the <code>&lt;ros2_control&gt;</code> block, loads the MJCF, and checks each joint against the
+compatibility table above:</p>
+<pre data-file="examples/ch14/check_ros2_control_mapping.py"><code class="language-python">"""Check that a &lt;ros2_control&gt; block and an MJCF model agree, before going to Ubuntu.
+
+For every ros2_control joint: does MuJoCo have that joint, an actuator driving it,
+and is the requested command interface natively supported by that actuator kind?
+(Compatibility table from the mujoco_ros2_control hardware-interface docs.)
+"""
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+import mujoco
+
+PKG = Path(__file__).resolve().parent / "simple_arm_description"
+NATIVE = {"position": {"position"}, "velocity": {"velocity", "intvelocity"},
+          "effort": {"motor"}}  # anything else needs PIDs (pids_config_file)
+
+
+def actuator_kind(m, a):
+    """Recognise what an MJCF shortcut (position, velocity, motor...) compiled into."""
+    gain, bias = m.actuator_gainprm[a], m.actuator_biasprm[a]
+    if m.actuator_dyntype[a] == mujoco.mjtDyn.mjDYN_INTEGRATOR:
+        return "intvelocity"
+    if m.actuator_biastype[a] == mujoco.mjtBias.mjBIAS_NONE:
+        return "motor"
+    if bias[1] == -gain[0] and gain[0] != 0:
+        return "position"
+    if bias[1] == 0 and bias[2] == -gain[0]:
+        return "velocity"
+    return "general"
+
+
+model = mujoco.MjModel.from_xml_path(str(PKG / "mjcf" / "scene.xml"))
+root = ET.parse(PKG / "urdf" / "simple_arm.urdf.xacro").getroot()
+block = root.find("ros2_control")
+print("plugin:", block.find("hardware/plugin").text)
+
+for joint in block.findall("joint"):
+    name = joint.get("name")
+    commands = [c.get("name") for c in joint.findall("command_interface")]
+    jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, name)
+    if jid &lt; 0:
+        print(f"  {name}: NO such joint in the MJCF!")
+        continue
+    acts = [a for a in range(model.nu)
+            if model.actuator_trntype[a] == mujoco.mjtTrn.mjTRN_JOINT
+            and model.actuator_trnid[a, 0] == jid]
+    if not acts:
+        print(f"  {name}: joint found but NO actuator drives it")
+        continue
+    kind = actuator_kind(model, acts[0])
+    for cmd in commands:
+        ok = "native" if kind in NATIVE.get(cmd, set()) else "needs PID / unsupported"
+        print(f"  {name}: actuator '{model.actuator(acts[0]).name}' is {kind}; "
+              f"command '{cmd}' -&gt; {ok}")</code></pre>
+<pre class="output">plugin: mujoco_ros2_control/MujocoSystemInterface
+  shoulder: actuator 'shoulder' is position; command 'position' -&gt; native
+  elbow: actuator 'elbow' is position; command 'position' -&gt; native</pre>
+<p><code>actuator_kind</code> recognises what an MJCF shortcut compiled into: a <code>position</code> actuator becomes
+a gain <code>kp</code> with bias <code>-kp·q</code>, a <code>velocity</code> actuator a bias <code>-kv·q̇</code>, a
+<code>motor</code> has no bias at all (lesson <a href="05-01-actuators.html">5.1</a>). Change the elbow's
+<code>command_interface</code> to <code>effort</code> in the xacro and the script reports
+<code>needs PID / unsupported</code> — exactly the combination the plugin would reject.</p>
+
+<h3>The controller configuration</h3>
+<pre data-file="examples/ch14/simple_arm_description/config/controllers.yaml"><code class="language-yaml"># NOT EXECUTED BY THE AUTHOR (needs ROS 2 Jazzy). Layout follows mujoco_ros2_control_demos.
+controller_manager:
+  ros__parameters:
+    update_rate: 100  # Hz
+
+joint_state_broadcaster:
+  ros__parameters:
+    type: joint_state_broadcaster/JointStateBroadcaster
+
+arm_controller:
+  ros__parameters:
+    type: joint_trajectory_controller/JointTrajectoryController
+    joints:
+      - shoulder
+      - elbow
+    command_interfaces:
+      - position
+    state_interfaces:
+      - position
+      - velocity</code></pre>
+<p><code>update_rate: 100</code> runs the control loop at 100 Hz. The <code>arm_controller</code> is a JTC commanding the
+<code>position</code> interface of both joints and reading position and velocity. The layout — a <code>type</code> entry
+inside each controller's own <code>ros__parameters</code>, with the file passed to the spawners via
+<code>--param-file</code> — follows the mujoco_ros2_control demo package.</p>
+
+<h3>The launch file</h3>
+<pre data-file="examples/ch14/simple_arm_description/launch/sim.launch.py"><code class="language-python"># check_site: skip  (ROS 2 launch file: needs ROS 2 Jazzy + mujoco_ros2_control)
+# NOT EXECUTED BY THE AUTHOR. Modelled on mujoco_ros2_control_demos/launch/01_basic_robot.launch.py.
+"""Start MuJoCo (through ros2_control), robot_state_publisher and two controllers.
+
+    ros2 launch simple_arm_description sim.launch.py
+"""
+from launch import LaunchDescription
+from launch.substitutions import Command, FindExecutable, PathJoinSubstitution
+from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterFile, ParameterValue
+from launch_ros.substitutions import FindPackageShare
+
+
+def generate_launch_description():
+    pkg = FindPackageShare("simple_arm_description")
+
+    # xacro -&gt; URDF string (the ROS 'robot_description')
+    robot_description = {
+        "robot_description": ParameterValue(
+            Command([PathJoinSubstitution([FindExecutable(name="xacro")]), " ",
+                     PathJoinSubstitution([pkg, "urdf", "simple_arm.urdf.xacro"])]),
+            value_type=str,
+        )
+    }
+    controllers = PathJoinSubstitution([pkg, "config", "controllers.yaml"])
+
+    return LaunchDescription([
+        # Publishes /robot_description and turns /joint_states into tf.
+        Node(package="robot_state_publisher", executable="robot_state_publisher",
+             output="both", parameters=[robot_description, {"use_sim_time": True}]),
+        # The MuJoCo-flavoured controller manager (also publishes /clock).
+        Node(package="mujoco_ros2_control", executable="ros2_control_node",
+             output="both", parameters=[{"use_sim_time": True}, ParameterFile(controllers)]),
+        # Load + activate the controllers once the controller manager is up.
+        Node(package="controller_manager", executable="spawner",
+             arguments=["joint_state_broadcaster", "--param-file", controllers]),
+        Node(package="controller_manager", executable="spawner",
+             arguments=["arm_controller", "--param-file", controllers]),
+    ])</code></pre>
+<p>Four nodes: <code>robot_state_publisher</code> receives the xacro-expanded URDF and publishes it on
+<code>/robot_description</code> (where, in Jazzy, the controller manager picks it up) plus the tf tree;
+<code>ros2_control_node</code> <em>from the <code>mujoco_ros2_control</code> package</em> runs MuJoCo and the controller
+manager and publishes <code>/clock</code>; two spawners activate the broadcaster and the trajectory controller. Every
+node that cares about time gets <code>use_sim_time: True</code>.</p>
+
+<h2>Step 3: build, launch and move the arm</h2>
+<pre><code class="language-bash">mkdir -p ~/ros2_ws/src
+cp -r ~/mujoco_course/examples/ch14/simple_arm_description ~/ros2_ws/src/
+cd ~/ros2_ws
+source /opt/ros/jazzy/setup.bash
+rosdep install --from-paths src --ignore-src -y      # installs xacro, controllers, mujoco_ros2_control ...
+colcon build --symlink-install
+source install/setup.bash
+ros2 launch simple_arm_description sim.launch.py</code></pre>
+<p>In a second terminal (sourced with <code>install/setup.bash</code>):</p>
+<pre><code class="language-bash">ros2 control list_controllers              # joint_state_broadcaster, arm_controller: active
+ros2 control list_hardware_interfaces      # shoulder/position [available] [claimed] ...
+ros2 action send_goal /arm_controller/follow_joint_trajectory control_msgs/action/FollowJointTrajectory \
+  "{trajectory: {joint_names: [shoulder, elbow],
+    points: [{positions: [0.8, -1.2], time_from_start: {sec: 2}}]}}"</code></pre>
+<p>The arm moves to <code>[0.8, -1.2]</code> over two seconds of <em>simulated</em> time, and the action returns a result
+when the goal is reached within tolerance. The <code>follow_joint_trajectory</code> action is the same interface MoveIt
+uses, so a MoveIt configuration for this arm would work unchanged.</p>
+
+<div class="callout tip"><div class="callout-title">Tip</div>
+<p>Use the simulation services for reproducible experiments. With the sim paused (Space in the window, or the
+<code>set_pause</code> service), <code>ros2 service call /ros2_control_node/step_simulation
+mujoco_ros2_control_msgs/srv/StepSimulation "{steps: 100}"</code> advances exactly 100 physics steps, and
+<code>reset_world</code> returns to the start (or a named keyframe). Deactivate active controllers before a reset, as the
+docs warn, or they will drive the arm straight back.</p></div>
+
+<h2>Bridge node or ros2_control?</h2>
+<table>
+<tr><th></th><th>Own bridge (14.3)</th><th>mujoco_ros2_control (14.5)</th></tr>
+<tr><td>MuJoCo version</td><td>your pip version (4.1)</td><td>vendored C library (3.12 today)</td></tr>
+<tr><td>Interfaces</td><td>any topics/messages you design</td><td>standard ros2_control interfaces + controllers</td></tr>
+<tr><td>Best for</td><td>drones, custom sensors, RL policies, learning</td><td>arms and mobile manipulators that use ros2_control/MoveIt on hardware</td></tr>
+<tr><td>Speed</td><td>Python-limited</td><td>C++</td></tr>
+<tr><td>Setup effort</td><td>one Python file</td><td>URDF + MJCF + YAML + launch + package</td></tr>
+</table>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>ros2_control is about joints, not free-flying bodies, so for your drone the bridge node of lesson
+<a href="14-03-bridge-node.html">14.3</a> stays the better fit. (mujoco_ros2_control can publish a free joint's odometry
+via its <code>odom_free_joint_name</code> parameter, which is handy for mobile robots, but there is no standard
+ros2_control controller for rotor thrusts.) The PX4 + Gazebo stack remains the reference for flight software.</p></div>
+
+<h2>Summary</h2>
+<ul>
+<li>ros2_control = hardware interface (state/command interfaces) + controller manager + controllers
+(<code>joint_state_broadcaster</code>, <code>joint_trajectory_controller</code>).</li>
+<li>mujoco_ros2_control makes MuJoCo the hardware: plugin <code>mujoco_ros2_control/MujocoSystemInterface</code>,
+parameter <code>mujoco_model</code>, and its own <code>ros2_control_node</code> from the <code>mujoco_ros2_control</code>
+package; it also publishes <code>/clock</code>.</li>
+<li>Each ros2_control joint needs a matching MJCF actuator of a compatible type (position ↔ <code>position</code>,
+velocity ↔ <code>velocity</code>, effort ↔ <code>motor</code>; otherwise PIDs).</li>
+<li>The plugin uses MuJoCo 3.12 via <code>mujoco_vendor</code>: keep its MJCF free of 4.x-only features.</li>
+<li>Check the URDF/MJCF pairing with a script before going to Ubuntu.</li>
+</ul>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>Your launch file starts
+<code>Node(package="controller_manager", executable="ros2_control_node", ...)</code> with the MuJoCo plugin in the URDF.
+What is wrong?</p>
+<details class="solution"><summary>Show Solution</summary><p>mujoco_ros2_control requires its own modified node:
+<code>package="mujoco_ros2_control", executable="ros2_control_node"</code>. The documentation notes the custom node will
+become unnecessary after a future upstream ros2_control release, but for now it is required.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>A joint is declared with
+<code>&lt;command_interface name="effort"/&gt;</code>, and the MJCF drives it with a <code>position</code> actuator. What
+happens, and what are your two options?</p>
+<details class="solution"><summary>Show Solution</summary><p>The combination is not supported (effort needs a
+<code>motor</code>/<code>general</code>-style actuator), so the hardware interface fails at start-up. Either change the
+MJCF actuator to a <code>motor</code> (torque control), or change the command interface to <code>position</code> to match
+the servo.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>The arm reaches its trajectory goal in the MuJoCo window,
+but the action client reports that the goal was aborted with a time-out after a long wait, and RViz complains about
+time. Which parameter would you check first?</p>
+<details class="solution"><summary>Show Solution</summary><p><code>use_sim_time</code>. Some node (the action client,
+RViz or <code>robot_state_publisher</code>) is running on wall-clock time while the controllers follow
+<code>/clock</code>; time stamps and deadlines no longer agree.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

@@ -1,0 +1,261 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="13.x">
+<article class="lesson">
+
+<p>This chapter was the bridge from "I can simulate and control robots in MuJoCo" to "I can apply reinforcement
+learning to them". You will meet every idea here again in any RL course — this time with the simulator side already
+familiar.</p>
+
+<h2>Chapter review</h2>
+
+<ul>
+<li><a href="13-01-rl-in-one-page.html">Lesson 13.1</a> translated RL vocabulary into MuJoCo: the <strong>state</strong>
+is <code>MjData</code>; an <strong>observation</strong> is what your <code>get_obs()</code> picks from it; an
+<strong>action</strong> is written to <code>data.ctrl</code>; a <strong>step</strong> is several <code>mj_step</code> calls
+(<strong>frame skip</strong>); the <strong>reward</strong> is a function of <code>data</code>; <strong>reset</strong> is
+<code>mj_resetData</code> + randomization + <code>mj_forward</code>. Episodes end by <strong>termination</strong> (task
+over) or <strong>truncation</strong> (time limit), and the difference matters to learning. A <strong>policy</strong> is a
+function from observation to action; the <strong>return</strong> is the (discounted) sum of rewards. A hand-written
+cart-pole loop showed all of it without any library.</li>
+<li><a href="13-02-gymnasium-envs.html">Lesson 13.2</a> used Gymnasium's API (<code>reset(seed)</code> →
+<code>(obs, info)</code>; <code>step(a)</code> → <code>(obs, reward, terminated, truncated, info)</code>) on the v5 MuJoCo
+environments, measured a random baseline, rendered frames and videos with <code>render_mode="rgb_array"</code>, and
+showed that an environment is just <code>env.unwrapped.model</code>/<code>.data</code> plus a few functions; the
+<code>TimeLimit</code> wrapper does the truncation.</li>
+<li><a href="13-03-custom-env.html">Lesson 13.3</a> wrote <code>DroneHoverEnv</code> for the Skydio X2: an 18-number
+observation (position error, velocity, rotation matrix, gyro), 4 normalized motor commands, a shaped reward,
+crash/flip/out-of-bounds termination, a 10 s time limit and domain randomization of the start state and mass. It passed
+<code>check_env</code>. The alternative base class <code>MujocoEnv</code> was shown too.</li>
+<li><a href="13-04-sb3-ppo.html">Lesson 13.4</a> trained PPO with Stable-Baselines3: InvertedPendulum-v5 in about
+40 s, then the drone with 8 parallel environments, <code>VecNormalize</code>, <code>EvalCallback</code> and CSV logging.
+In 10 minutes per run (1.2 M steps) both action mappings learned to hover with 0 failures in 20 test episodes; the
+<em>residual</em> mapping (action 0 = hover thrust) learned sooner and hovered within 0.5 cm versus 2.3 cm.</li>
+<li><a href="13-05-gpu-sim.html">Lesson 13.5</a> explained why GPU simulation with thousands of worlds matters, ran MJX
+(<code>put_model</code>, <code>jit</code>, <code>vmap</code>, <code>grad</code>) on the CPU and MuJoCo Warp natively on the
+laptop GPU, measured honest throughput numbers (GPU ≈ 1.6–2.6× the 16-thread CPU at 2048 worlds on a 4 GB laptop GPU),
+described MuJoCo Playground's current and old versions, and listed what to study next.</li>
+</ul>
+
+<h2>Glossary</h2>
+<table>
+<tr><th>Term</th><th>Meaning</th></tr>
+<tr><td>MDP</td><td>Markov decision process: states, actions, transitions, rewards — the formal model behind RL.</td></tr>
+<tr><td>Observation / action space</td><td>The shape, type and bounds of observations and actions (Gymnasium <code>spaces.Box</code>).</td></tr>
+<tr><td>Episode, reset</td><td>One attempt from a (randomized) start state until termination or truncation.</td></tr>
+<tr><td>Termination / truncation</td><td>The episode ended because of the task (crash, goal) / because of a time limit.</td></tr>
+<tr><td>Frame skip (control decimation)</td><td>Physics steps per policy decision.</td></tr>
+<tr><td>Return, discount γ</td><td>Sum of rewards, with future rewards weighted by γ<sup>t</sup>.</td></tr>
+<tr><td>Policy, value function</td><td>Observation → action; estimate of future return from a state.</td></tr>
+<tr><td>Reward shaping</td><td>Designing a dense reward that guides learning towards the intended behaviour.</td></tr>
+<tr><td>Domain randomization</td><td>Randomizing model parameters (mass, friction, motor strength…) during training for robustness.</td></tr>
+<tr><td>Random baseline</td><td>The return of a random policy: the number a trained policy must beat.</td></tr>
+<tr><td>PPO</td><td>Proximal Policy Optimization: on-policy algorithm with clipped policy updates.</td></tr>
+<tr><td>Vectorized env</td><td>Several environment copies stepped together (<code>SubprocVecEnv</code>, GPU worlds).</td></tr>
+<tr><td><code>VecNormalize</code></td><td>Running normalization of observations/rewards; its statistics are part of the trained policy.</td></tr>
+<tr><td>Deterministic evaluation</td><td>Running the policy's mean action, without exploration noise.</td></tr>
+<tr><td>Residual action</td><td>An action defined relative to a nominal command (here: hover thrust).</td></tr>
+<tr><td>Sim-to-real gap</td><td>Differences between simulation and reality that make simulated policies fail on hardware.</td></tr>
+<tr><td>MJX, MuJoCo Warp, nworld</td><td>JAX and NVIDIA-Warp implementations of MuJoCo; the number of parallel simulated worlds.</td></tr>
+<tr><td><code>jit</code>, <code>vmap</code>, <code>grad</code></td><td>JAX's compile, batch and differentiate transformations.</td></tr>
+</table>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+
+<div class="question"><p><strong>Question #1</strong></p><p>What is wrong with this training loop, and what symptom
+would you expect?</p>
+<pre data-label="snippet"><code class="language-python">obs, info = env.reset(seed=0)
+for t in range(100_000):
+    action = policy(obs)
+    obs, reward, terminated, truncated, info = env.step(action)
+    buffer.add(obs, action, reward, done=terminated or truncated)
+    if terminated:
+        obs, info = env.reset()</code></pre>
+<details class="solution"><summary>Show Solution</summary><p>Two bugs. (1) Only <code>terminated</code> triggers a reset:
+when an episode is <em>truncated</em> the loop keeps stepping a finished episode (Gymnasium's <code>OrderEnforcing</code>/
+checker will complain, and the time limit stops meaning anything). Reset on <code>terminated or truncated</code>. (2) The
+buffer stores <code>done = terminated or truncated</code>, so the learning algorithm treats time-limit cut-offs as if
+there was no future reward, biasing value estimates. Store the two flags separately (it also stores the
+<em>next</em> observation where the previous one belongs, a third classic slip: keep <code>obs</code> before the step and
+<code>next_obs</code> after it).</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>For the X2 environment (timestep 0.01 s, frame skip 2,
+500 steps), what is the decision rate, the episode length in seconds, and the number of <code>mj_step</code> calls in
+1.2 million environment steps?</p>
+<details class="solution"><summary>Show Solution</summary><p>50 Hz, 10 s, and 2.4 million <code>mj_step</code> calls
+(24 000 s ≈ 6.7 hours of simulated flight, done in 10 minutes of wall time).</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>Your <code>reset()</code> writes a random quaternion into
+<code>data.qpos[3:7]</code> and returns <code>self._get_obs()</code>, which reads <code>data.xmat</code>. Training works,
+but noticeably worse than a classmate's identical code. What did you probably forget?</p>
+<details class="solution"><summary>Show Solution</summary><p><code>mujoco.mj_forward(model, data)</code> after writing
+<code>qpos</code>. Without it, <code>xmat</code> (and sensors) still describe the previous episode's last state, so the
+first observation of every episode is wrong.</p></details></div>
+
+<div class="question"><p><strong>Question #4</strong></p><p>Give three reasons the drone policy of lesson 13.4 would
+probably not fly a real X2 as well as it hovers in simulation, and one environment change for each.</p>
+<details class="solution"><summary>Show Solution</summary><p>Any three, e.g.: perfect state (add observation noise
+and estimator-like delays); instantaneous motors (model motor lag / filter the action); exact motor strength (randomize
+<code>actuator_gear</code>); no wind or pushes (randomize <code>opt.wind</code>, apply random <code>xfrc_applied</code>);
+a single target (randomize the target); jerky actions are free (penalize action changes).</p></details></div>
+
+<div class="question"><p><strong>Question #5</strong></p><p>When is it worth moving training to MuJoCo Warp or MJX on a
+GPU, and when is the CPU fine?</p>
+<details class="solution"><summary>Show Solution</summary><p>GPU simulation pays off when you need hundreds of millions
+of steps (locomotion, manipulation with many contacts, large randomization) <em>and</em> can run thousands of worlds with
+the policy on the GPU too. For small tasks such as hover (about a million steps), CPU training with a handful of
+processes finishes in minutes; on a 4 GB laptop GPU the measured speed-up was only about 2×.</p></details></div>
+
+<div class="question"><p><strong>Question #6</strong></p><p>Turn the cart-pole of <a href="13-01-rl-in-one-page.html">lesson
+13.1</a> into a proper <code>gymnasium.Env</code> (normalized 1-D action, 4 observations, termination when the pole
+tilts more than 0.2 rad or the cart leaves ±0.9 m, truncation after 500 steps), check it with <code>check_env</code> and
+train PPO on it for 30 000 steps. Use <code>mj_step</code>'s <code>nstep</code> argument for the frame skip.</p>
+<details class="solution"><summary>Show Solution</summary>
+<pre data-file="examples/ch13/cartpole_env.py"><code class="language-python">"""Chapter 13 quiz: the hand-written cart-pole of lesson 13.1 as a Gymnasium env, checked and trained."""
+import gymnasium as gym
+import mujoco
+import numpy as np
+import torch
+from gymnasium import spaces
+from gymnasium.utils.env_checker import check_env
+from stable_baselines3 import PPO
+from stable_baselines3.common.evaluation import evaluate_policy
+from stable_baselines3.common.monitor import Monitor
+
+XML = """
+&lt;mujoco&gt;
+  &lt;worldbody&gt;
+    &lt;body name="cart"&gt;
+      &lt;joint name="slide" type="slide" axis="1 0 0" range="-1 1"/&gt;
+      &lt;geom type="box" size="0.1 0.05 0.03" mass="1"/&gt;
+      &lt;body name="pole"&gt;
+        &lt;joint name="hinge" type="hinge" axis="0 1 0"/&gt;
+        &lt;geom type="capsule" fromto="0 0 0 0 0 0.6" size="0.02" mass="0.1"/&gt;
+      &lt;/body&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+  &lt;actuator&gt;
+    &lt;motor joint="slide" gear="10" ctrlrange="-1 1"/&gt;
+  &lt;/actuator&gt;
+&lt;/mujoco&gt;
+"""
+
+
+class CartPoleEnv(gym.Env):
+    def __init__(self, frame_skip=10, max_steps=500):
+        self.model = mujoco.MjModel.from_xml_string(XML)
+        self.data = mujoco.MjData(self.model)
+        self.frame_skip, self.max_steps = frame_skip, max_steps
+        self.action_space = spaces.Box(-1.0, 1.0, shape=(1,), dtype=np.float32)
+        self.observation_space = spaces.Box(-np.inf, np.inf, shape=(4,), dtype=np.float64)
+
+    def _get_obs(self):
+        return np.concatenate([self.data.qpos, self.data.qvel])
+
+    def reset(self, *, seed=None, options=None):
+        super().reset(seed=seed)
+        mujoco.mj_resetData(self.model, self.data)
+        self.data.qpos[:] = self.np_random.uniform(-0.05, 0.05, size=2)
+        mujoco.mj_forward(self.model, self.data)
+        self.steps = 0
+        return self._get_obs(), {}
+
+    def step(self, action):
+        self.data.ctrl[:] = np.clip(action, -1.0, 1.0)
+        mujoco.mj_step(self.model, self.data, nstep=self.frame_skip)
+        self.steps += 1
+        obs = self._get_obs()
+        terminated = bool(abs(obs[1]) &gt; 0.2 or abs(obs[0]) &gt; 0.9)
+        truncated = self.steps &gt;= self.max_steps
+        return obs, 1.0, terminated, truncated, {}
+
+
+if __name__ == "__main__":
+    torch.set_num_threads(2)
+    check_env(CartPoleEnv())                 # prints the same harmless warnings as in 13.3
+    print("check_env passed")
+    env = Monitor(CartPoleEnv())
+    model = PPO("MlpPolicy", env, seed=0, device="cpu")
+    print("before: mean return %.1f" % evaluate_policy(model, env, n_eval_episodes=10)[0])
+    model.learn(total_timesteps=30_000)
+    print("after 30k steps: mean return %.1f" % evaluate_policy(model, env, n_eval_episodes=10)[0])</code></pre>
+<pre class="output">check_env passed
+before: mean return 26.8
+after 30k steps: mean return 500.0</pre>
+<p>(Plus the same harmless checker warnings as in lesson 13.3, printed to stderr.) After 30 000 steps — about half a
+minute — PPO balances the pole for the full 500 steps. Compare its policy with the hand-written linear policy from lesson
+13.1, which also scored 500: for a problem this simple, RL rediscovers a classical controller.</p></details></div>
+
+<div class="question"><p><strong>Question #7</strong></p><p>The hover policy was trained with perfect observations.
+Write a Gymnasium <code>ObservationWrapper</code> that adds Gaussian noise to every observation, and measure how the
+trained residual policy (<code>runs/hover_residual</code>) copes with noise standard deviations of 0, 0.01, 0.03 and
+0.1, over 10 episodes each.</p>
+<details class="solution"><summary>Show Solution</summary>
+<pre data-file="examples/ch13/noise_robustness.py"><code class="language-python">"""Chapter 13 quiz: how robust is the trained hover policy to sensor noise it never saw in training?"""
+from pathlib import Path
+
+import gymnasium as gym
+import numpy as np
+from stable_baselines3 import PPO
+from stable_baselines3.common.vec_env import DummyVecEnv, VecNormalize
+
+from drone_hover_env import DroneHoverEnv
+
+RUN = Path(__file__).resolve().parent / "runs" / "hover_residual"
+
+
+class NoisyObservation(gym.ObservationWrapper):
+    """Add Gaussian noise with standard deviation `std` to every observation."""
+
+    def __init__(self, env, std):
+        super().__init__(env)
+        self.std = std
+
+    def observation(self, obs):
+        return obs + self.np_random.normal(0.0, self.std, size=obs.shape)
+
+
+model = PPO.load(RUN / "best_model", device="cpu")
+vecnorm = VecNormalize.load(str(RUN / "best_vecnormalize.pkl"),
+                            DummyVecEnv([lambda: DroneHoverEnv(action_mode="residual")]))
+vecnorm.training = False
+
+for std in (0.0, 0.01, 0.03, 0.1):
+    env = NoisyObservation(DroneHoverEnv(action_mode="residual"), std)
+    failures, errors = 0, []
+    for ep in range(10):
+        obs, _ = env.reset(seed=500 + ep)
+        while True:
+            action, _ = model.predict(vecnorm.normalize_obs(obs), deterministic=True)
+            obs, reward, terminated, truncated, info = env.step(action)
+            if terminated or truncated:
+                break
+        failures += terminated
+        errors.append(info["dist"])                  # true distance (info is noise-free)
+    print(f"noise std {std:4.2f}: failures {failures}/10, final distance "
+          f"median {np.median(errors):.3f} m, worst {np.max(errors):.3f} m")</code></pre>
+<pre class="output">noise std 0.00: failures 0/10, final distance median 0.006 m, worst 0.010 m
+noise std 0.01: failures 0/10, final distance median 0.007 m, worst 0.013 m
+noise std 0.03: failures 0/10, final distance median 0.011 m, worst 0.021 m
+noise std 0.10: failures 0/10, final distance median 0.040 m, worst 0.063 m</pre>
+<p>A wrapper only has to implement <code>observation(obs)</code>; it uses the wrapped environment's seeded
+<code>np_random</code>. The policy degrades gracefully: even with 0.1 noise on every component (10 cm on positions,
+0.1 rad/s on the gyro) it never crashes, but hovers several times less precisely. Training <em>with</em> noise would
+recover much of that precision. Note that the error is measured with the noise-free distance from <code>info</code>.</p></details></div>
+</div>
+
+<p>That's the bridge. In an RL course, every time a lecture says "the environment", picture
+<code>data.ctrl</code>, <code>mj_step</code> and <code>get_obs()</code> — and you'll know exactly what is going on.</p>
+
+</article>
+</body>
+</html>

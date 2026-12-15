@@ -1,0 +1,214 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="4.7">
+<article class="lesson">
+
+<p>A video is the best way to show a simulation to someone else — your supervisor, a teammate, your future self in a
+lab notebook — and the best way to look at a run that happened without you, such as an RL evaluation on a server.
+Recording one is simple once you know how to render a single image (lesson
+<a href="04-06-offscreen-renderer.html">4.6</a>): render many images at the right moments and hand them to a video
+encoder. The only real subtlety is <em>which</em> moments.</p>
+
+<h2>Physics rate vs video frame rate</h2>
+
+<p>Our demo scene steps at 500&nbsp;Hz (timestep 0.002&nbsp;s). A smooth video needs 30 (or 60) frames per second. If
+you rendered a frame on <em>every</em> step, four seconds of simulation would give 2000 frames; played at 30&nbsp;fps,
+that's a 67-second video — a 16.7× slow-motion film that took far longer to render than necessary.</p>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div><p>To make a real-time video, render a frame
+every <code>1 / fps</code> seconds of <strong>simulated</strong> time, not every step. With a 0.002&nbsp;s timestep and
+30&nbsp;fps that is one frame per 16–17 steps. It's the same "physics rate ≠ frame rate" idea as the real-time loop in
+lesson <a href="04-03-real-time.html">4.3</a>, except that here no wall clock is involved at all: the video encoder
+sets the playback speed.</p></div>
+
+<h2>Recording an MP4 with mediapy</h2>
+
+<pre data-file="examples/ch04/record_video.py"><code class="language-python">"""Record the ball rolling down the ramp as an MP4 (physics 500 Hz, video 30 fps)."""
+import shutil
+from pathlib import Path
+
+import imageio_ffmpeg
+import mediapy
+import mujoco
+
+HERE = Path(__file__).parent
+IMG_DIR = HERE.parents[1] / "site" / "img" / "ch04"
+
+DURATION = 4.0   # seconds of simulated time
+FPS = 30         # video frames per second
+
+model = mujoco.MjModel.from_xml_path(str(HERE / "demo_scene.xml"))
+data = mujoco.MjData(model)
+
+# mediapy calls an 'ffmpeg' program. If none is on PATH, use the copy that
+# ships with the imageio-ffmpeg package.
+if shutil.which("ffmpeg") is None:
+    mediapy.set_ffmpeg(imageio_ffmpeg.get_ffmpeg_exe())
+
+frames = []
+with mujoco.Renderer(model, height=360, width=640) as renderer:
+    while data.time &lt; DURATION:
+        mujoco.mj_step(model, data)
+        # Grab a frame only when the video is "due" for one.
+        if len(frames) &lt; data.time * FPS:
+            renderer.update_scene(data, camera="overview")
+            frames.append(renderer.render())
+
+print(f"{len(frames)} frames for {data.time:.2f} s of simulation "
+      f"({round(DURATION / model.opt.timestep)} physics steps)")
+
+mediapy.write_video(IMG_DIR / "ball_ramp.mp4", frames, fps=FPS)
+mediapy.write_image(IMG_DIR / "ball_ramp_poster.png", frames[45])   # frame at 1.5 s
+print("video size:", (IMG_DIR / "ball_ramp.mp4").stat().st_size // 1024, "KiB")</code></pre>
+<pre class="output">121 frames for 4.00 s of simulation (2000 physics steps)
+video size: 43 KiB</pre>
+
+<video controls src="../img/ch04/ball_ramp.mp4" poster="../img/ch04/ball_ramp_poster.png" width="640"></video>
+<p><em>The result: 4&nbsp;s at 30&nbsp;fps, 640 × 360, about 43&nbsp;KiB.</em></p>
+
+<p>The heart of it is one condition:</p>
+
+<pre data-label="snippet"><code class="language-python">if len(frames) &lt; data.time * FPS:</code></pre>
+
+<p>After <code>n</code> frames, the next one is "due" when simulated time reaches <code>n / FPS</code>. So whenever
+<code>data.time * FPS</code> has grown past the number of frames we have, we take a picture. This works for any
+timestep and any frame rate, even when <code>1/FPS</code> isn't a multiple of the timestep, and the video stays exactly in
+sync with simulated time. (The first frame is taken after the very first step, which is why 4&nbsp;s gives 121 frames
+rather than 120.)</p>
+
+<p>Then:</p>
+<ul>
+<li><code>frames</code> is a plain Python list of (360, 640, 3) uint8 arrays. Since <code>render()</code> returns a new
+array each time, no copying is needed.</li>
+<li><code>mediapy.write_video(path, frames, fps=FPS)</code> encodes them as H.264 MP4, the format every browser and
+phone plays. <code>fps</code> tells the player how fast to show them — get it wrong and the video plays too fast or
+too slow.</li>
+<li>Saving one frame as a PNG <em>poster</em> gives you a thumbnail for slides or for the HTML
+<code>&lt;video poster=...&gt;</code> attribute, as on this page.</li>
+<li>Images and videos are tiny: 121 frames compress to about 43&nbsp;KiB, because most of each frame doesn't
+change.</li>
+</ul>
+
+<div class="callout warning"><div class="callout-title">Warning</div><p>mediapy doesn't contain a video encoder. It
+runs the <code>ffmpeg</code> program, and looks for it on your <code>PATH</code>. Without it,
+<code>write_video</code> fails with <code>RuntimeError: Program 'ffmpeg' is not found; perhaps install ffmpeg using
+'apt install ffmpeg'.</code> The course venv already contains a copy of ffmpeg inside the <code>imageio-ffmpeg</code>
+package, so the script points mediapy at it with
+<code>mediapy.set_ffmpeg(imageio_ffmpeg.get_ffmpeg_exe())</code> whenever <code>shutil.which("ffmpeg")</code> finds
+nothing. I ran the script both with and without ffmpeg on <code>PATH</code>; both produce the same video. On Ubuntu you
+can also simply <code>sudo apt install ffmpeg</code>.</p></div>
+
+<div class="callout tip"><div class="callout-title">Tip</div><p>Video encoders want even dimensions for H.264: stick to
+sizes like 640 × 360, 640 × 480 or 1280 × 720. 16:9 sizes look best on screens and in slides; remember the offscreen
+buffer limit from lesson 4.6 when you go above 640 × 480.</p></div>
+
+<h2>The same with imageio, plus a GIF</h2>
+
+<p><code>imageio</code> is another popular library that can write videos (using the same bundled ffmpeg, so no
+<code>PATH</code> setup at all) and also animated GIFs:</p>
+
+<pre data-file="examples/ch04/record_video_imageio.py"><code class="language-python">"""Write an MP4 and a GIF with imageio (no ffmpeg on PATH needed)."""
+from pathlib import Path
+
+import imageio.v3 as iio
+import mujoco
+
+HERE = Path(__file__).parent
+OUT_DIR = HERE / "output"
+OUT_DIR.mkdir(exist_ok=True)
+GIF_PATH = OUT_DIR / "ball_ramp.gif"
+
+model = mujoco.MjModel.from_xml_path(str(HERE / "demo_scene.xml"))
+data = mujoco.MjData(model)
+
+FPS = 30
+frames = []
+with mujoco.Renderer(model, height=240, width=320) as renderer:
+    while data.time &lt; 3.0:
+        mujoco.mj_step(model, data)
+        if len(frames) &lt; data.time * FPS:
+            renderer.update_scene(data, camera="side")
+            frames.append(renderer.render())
+
+# MP4: imageio uses the ffmpeg binary bundled with the imageio-ffmpeg package.
+iio.imwrite(OUT_DIR / "ball_ramp_imageio.mp4", frames, fps=FPS)
+
+# GIF: every 2nd frame (15 fps); duration = milliseconds per frame, loop=0 repeats forever.
+iio.imwrite(GIF_PATH, frames[::2], duration=1000 / 15, loop=0)
+
+for path in [OUT_DIR / "ball_ramp_imageio.mp4", GIF_PATH]:
+    print(f"{path.name:&lt;22} {path.stat().st_size // 1024:5d} KiB")</code></pre>
+<pre class="output">ball_ramp_imageio.mp4     15 KiB
+ball_ramp.gif            432 KiB</pre>
+
+<p>Both files land in <code>examples/ch04/output/</code>. <code>imageio.v3.imwrite</code> picks the format from the file
+extension. For the GIF we keep every second frame (<code>frames[::2]</code>, 15&nbsp;fps), give each frame a
+<code>duration</code> in milliseconds, and <code>loop=0</code> to repeat forever.</p>
+
+<p>Now look at the sizes: the 3-second, 320 × 240 MP4 is about 15&nbsp;KiB; the GIF of the same clip, with
+<em>half</em> the frames, is about 430&nbsp;KiB — roughly 30 times bigger. GIF stores each frame almost as a full image
+with at most 256 colours, while H.264 stores mostly the differences between frames.</p>
+
+<div class="callout best-practice"><div class="callout-title">Best practice</div><p>Use MP4 by default. Use GIF only
+where video isn't allowed — some chat tools, GitHub README files, a few slide programs — and then keep it short, small
+(320 px wide or less) and at 10–15&nbsp;fps.</p></div>
+
+<h2>Recording while watching</h2>
+
+<p>You can record inside a passive-viewer loop too: create a <code>Renderer</code> before the loop and, in the loop,
+apply the same "frame due?" test. The viewer and the renderer are independent; each draws its own picture from the same
+<code>data</code>. Keep in mind that rendering costs time, so a real-time loop with a recorder may fall behind
+(lesson 4.3) — the video itself is still correct, because it's tied to simulated time.</p>
+
+<pre data-label="snippet"><code class="language-python">with mujoco.viewer.launch_passive(model, data) as viewer, \
+     mujoco.Renderer(model, 360, 640) as renderer:
+    while viewer.is_running() and data.time &lt; 10:
+        mujoco.mj_step(model, data)
+        if len(frames) &lt; data.time * FPS:
+            renderer.update_scene(data, camera="overview")
+            frames.append(renderer.render())
+        viewer.sync()</code></pre>
+
+<div class="callout warning"><div class="callout-title">Warning</div><p>Frames are held in memory until you write them:
+one 1280 × 720 frame is 1280 × 720 × 3 bytes ≈ 2.8&nbsp;MB, so a minute at 30&nbsp;fps is about 5&nbsp;GB. For long
+recordings, lower the resolution or write frames as you go with a streaming writer such as
+<code>mediapy.VideoWriter</code> (a context manager with an <code>add_image(frame)</code> method).</p></div>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div><p>For every controller you tune in chapter 11,
+record two synchronised videos: the FPV camera (what the drone "sees") and a chase or overview camera (what it does).
+<code>np.hstack</code> the two frames before appending and you get a side-by-side video like the Drone corner image in
+lesson <a href="04-05-viewer-camera-code.html">4.5</a> — great for spotting oscillations that are invisible in plots.
+When you start RL, recording one evaluation episode every N training iterations is the standard way to see what the
+policy is actually learning.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>Timestep 0.001&nbsp;s, you want a 60&nbsp;fps video of
+5&nbsp;s of simulation. Roughly how many frames, and how many physics steps between frames?</p>
+<details class="solution"><summary>Show Solution</summary><p>About 5 × 60 = 300 frames (give or take one, depending
+on rounding at the very start and end). There are 5000 steps, so one frame every 1000/60 ≈ 16.7 steps — the "frame
+due" test handles the fraction automatically.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>A friend's video of a 2-second drop test lasts
+33&nbsp;seconds. They used timestep 0.002 and <code>fps=30</code>. What did they most likely do?</p>
+<details class="solution"><summary>Show Solution</summary><p>They rendered a frame on every step: 2 / 0.002 = 1000
+frames, played at 30&nbsp;fps = 33&nbsp;s. They need the "frame due" test (or render every 17th step).</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>Why does the course's <code>record_video.py</code> call
+<code>mediapy.set_ffmpeg(...)</code>, while <code>record_video_imageio.py</code> doesn't?</p>
+<details class="solution"><summary>Show Solution</summary><p>mediapy looks for an <code>ffmpeg</code> program on the
+<code>PATH</code> and fails without it; we point it at the ffmpeg binary bundled with <code>imageio-ffmpeg</code>.
+imageio uses that bundled binary automatically.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

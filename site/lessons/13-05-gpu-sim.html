@@ -1,0 +1,401 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="13.5">
+<article class="lesson">
+
+<p>Your hover policy needed 1.2 million environment steps and 10 minutes. A quadruped locomotion policy typically needs
+hundreds of millions to billions of steps. At 2000 steps per second, a billion steps is almost six days. Yet
+<a href="12-03-why-walking-is-hard.html">lesson 12.3</a> cited a paper called "Learning to Walk in <em>Minutes</em>". The
+trick is to simulate thousands of robots at once on a GPU. This lesson shows you the three MuJoCo tools for that —
+<strong>MJX</strong>, <strong>MuJoCo Warp</strong> and <strong>MuJoCo Playground</strong> — runs the first two on this
+course's laptop, and then points you to what to learn next.</p>
+
+<h2>Why a GPU, and why thousands of environments?</h2>
+
+<p>A CPU has a handful of fast cores; <code>SubprocVecEnv</code> in <a href="13-04-sb3-ppo.html">lesson 13.4</a> used 8 of
+them. A GPU has thousands of slow cores that are good at doing <em>the same operation on lots of data</em>. One robot
+simulation can't use them well, but 4096 copies of the same robot, each in a slightly different state, can: every
+kernel (compute positions, detect contacts, solve constraints…) runs once for all copies in parallel. These copies are
+usually called <strong>worlds</strong> or a <strong>batch</strong>.</p>
+
+<p>For RL this changes the economics: PPO is happy with huge batches (lesson 13.4's 8192 steps per update becomes,
+for example, 4096 worlds × 24 steps — the setting used by legged_gym), and if the policy network also runs on the GPU, the data never leaves it. That combination —
+batched physics + batched policy, all on one GPU — is what made minutes-long locomotion training possible.</p>
+
+<table>
+<tr><th></th><th>MJX</th><th>MuJoCo Warp (MJWarp)</th><th>MuJoCo Playground</th></tr>
+<tr><td>What</td><td>MuJoCo re-implemented in JAX</td><td>MuJoCo re-implemented in NVIDIA Warp</td><td>A collection of GPU environments + training scripts</td></tr>
+<tr><td>Install</td><td><code>pip install mujoco-mjx</code></td><td><code>pip install mujoco-warp</code></td><td><code>playground</code> (see below)</td></tr>
+<tr><td>Hardware</td><td>CPU, GPU or TPU (via JAX)</td><td>NVIDIA GPUs (CPU for debugging)</td><td>NVIDIA GPU</td></tr>
+<tr><td>On Windows</td><td>CPU only; GPU needs Linux → WSL2</td><td>Runs natively on this laptop's RTX 3050 Ti</td><td>Documented for Linux; on Windows probably WSL2 (untested here)</td></tr>
+<tr><td>Strengths</td><td>Differentiable (<code>jax.grad</code>), <code>jit</code>/<code>vmap</code>, JAX ecosystem</td><td>Fast, broad feature coverage, many contacts; 32-bit floats</td><td>Ready-made tasks, sim-to-real recipes</td></tr>
+<tr><td>Docs</td><td><a href="https://mujoco.readthedocs.io/en/latest/mjx.html">mjx.html</a></td><td><a href="https://mujoco.readthedocs.io/en/latest/mjwarp/index.html">mjwarp</a></td><td><a href="https://reaf-sim.readthedocs.io/en/latest/playground/index.html">playground docs</a></td></tr>
+</table>
+
+<p>All three load the same <code>MjModel</code> you already have. The usual workflow is: build and debug a model with
+plain MuJoCo on the CPU (everything in this course), then move the heavy training to the GPU.</p>
+
+<h2>MJX: MuJoCo in JAX</h2>
+
+<p><a href="https://jax.readthedocs.io/">JAX</a> is a NumPy-like library from Google with three superpowers:
+<code>jax.jit</code> compiles a Python function into fast code; <code>jax.vmap</code> turns a function written for one
+input into one that processes a whole batch; <code>jax.grad</code> computes derivatives of a function automatically.
+MJX implements <code>mj_step</code> in JAX, so all three apply to physics.</p>
+
+<p>On Windows, JAX runs only on the CPU, so the example below runs on the CPU here. The identical code runs on an
+NVIDIA GPU under Linux, including Ubuntu inside WSL2 (install JAX with its CUDA extra there, following JAX's installation guide).</p>
+
+<pre data-file="examples/ch13/mjx_batch_drones.py"><code class="language-python">"""Lesson 13.5: MJX basics -- put_model/put_data, jit, vmap over a batch, and a gradient.
+
+Runs on the CPU here (JAX on Windows is CPU-only); the same code runs on a GPU under Linux/WSL2.
+"""
+import time
+from pathlib import Path
+
+import jax
+import jax.numpy as jnp
+import mujoco
+from mujoco import mjx
+
+X2 = Path(__file__).resolve().parents[2] / "third_party" / "mujoco_menagerie" / "skydio_x2" / "x2.xml"
+mj_model = mujoco.MjModel.from_xml_path(str(X2))         # drone only, no floor
+mj_data = mujoco.MjData(mj_model)
+mujoco.mj_resetDataKeyframe(mj_model, mj_data, 0)         # 'hover' keyframe: z = 0.3 m
+print("JAX devices:", jax.devices())
+
+model = mjx.put_model(mj_model)                           # copy the model into JAX arrays
+data = mjx.put_data(mj_model, mj_data)                    # copy the state into JAX arrays
+
+
+def fly(thrust, nsteps=50):
+    """Set all four motors to `thrust` newtons, simulate nsteps (0.5 s), return final height."""
+    d = data.replace(ctrl=jnp.full(4, thrust))
+    d = jax.lax.fori_loop(0, nsteps, lambda i, d: mjx.step(model, d), d)
+    return d.qpos[2]
+
+
+fly_jit = jax.jit(fly)                                    # compile one drone
+fly_batch = jax.jit(jax.vmap(fly))                        # compile a whole batch of drones
+
+t0 = time.perf_counter()
+print(f"one drone, 3.2496 N: z = {fly_jit(3.2496):.4f} m  "
+      f"(first call incl. compile: {time.perf_counter() - t0:.1f} s)")
+
+thrusts = jnp.linspace(3.0, 3.5, 1024)                   # 1024 drones, different thrusts
+z = fly_batch(thrusts).block_until_ready()                # first call compiles
+t0 = time.perf_counter()
+z = fly_batch(thrusts).block_until_ready()
+dt = time.perf_counter() - t0
+print(f"1024 drones x 50 steps in {dt:.3f} s -&gt; {1024 * 50 / dt:,.0f} steps/s on CPU")
+print("final heights for thrust 3.0 / 3.25 / 3.5 N:", [round(float(z[i]), 3) for i in (0, 511, 1023)])
+
+# MJX is differentiable: how much higher does the drone end up per extra newton of thrust?
+dz_dthrust = jax.grad(fly)(3.2496)
+print(f"d(height after 0.5 s) / d(thrust per motor) = {dz_dthrust:.4f} m/N")</code></pre>
+<pre class="output">JAX devices: [CpuDevice(id=0)]
+one drone, 3.2496 N: z = 0.3000 m  (first call incl. compile: 2.0 s)
+1024 drones x 50 steps in 0.243 s -&gt; 210,994 steps/s on CPU
+final heights for thrust 3.0 / 3.25 / 3.5 N: [0.204, 0.3, 0.396]
+d(height after 0.5 s) / d(thrust per motor) = 0.3849 m/N</pre>
+
+<p>Step by step:</p>
+<ul>
+<li><code>mjx.put_model</code> and <code>mjx.put_data</code> copy an <code>MjModel</code>/<code>MjData</code> into JAX
+arrays (on the GPU, if JAX has one). From now on you call <code>mjx.step(model, data)</code>, which <em>returns a new
+data</em> instead of modifying it: JAX arrays are immutable. That's also why the control is set with
+<code>data.replace(ctrl=...)</code> rather than <code>data.ctrl[:] = ...</code>.</li>
+<li><code>jax.lax.fori_loop</code> is a loop JAX can compile. A plain Python <code>for</code> would be unrolled into 50
+copies of the step during compilation — it works, but compiles slowly.</li>
+<li><code>jax.jit(fly)</code> compiles the function the first time it is called (2 s here) — every later call is fast.
+Always time the <em>second</em> call, and call <code>.block_until_ready()</code>, because JAX runs asynchronously.</li>
+<li><code>jax.vmap(fly)</code> makes a version of <code>fly</code> that takes an array of 1024 thrusts and simulates 1024
+drones at once. No loop over drones anywhere.</li>
+<li><code>jax.grad(fly)</code> differentiates the whole 50-step simulation with respect to the thrust. The answer,
+0.385 m per newton, matches physics: 4 extra newtons on 1.325 kg give 3.02 m/s², and after 50 steps of 0.01 s that is
+½·a·t·(t + dt) = 0.385 m with MuJoCo's semi-implicit Euler integration. Gradients like this are what make MJX
+interesting for system identification, trajectory optimization and gradient-based policy learning.</li>
+</ul>
+
+<p>Is 211 000 steps/s good? For a drone with no contacts on the CPU, not particularly: the plain C MuJoCo loop below
+does ~310 000 steps/s on one core. MJX's value appears on a GPU, which this Windows machine can't give JAX.</p>
+
+<div class="callout warning"><div class="callout-title">Warning</div><p>MJX's JAX implementation supports most but not
+all of MuJoCo, and contacts between some geometry types are slow or unsupported on GPU. That is why Menagerie ships
+<code>*_mjx.xml</code> variants such as <code>unitree_go2/scene_mjx.xml</code>, with sphere-only collision geometry, a
+pyramidal friction cone and fewer solver iterations (see <a href="12-01-unitree-go2.html">lesson 12.1</a>). Check the
+MJX docs' feature table before porting a model. Recent MJX versions can also use MuJoCo Warp as a backend
+(<code>mjx.put_model(m, impl="warp")</code>), combining JAX's API with Warp's coverage.</p></div>
+
+<h2>MuJoCo Warp on your GPU</h2>
+
+<p>MuJoCo Warp is written in <a href="https://github.com/NVIDIA/warp">NVIDIA Warp</a>, a Python framework that compiles
+Python functions into CUDA kernels. It was verified to run natively on Windows on this course's laptop (RTX 3050 Ti,
+4 GB). The API mirrors MuJoCo's: <code>mjw.put_model(m)</code>, <code>mjw.make_data(m, nworld=N, ...)</code>,
+<code>mjw.step(model, data)</code>.</p>
+
+<p>The benchmark below compares three ways to step many simulations: plain MuJoCo on one CPU core, MuJoCo's
+multithreaded <code>rollout</code> module on all 16 CPU threads, and MuJoCo Warp with 512–2048 worlds. It uses three
+models: the X2 drone (no contacts), the full Go2 (collapsing onto the floor from <code>home</code> with zero torque, so
+lots of contacts) and the Go2's MJX variant.</p>
+
+<pre data-file="examples/ch13/warp_throughput.py"><code class="language-python"># check_site: skip   (GPU benchmark; the first run compiles GPU kernels for minutes)
+"""Lesson 13.5: steps per second -- CPU MuJoCo (1 thread and all threads) vs MuJoCo Warp on the GPU.
+
+Models: the Skydio X2 drone (no contacts), and the Unitree Go2 quadruped (falling onto the floor
+from 'home' with zero torque, so it has plenty of contacts) in its normal and its GPU-friendly
+"_mjx" variant (sphere-only collisions).
+The first run compiles many GPU kernels (several minutes); later runs use Warp's kernel cache.
+Results depend heavily on the machine; the numbers in the lesson are from a laptop RTX 3050 Ti.
+"""
+import gc
+import os
+import time
+from pathlib import Path
+
+import mujoco
+import numpy as np
+import warp as wp
+
+wp.config.log_level = wp.LOG_WARNING   # before importing mujoco_warp: no line per GPU kernel loaded
+import mujoco_warp as mjw  # noqa: E402
+from mujoco import rollout  # noqa: E402
+
+MENAGERIE = Path(__file__).resolve().parents[2] / "third_party" / "mujoco_menagerie"
+MODELS = {"X2 drone": MENAGERIE / "skydio_x2" / "x2.xml",
+          "Go2 quadruped": MENAGERIE / "unitree_go2" / "scene.xml",
+          "Go2 quadruped, MJX variant": MENAGERIE / "unitree_go2" / "scene_mjx.xml"}
+NSTEP = 200
+
+
+def cpu_single(m):
+    d = mujoco.MjData(m)
+    mujoco.mj_resetDataKeyframe(m, d, 0)
+    t0 = time.perf_counter()
+    for _ in range(NSTEP * 10):
+        mujoco.mj_step(m, d)
+    return NSTEP * 10 / (time.perf_counter() - t0)
+
+
+def cpu_threads(m, nbatch=512):
+    nthread = os.cpu_count()
+    datas = [mujoco.MjData(m) for _ in range(nthread)]
+    mujoco.mj_resetDataKeyframe(m, datas[0], 0)
+    spec = mujoco.mjtState.mjSTATE_FULLPHYSICS
+    state0 = np.zeros(mujoco.mj_stateSize(m, spec))
+    mujoco.mj_getState(m, datas[0], state0, spec)
+    initial = np.tile(state0, (nbatch, 1))
+    ctrl = np.tile(datas[0].ctrl, (nbatch, NSTEP, 1))
+    with rollout.Rollout(nthread=nthread) as r:
+        r.rollout(m, datas, initial, ctrl)                 # warm-up
+        t0 = time.perf_counter()
+        r.rollout(m, datas, initial, ctrl)
+    return nbatch * NSTEP / (time.perf_counter() - t0), nthread
+
+
+def gpu_warp(m, nworld):
+    mw = mjw.put_model(m)
+    mw.opt.warn_overflow = 0                               # MJX variant: silence "iterations limit" spam
+    dw = mjw.make_data(m, nworld=nworld, nconmax=32, njmax=192)   # per-world buffer sizes
+    mjw.reset_data_keyframe(mw, dw, 0)
+    mjw.step(mw, dw)                                       # compile kernels (first call is slow)
+    with wp.ScopedCapture() as capture:                    # record one step as a CUDA graph
+        mjw.step(mw, dw)
+    wp.synchronize()
+    t0 = time.perf_counter()
+    for _ in range(NSTEP):
+        wp.capture_launch(capture.graph)
+    wp.synchronize()
+    return nworld * NSTEP / (time.perf_counter() - t0), dw
+
+
+print("GPU:", wp.get_device("cuda:0").name)
+for name, path in MODELS.items():
+    m = mujoco.MjModel.from_xml_path(str(path))
+    print(f"\n{name}: nv={m.nv}, timestep={m.opt.timestep}")
+    print(f"  CPU, 1 thread         : {cpu_single(m):12,.0f} steps/s")
+    sps, nthread = cpu_threads(m)
+    print(f"  CPU, {nthread} threads (rollout): {sps:12,.0f} steps/s")
+    for nworld in (512, 1024, 2048):                       # kept small: 4 GB GPU, shared 16 GB RAM
+        try:
+            sps, dw = gpu_warp(m, nworld)
+        except RuntimeError as err:                        # e.g. out of GPU memory
+            print(f"  GPU Warp, nworld={nworld:5d}: failed ({str(err)[:60]})")
+            break
+        z = dw.qpos.numpy()[:, 2]
+        print(f"  GPU Warp, nworld={nworld:5d}: {sps:12,.0f} steps/s   (base z of world 0: {z[0]:.3f})")
+        del dw
+        gc.collect()</code></pre>
+<pre class="output">GPU: NVIDIA GeForce RTX 3050 Ti Laptop GPU
+
+X2 drone: nv=6, timestep=0.01
+  CPU, 1 thread         :      312,666 steps/s
+  CPU, 16 threads (rollout):    2,237,547 steps/s
+  GPU Warp, nworld=  512:    1,310,381 steps/s   (base z of world 0: 0.300)
+  GPU Warp, nworld= 1024:    2,459,723 steps/s   (base z of world 0: 0.300)
+  GPU Warp, nworld= 2048:    4,212,280 steps/s   (base z of world 0: 0.300)
+
+Go2 quadruped: nv=18, timestep=0.002
+  CPU, 1 thread         :       30,345 steps/s
+  CPU, 16 threads (rollout):      257,913 steps/s
+  GPU Warp, nworld=  512:      270,016 steps/s   (base z of world 0: 0.099)
+  GPU Warp, nworld= 1024:      384,924 steps/s   (base z of world 0: 0.099)
+  GPU Warp, nworld= 2048:      413,574 steps/s   (base z of world 0: 0.099)
+
+Go2 quadruped, MJX variant: nv=18, timestep=0.002
+  CPU, 1 thread         :       72,155 steps/s
+  CPU, 16 threads (rollout):      461,003 steps/s
+  GPU Warp, nworld=  512:      847,603 steps/s   (base z of world 0: 0.249)
+  GPU Warp, nworld= 1024:    1,066,873 steps/s   (base z of world 0: 0.249)
+  GPU Warp, nworld= 2048:    1,198,212 steps/s   (base z of world 0: 0.249)</pre>
+
+<p>What the code does:</p>
+<ul>
+<li><code>make_data(m, nworld=N, nconmax=32, njmax=192)</code> allocates <em>all</em> memory up front: GPUs can't grow
+arrays during a kernel. <code>nconmax</code> is the maximum number of contacts per world and <code>njmax</code> the
+maximum number of constraint rows per world. Too small and contacts are dropped (MuJoCo Warp warns about overflow);
+too large and you run out of GPU memory.</li>
+<li><code>reset_data_keyframe</code> puts every world in keyframe 0. To give worlds different states you would write
+into <code>dw.qpos</code> (a Warp array of shape <code>(nworld, nq)</code>; <code>.numpy()</code> copies it to the
+CPU).</li>
+<li>The first <code>mjw.step</code> compiles the kernels. On the very first run this took <strong>several
+minutes</strong> on the laptop (the convex-collision kernels for the full Go2 alone took close to a minute each); Warp
+caches them on disk, and later runs of the whole script took about 16 s.</li>
+<li><code>wp.ScopedCapture</code> records one complete step as a <strong>CUDA graph</strong>, which is then replayed with
+<code>wp.capture_launch</code>. This removes the Python overhead of launching dozens of kernels per step.</li>
+<li><code>mjw.step</code> returns nothing: the arrays in <code>dw</code> are updated in place on the GPU.</li>
+</ul>
+
+<h3>Reading the numbers honestly</h3>
+
+<p>These were measured on a laptop with a 4 GB RTX 3050 Ti, on a PC that other programs were also using, with the
+number of worlds deliberately capped at 2048 to stay within the GPU's memory and well under 1.5 GB of system RAM
+(the script's peak working set was about 0.6 GB). Repeated runs varied by 10–30 %, mostly in the CPU numbers.</p>
+
+<table>
+<tr><th>Model</th><th>CPU, 16 threads</th><th>GPU, 2048 worlds</th><th>GPU / CPU</th></tr>
+<tr><td>X2 drone (no contacts)</td><td>2.24 M steps/s</td><td>4.21 M steps/s</td><td>≈ 1.9×</td></tr>
+<tr><td>Go2, full model</td><td>0.26 M steps/s</td><td>0.41 M steps/s</td><td>≈ 1.6×</td></tr>
+<tr><td>Go2, MJX variant</td><td>0.46 M steps/s</td><td>1.20 M steps/s</td><td>≈ 2.6×</td></tr>
+</table>
+
+<ul>
+<li><strong>The GPU needs many worlds.</strong> At 512 worlds it barely matches or loses to 16 CPU threads; throughput
+keeps growing with <code>nworld</code>. An earlier, uncapped run reached about 8 M steps/s for the drone at 8192
+worlds — but the same attempt with the full Go2 ran out of the 4 GB of GPU memory. A desktop or data-centre GPU with
+24–80 GB runs tens of thousands of worlds and is many times faster than this laptop GPU.</li>
+<li><strong>Contacts are expensive everywhere</strong>, and the model matters as much as the hardware: the GPU-friendly
+Go2 variant (spheres only, one solver iteration) is 3× faster on the GPU than the full model. The comparison is not
+quite fair — fewer solver iterations is also less accurate — which is the kind of trade-off GPU training makes.</li>
+<li><strong>This is physics only.</strong> In real training the policy network also has to run for every world every
+control step. The big wins come when physics, policy and learning all stay on the GPU, as in Playground — a
+Python loop that copies observations to the CPU every step would throw most of the gain away.</li>
+<li><strong>The CPU is not bad.</strong> MuJoCo 4.1's C engine on 16 threads is a serious competitor at this scale. For
+your drone-hover experiments, CPU training (lesson 13.4) is perfectly reasonable.</li>
+</ul>
+
+<div class="callout mj4"><div class="callout-title">MuJoCo 4 note</div><p>MuJoCo Warp requires <code>mujoco-core</code>
+≥ 4.0 and <code>warp-lang</code> ≥ 1.15; the course venv has mujoco-warp 4.1.0 and warp-lang 1.20.0. It computes in
+32-bit floats, has no named access (<code>data.joint("x")</code> doesn't exist — you index arrays), and gradients are
+far more limited than in MJX (an experimental differentiability API exists, but most functions don't support it yet). The <code>mujoco.rollout</code> module used for the CPU numbers is part of the regular
+<code>mujoco</code> package: it runs many open-loop rollouts on a thread pool from a single Python call.</p></div>
+
+<h2>MuJoCo Playground</h2>
+
+<p><a href="https://github.com/google-deepmind/mujoco_playground">MuJoCo Playground</a> (paper: Zakka et al., 2025,
+<a href="https://arxiv.org/abs/2502.08844">arXiv:2502.08844</a>) is DeepMind's collection of GPU-ready environments with
+training recipes and sim-to-real results. It changed substantially in late 2026, so be careful which version a
+tutorial uses:</p>
+
+<ul>
+<li><strong>Current (1.x, November 2026):</strong> the PyPI package is called <code>playground</code> (1.1.0, Python
+3.12–3.14). It is built on <code>reaf-sim</code> and MuJoCo Warp, trains with PyTorch (RSL-RL), and at the time of
+writing focuses on manipulation (e.g. <code>SO101PickCube</code>) and humanoid whole-body tracking
+(<code>G1WholeBodyTracking</code>). The documented install, for later reference (the author did not install it):
+<pre><code class="language-bash">uv pip install --default-index https://pypi.org/simple "playground&gt;=1.1"
+# quick start from the docs: train a policy with RSL-RL
+uvx --default-index https://pypi.org/simple --python 3.14 "playground[rl]&gt;=1.1" train rsl_rl --env=SO101PickCube --logdir=/tmp/rslrl_logs/so101_pick_cube</code></pre>
+The README adds extra index URLs for CUDA 12 builds of PyTorch and Warp on Linux — follow it on your Ubuntu machine.</li>
+<li><strong>The original JAX version (from the paper):</strong> the locomotion tasks — Unitree Go1 joystick, getup and
+handstand, Boston Dynamics Spot, Unitree G1/H1, Berkeley Humanoid and more — trained with MJX + Brax, now live in the
+repository's <code>rss2025/</code> folder and on PyPI as <code>playground==0.2.0</code>. Most blog posts and notebooks
+online use this version. There is no Go2 environment there; the Go1 is its closest relative.</li>
+</ul>
+
+<p>Docs: <a href="https://reaf-sim.readthedocs.io/en/latest/playground/index.html">reaf-sim.readthedocs.io/…/playground</a>.
+Treat it as the place to go <em>after</em> an RL course has taught you PPO — reading a Playground environment's
+<code>reset</code>/<code>step</code> will feel familiar after lesson 13.3.</p>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div><p>A drone is an ideal first GPU project: no
+contacts in flight, so it is cheap on the GPU (4.2 M steps/s for the X2 here, at only 2048 worlds). Porting
+<code>drone_hover_env.py</code> to MuJoCo Warp means replacing the per-env NumPy code with batched operations on
+<code>(nworld, …)</code> arrays — observations, rewards and resets for all drones at once — and keeping the policy on
+the GPU in PyTorch. That is a great project for the second half of an RL course.</p></div>
+
+<div class="callout ros2"><div class="callout-title">Looking ahead to ROS 2</div><p>Training happens on a big GPU;
+deployment doesn't. The trained policy is a tiny network that runs in well under a millisecond on a CPU, so the ROS 2
+node from lesson 13.4 doesn't care whether the policy was trained with SB3 on a laptop or with thousands of GPU worlds.
+What matters is that the observation and action conventions match exactly.</p></div>
+
+<div class="callout tip"><div class="callout-title">Going deeper</div>
+<p>This lesson shows you how to <em>run</em> GPU simulation. <a href="16-01-how-gpu-sim-works.html">Chapter 16</a>
+goes further: what actually changes inside an <code>_mjx</code> model, what MJX and MuJoCo Warp can and cannot
+simulate, how to make your own models GPU-friendly, how to write and verify batched scripts yourself, and a project
+flying 4,096 randomized drones on your GPU.</p></div>
+
+<h2>What to learn next</h2>
+
+<p>You now know the simulator side of RL better than most RL students. Here is how to pair an RL course
+with what you learned here:</p>
+
+<table>
+<tr><th>Resource</th><th>Use it for</th></tr>
+<tr><td>OpenAI <a href="https://spinningup.openai.com">Spinning Up in Deep RL</a></td><td>The clearest short introduction
+to the key ideas and algorithms (policy gradients, PPO, SAC, …), with a reading list of papers.</td></tr>
+<tr><td>Sutton &amp; Barto, <a href="http://incompleteideas.net/book/the-book-2nd.html"><em>Reinforcement Learning: An
+Introduction</em></a> (2nd ed., free online)</td><td>The textbook: MDPs, value functions, temporal-difference learning,
+policy gradients. Chapters 3, 6 and 13 connect directly to this chapter.</td></tr>
+<tr><td>Hugging Face <a href="https://huggingface.co/learn/deep-rl-course/unit0/introduction">Deep RL Course</a></td><td>A free, hands-on course with notebooks, if you want a second angle.</td></tr>
+<tr><td><a href="https://github.com/vwxyzjn/cleanrl">CleanRL</a> (<a href="https://docs.cleanrl.dev">docs</a>)</td><td>Single-file implementations of PPO, SAC, TD3, DQN… Read <code>ppo_continuous_action.py</code> next to your course's PPO lecture: every line is visible.</td></tr>
+<tr><td><a href="https://stable-baselines3.readthedocs.io/en/master/">Stable-Baselines3</a> + <a href="https://github.com/DLR-RM/rl-baselines3-zoo">RL Baselines3 Zoo</a></td><td>Reliable implementations to use, and tuned hyperparameters for the Gymnasium MuJoCo envs.</td></tr>
+<tr><td><a href="https://github.com/leggedrobotics/rsl_rl">rsl_rl</a></td><td>The GPU-oriented PPO used by legged_gym, Isaac Lab and Playground.</td></tr>
+</table>
+
+<p>A suggested exercise plan while you take the course: (1) re-implement PPO yourself (CleanRL style) and train it on
+InvertedPendulum-v5, then on your <code>DroneHoverEnv</code>, and compare with SB3's numbers from lesson 13.4;
+(2) try SAC from SB3 on the drone and compare sample efficiency; (3) make the hover task harder with the sim-to-real
+list from lesson 13.4; (4) once comfortable, try a GPU pipeline on Ubuntu.</p>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>Why does <code>mjx.step</code> return a new data object
+instead of changing <code>data</code> in place, and how do you set the control?</p>
+<details class="solution"><summary>Show Solution</summary><p>JAX arrays are immutable, which is what lets JAX
+compile, batch and differentiate functions safely. So every MJX function returns new data, and you set fields with
+<code>data = data.replace(ctrl=new_ctrl)</code>.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>On this laptop, the GPU with 512 worlds was slower than
+16 CPU threads for the drone. Give two reasons why GPU training can still be much faster in practice.</p>
+<details class="solution"><summary>Show Solution</summary><p>(1) GPU throughput grows with the number of worlds:
+2048 worlds were already 1.9× faster than the CPU, and larger GPUs run tens of thousands of worlds. (2) In a full GPU
+pipeline the policy network and the learning update also run on the GPU next to the physics, with no copies to the
+CPU, while a CPU pipeline must also do the network work on the same cores.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>What do <code>nconmax</code> and <code>njmax</code> in
+<code>mjw.make_data</code> control, and what happens if they are too small or too large?</p>
+<details class="solution"><summary>Show Solution</summary><p>They size the preallocated contact and constraint
+buffers per world (GPU memory can't grow during a step). Too small: contacts/constraints overflow and are dropped
+(with a warning), so the physics is wrong. Too large: memory is wasted and big batches no longer fit in GPU
+memory.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

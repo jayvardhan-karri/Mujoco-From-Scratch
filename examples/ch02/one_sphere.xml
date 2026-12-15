@@ -1,0 +1,5 @@
+<mujoco model="one sphere">
+  <worldbody>
+    <geom type="sphere" size="0.1" pos="0 0 0.5"/>
+  </worldbody>
+</mujoco>

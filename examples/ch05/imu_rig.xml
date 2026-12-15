@@ -1,0 +1,25 @@
+<mujoco model="imu_rig">
+  <!-- A drone-sized box on a pitch gimbal: a test stand for an IMU. -->
+  <option timestep="0.002"/>
+  <worldbody>
+    <light pos="0 -1 2" dir="0 0.5 -1"/>
+    <geom type="plane" size="1 1 0.1" rgba="0.85 0.85 0.85 1"/>
+    <geom type="cylinder" fromto="0 0.25 0 0 0.25 0.5" size="0.015" rgba="0.5 0.5 0.5 1" contype="0" conaffinity="0"/>
+    <body name="frame" pos="0 0 0.5">
+      <joint name="pitch" type="hinge" axis="0 1 0" damping="0.05"/>
+      <geom type="box" size="0.15 0.15 0.02" mass="0.8" rgba="0.2 0.5 0.9 1"/>
+      <geom type="cylinder" fromto="0 0 0 0 0.25 0" size="0.01" rgba="0.5 0.5 0.5 1" mass="0.01"/>
+      <!-- the IMU sits 6 cm above the pivot, like a flight controller on a stack -->
+      <site name="imu" pos="0 0 0.06" size="0.015" rgba="1 0.3 0.3 1"/>
+      <geom type="box" pos="0 0 0.05" size="0.03 0.03 0.01" mass="0.05" rgba="0.1 0.1 0.1 1"/>
+    </body>
+  </worldbody>
+  <actuator>
+    <position name="gimbal" joint="pitch" kp="20" dampratio="1"/>
+  </actuator>
+  <sensor>
+    <gyro          name="gyro"  site="imu" noise="0.05"/>
+    <accelerometer name="accel" site="imu" noise="0.5"/>
+    <framequat     name="quat"  objtype="site" objname="imu"/>
+  </sensor>
+</mujoco>

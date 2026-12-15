@@ -1,0 +1,360 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="15.4">
+<article class="lesson">
+
+<p>Some of the best MuJoCo learning material — classic RL papers' code, university course notebooks, blog posts —
+predates the official Python bindings. It uses <code>mujoco_py</code>, OpenAI <code>gym</code>, DeepMind's
+<code>dm_control</code>, or MJCF written for MuJoCo 2.x. You do not need to run that code as-is; you need to
+<em>read</em> it and translate it. This lesson gives you the dictionaries for each, and a quick way to tell which era a
+repository comes from.</p>
+
+<h2>mujoco-py → <code>import mujoco</code></h2>
+<p>mujoco-py (OpenAI) wrapped MuJoCo up to 2.1 and is deprecated. Its central object was <code>MjSim</code>, which
+bundled the model, the data and the stepping. The official bindings separate them: <code>MjModel</code> (constant) and
+<code>MjData</code> (state), with free functions that take both (lesson <a href="03-01-mjmodel-mjdata.html">3.1</a>).</p>
+<table>
+<tr><th>mujoco-py (old)</th><th>official bindings (now)</th></tr>
+<tr><td><code>import mujoco_py</code></td><td><code>import mujoco</code></td></tr>
+<tr><td><code>model = mujoco_py.load_model_from_path(p)</code></td><td><code>model = mujoco.MjModel.from_xml_path(p)</code></td></tr>
+<tr><td><code>model = mujoco_py.load_model_from_xml(s)</code></td><td><code>model = mujoco.MjModel.from_xml_string(s)</code></td></tr>
+<tr><td><code>sim = mujoco_py.MjSim(model)</code></td><td><code>data = mujoco.MjData(model)</code></td></tr>
+<tr><td><code>sim.step()</code></td><td><code>mujoco.mj_step(model, data)</code></td></tr>
+<tr><td><code>sim.forward()</code></td><td><code>mujoco.mj_forward(model, data)</code></td></tr>
+<tr><td><code>sim.reset()</code></td><td><code>mujoco.mj_resetData(model, data)</code></td></tr>
+<tr><td><code>sim.data.qpos</code>, <code>sim.data.ctrl</code>, <code>sim.data.sensordata</code></td><td><code>data.qpos</code>, <code>data.ctrl</code>, <code>data.sensordata</code></td></tr>
+<tr><td><code>sim.data.get_body_xpos("b")</code></td><td><code>data.body("b").xpos</code></td></tr>
+<tr><td><code>sim.data.get_joint_qpos("j")</code></td><td><code>data.joint("j").qpos</code></td></tr>
+<tr><td><code>sim.data.get_site_xpos("s")</code></td><td><code>data.site("s").xpos</code></td></tr>
+<tr><td><code>sim.model.body_name2id("b")</code></td><td><code>model.body("b").id</code> or <code>mujoco.mj_name2id(...)</code></td></tr>
+<tr><td><code>state = sim.get_state()</code> / <code>sim.set_state(state)</code></td><td><code>mujoco.mj_getState</code> / <code>mj_setState</code> (or copy <code>qpos</code>, <code>qvel</code>, <code>time</code>)</td></tr>
+<tr><td><code>viewer = mujoco_py.MjViewer(sim); viewer.render()</code></td><td><code>mujoco.viewer.launch_passive(model, data)</code> + <code>viewer.sync()</code></td></tr>
+<tr><td><code>sim.render(width, height, camera_name="c")</code></td><td><code>mujoco.Renderer(model, height, width)</code>, <code>update_scene(data, camera="c")</code>, <code>render()</code></td></tr>
+<tr><td><code>mujoco_py.functions.mj_xxx(...)</code></td><td><code>mujoco.mj_xxx(...)</code></td></tr>
+</table>
+<p>Here is a typical mujoco-py script translated line by line; the old line is in the comment on the right:</p>
+<pre data-file="examples/ch15/mujoco_py_ported.py"><code class="language-python">"""A typical mujoco-py script (MuJoCo 2.0 era), ported line by line to `import mujoco`."""
+import mujoco
+import numpy as np
+
+try:
+    import mujoco_py  # noqa: F401  -- the old OpenAI bindings
+except ModuleNotFoundError as e:
+    print("import mujoco_py -&gt;", e)
+
+XML = """
+&lt;mujoco&gt;
+  &lt;worldbody&gt;
+    &lt;body name="box" pos="0 0 .5"&gt;
+      &lt;joint name="slide" type="slide" axis="1 0 0"/&gt;
+      &lt;geom type="box" size=".1 .1 .1" mass="1"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+  &lt;actuator&gt;&lt;motor name="push" joint="slide"/&gt;&lt;/actuator&gt;
+&lt;/mujoco&gt;
+"""
+
+model = mujoco.MjModel.from_xml_string(XML)     # mujoco_py.load_model_from_xml(XML)
+data = mujoco.MjData(model)                      # sim = mujoco_py.MjSim(model)
+
+data.ctrl[:] = 0.5                               # sim.data.ctrl[:] = 0.5
+for _ in range(1000):
+    mujoco.mj_step(model, data)                  # sim.step()
+print("qpos:", np.round(data.qpos, 4), " box x:", round(data.body("box").xpos[0], 4))
+#                                                  sim.data.get_body_xpos("box")
+
+spec = mujoco.mjtState.mjSTATE_FULLPHYSICS       # state = sim.get_state()
+state = np.empty(mujoco.mj_stateSize(model, spec))
+mujoco.mj_getState(model, data, state, spec)
+
+mujoco.mj_resetData(model, data)                 # sim.reset()
+print("after reset, t =", data.time)
+
+mujoco.mj_setState(model, data, state, spec)     # sim.set_state(state)
+mujoco.mj_forward(model, data)                   # sim.forward()
+print("restored, t =", round(data.time, 3), " qpos:", np.round(data.qpos, 4))</code></pre>
+<pre class="output">import mujoco_py -&gt; No module named 'mujoco_py'
+qpos: [1.001]  box x: 0.999
+after reset, t = 0.0
+restored, t = 2.0  qpos: [1.001]</pre>
+<p>The first line shows that mujoco-py is simply not installed (and it would not work with MuJoCo 4 anyway). The rest
+behaves like the old script. Look closely at the printed values: <code>qpos</code> is 1.001 but the box's
+<code>xpos</code> is 0.999. That is not a porting bug — <code>mj_step</code> computes positions like <code>xpos</code>
+<em>before</em> integrating, so after a step they lag <code>qpos</code> by one step. Call <code>mj_forward</code> if you need
+them in sync (lesson <a href="03-06-forward-reset.html">3.6</a>). mujoco-py behaved the same way, so old code that reads
+<code>get_body_xpos</code> right after <code>sim.step()</code> carries the same one-step lag.</p>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p>Two translation traps: <code>mujoco.Renderer</code> takes <strong>height before width</strong>, the opposite of
+<code>sim.render(width, height)</code>. And old code often flips rendered images with <code>[::-1]</code> because
+mujoco-py returned them upside down; <code>mujoco.Renderer</code> returns them the right way up, so drop the flip.</p></div>
+
+<h2>dm_control</h2>
+<p><a href="https://github.com/google-deepmind/dm_control">dm_control</a> is DeepMind's library on top of MuJoCo, and it
+is <em>not</em> dead: its current PyPI release (1.0.53 at the time of writing) requires <code>mujoco &gt;= 4.1.0</code>. It has
+three parts you will meet in papers and code:</p>
+<ul>
+<li><strong><code>suite</code></strong>: the DeepMind Control Suite, a benchmark of tasks (cartpole, walker, cheetah,
+humanoid...) used in many RL papers. Its environments follow the <code>dm_env</code> interface rather than Gymnasium's.</li>
+<li><strong><code>mjcf</code></strong>: a Python object model for building and combining MJCF (attach a gripper to an arm,
+etc.). Before <code>MjSpec</code> existed (3.2), this was the way to build models in code; today MjSpec (chapter
+<a href="07-01-why-mjspec.html">7</a>) covers most of it in MuJoCo itself.</li>
+<li><strong><code>composer</code></strong> and <code>locomotion</code>: frameworks for composing complex tasks from
+reusable entities.</li>
+</ul>
+<p>dm_control is not installed in this course's venv, so the following is a <em>reading guide</em>, not an executed
+example. A typical snippet:</p>
+<pre><code class="language-python">from dm_control import suite
+env = suite.load(domain_name="cartpole", task_name="swingup")
+time_step = env.reset()                     # a TimeStep: step_type, reward, discount, observation
+time_step = env.step(action)
+physics = env.physics
+physics.named.data.qpos["slider"]           # named indexing, like data.joint("slider").qpos
+physics.model.ptr, physics.data.ptr         # the underlying mujoco.MjModel / mujoco.MjData</code></pre>
+<p>The mapping to this course: <code>physics.named.data.X["name"]</code> ≈ <code>data.joint/body/...("name").X</code>;
+<code>physics.step()</code> ≈ <code>mj_step</code> (with optional sub-steps); <code>physics.render(height, width,
+camera_id=...)</code> ≈ <code>mujoco.Renderer</code>; <code>.ptr</code> hands you the raw objects, so any function from this
+course can be called on a dm_control simulation.</p>
+
+<h2>gym (old) → Gymnasium</h2>
+<p>OpenAI's <code>gym</code> was succeeded by the Farama Foundation's <strong>Gymnasium</strong> (chapter
+<a href="13-02-gymnasium-envs.html">13</a>). Besides the import, the API changed in two places that break old training
+loops:</p>
+<pre data-file="examples/ch15/gym_vs_gymnasium.py"><code class="language-python">"""Old gym (&lt;=0.25) vs Gymnasium: the reset/step signatures you will see in old tutorials."""
+import gymnasium as gym
+
+env = gym.make("InvertedPendulum-v5")
+obs, info = env.reset(seed=0)                    # old gym: obs = env.reset()
+print("reset -&gt;", type(obs).__name__, obs.shape, "+ info dict")
+
+action = env.action_space.sample()
+result = env.step(action)                        # old gym: obs, reward, done, info
+print("step returns", len(result), "values: obs, reward, terminated, truncated, info")
+obs, reward, terminated, truncated, info = result
+done = terminated or truncated                   # what old code called 'done'
+print("reward =", reward, " done =", done)
+env.close()</code></pre>
+<pre class="output">reset -&gt; ndarray (4,) + info dict
+step returns 5 values: obs, reward, terminated, truncated, info
+reward = 1  done = False</pre>
+<ul>
+<li><code>reset()</code> returns <code>(obs, info)</code> and takes <code>seed=</code> (old: just <code>obs</code>, seeding via
+<code>env.seed()</code>).</li>
+<li><code>step()</code> returns five values: <code>terminated</code> (the task ended — fell over, reached the goal) and
+<code>truncated</code> (time limit) replace the single <code>done</code>. Treating a time-limit truncation as a real
+termination is a classic RL bug, which is why they were split.</li>
+<li>Environment versions: the MuJoCo environments' <code>-v2</code>/<code>-v3</code> versions were built on mujoco-py;
+<code>-v4</code> and the current <code>-v5</code> use the official bindings. If old code says
+<code>gym.make("Hopper-v3")</code>, use <code>gymnasium.make("Hopper-v5")</code> and expect slightly different numbers.</li>
+</ul>
+
+<h2>MuJoCo 2.x XML</h2>
+<p>Most 2.x-era XML (for example the models shipped with old gym) still loads. The differences you will notice:</p>
+<pre data-file="examples/ch15/old_2x_xml.py"><code class="language-python">"""MuJoCo 2.x-era XML (as in old gym/dm_control models) under MuJoCo 4.1."""
+import mujoco
+
+GYM_STYLE = """
+&lt;mujoco model="old_style"&gt;
+  &lt;compiler angle="degree" coordinate="local" inertiafromgeom="true"/&gt;
+  &lt;option integrator="RK4" timestep="0.01"/&gt;
+  &lt;default&gt;
+    &lt;joint limited="true" armature="1" damping="1"/&gt;
+    &lt;motor ctrllimited="true" ctrlrange="-1 1"/&gt;
+  &lt;/default&gt;
+  &lt;worldbody&gt;
+    &lt;body name="torso" pos="0 0 .5"&gt;
+      &lt;joint name="root" type="free" limited="false"/&gt;
+      &lt;geom type="sphere" size=".1"/&gt;
+      &lt;body name="leg"&gt;
+        &lt;joint name="hip" type="hinge" range="-30 30"/&gt;
+        &lt;geom type="capsule" fromto="0 0 0 .2 0 0" size=".04"/&gt;
+      &lt;/body&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+  &lt;actuator&gt;&lt;motor joint="hip" gear="150"/&gt;&lt;/actuator&gt;
+&lt;/mujoco&gt;
+"""
+model = mujoco.MjModel.from_xml_string(GYM_STYLE)
+print(f"gym-style model loads: nq={model.nq}, hip range (rad) = {model.jnt_range[1].round(3)}")
+
+for label, xml in [
+    ("coordinate='global'", "&lt;mujoco&gt;&lt;compiler coordinate='global'/&gt;&lt;worldbody/&gt;&lt;/mujoco&gt;"),
+    ("option collision='all'", "&lt;mujoco&gt;&lt;option collision='all'/&gt;&lt;worldbody/&gt;&lt;/mujoco&gt;"),
+]:
+    try:
+        mujoco.MjModel.from_xml_string(xml)
+    except ValueError as e:
+        print(f"{label:24s} -&gt; {str(e).splitlines()[0]}")</code></pre>
+<pre class="output">gym-style model loads: nq=8, hip range (rad) = [-0.524  0.524]
+coordinate='global'      -&gt; XML Error: global coordinates no longer supported. To convert existing models, load and save them in MuJoCo 2.3.3 or older
+option collision='all'   -&gt; XML Error: Schema violation: unrecognized attribute: 'collision'</pre>
+<ul>
+<li><strong><code>limited="true"</code></strong> everywhere: before 3.0, a joint <code>range</code> did nothing unless you also
+wrote <code>limited="true"</code>. Since 3.0, <code>autolimits</code> defaults to true and a <code>range</code> alone implies
+the limit. The old spelling still works; you can drop it in new code.</li>
+<li><strong><code>&lt;joint type="free"/&gt;</code></strong> is the same as <code>&lt;freejoint/&gt;</code>; both are fine.</li>
+<li><strong><code>&lt;compiler coordinate="local"/&gt;</code></strong> is accepted (it is the only option);
+<code>coordinate="global"</code> is rejected with a message that tells you to convert the model with MuJoCo 2.3.3 or
+older.</li>
+<li><strong>Removed options</strong> such as <code>&lt;option collision=...&gt;</code> give "Schema violation"; delete them
+and check the XML reference for the modern equivalent.</li>
+<li><strong>Angles</strong>: <code>&lt;compiler angle="degree"/&gt;</code> was and is the default for XML (lesson
+<a href="02-10-option-compiler.html">2.10</a>), but many old models set <code>angle="radian"</code> — always check before
+copying numbers between models.</li>
+</ul>
+
+<h2>Which version does this repository target?</h2>
+<p>Look for evidence, from strongest to weakest:</p>
+<ol>
+<li><strong>Pinned dependencies</strong> in <code>requirements.txt</code>, <code>pyproject.toml</code>,
+<code>setup.py</code>, <code>environment.yml</code> (<code>mujoco==3.1.6</code>, <code>mujoco-py&lt;2.2</code>, <code>gym==0.21</code>).</li>
+<li><strong>Imports and APIs</strong>: <code>mujoco_py</code> → ≤ 2.1; <code>import mujoco</code> → ≥ 2.1.2;
+<code>MjSpec</code> → ≥ 3.2; <code>data.qM</code> → &lt; 3.11; <code>mujoco_warp</code> → ≥ 3.5;
+<code>mujoco-core</code> → ≥ 4.0.</li>
+<li><strong>XML</strong>: <code>composite</code> → &lt; 4.0; <code>orthographic=</code> → &lt; 3.5; <code>mjkey.txt</code> in the
+README → Roboti era.</li>
+<li><strong>Dates</strong>: the last commit date and the release timeline of lesson
+<a href="15-01-version-history.html">15.1</a>.</li>
+</ol>
+<p>This little tool automates the first three checks with regular expressions:</p>
+<pre data-file="examples/ch15/detect_mujoco_era.py"><code class="language-python">"""Guess which MuJoCo era a repository was written for, from tell-tale strings.
+
+Usage:  python detect_mujoco_era.py PATH_TO_REPO
+Without an argument it scans two tiny demo 'repos' written to a temp folder.
+"""
+import re
+import sys
+import tempfile
+from pathlib import Path
+
+CLUES = [  # (regex, era, meaning)
+    (r"import mujoco_py|from mujoco_py|mujoco-py|mujoco_py", "&lt;=2.1 (mujoco-py)", "OpenAI mujoco-py bindings"),
+    (r"mjkey\.txt|\.mujoco/mujoco2\d\d", "&lt;=2.1 (mujoco-py)", "license key / ~/.mujoco install"),
+    (r"import gym\b|gym==|gym\[mujoco\]", "old gym", "pre-Gymnasium RL API"),
+    (r"from dm_control|dm_control", "dm_control", "DeepMind's control suite / mjcf library"),
+    (r"\bimport mujoco\b", "&gt;=2.1.2 (official bindings)", "official Python bindings"),
+    (r"mujoco==2\.|mujoco&gt;=2\.|mujoco&lt;3", "2.x", "pinned to MuJoCo 2"),
+    (r"mujoco==3\.|mujoco&gt;=3\.|mujoco&lt;4", "3.x", "pinned to MuJoCo 3"),
+    (r"&lt;composite\b", "&lt;4.0", "composite element (removed in 4.0)"),
+    (r"orthographic=", "&lt;3.5", "camera orthographic attribute (renamed in 3.5)"),
+    (r"\.qM\b", "&lt;3.11", "data.qM (removed in 3.11)"),
+    (r"MjSpec|mjspec", "&gt;=3.2", "MjSpec model editing"),
+    (r"mujoco_warp|mujoco-warp", "&gt;=3.5", "MuJoCo Warp"),
+    (r"mujoco-core|mujoco_studio|mujoco-studio", "&gt;=4.0", "MuJoCo 4 packaging"),
+]
+SUFFIXES = {".py", ".txt", ".toml", ".cfg", ".xml", ".md", ".ipynb", ".yaml", ".yml"}
+
+
+def scan(repo):
+    found = {}
+    for path in Path(repo).rglob("*"):
+        if path.is_file() and path.suffix in SUFFIXES:
+            text = path.read_text(errors="ignore")
+            for pattern, era, meaning in CLUES:
+                if re.search(pattern, text):
+                    found.setdefault((era, meaning), set()).add(path.name)
+    return found
+
+
+def report(repo):
+    print(f"== {Path(repo).name}")
+    for (era, meaning), files in sorted(scan(repo).items()):
+        print(f"  {era:28s} {meaning:42s} ({', '.join(sorted(files))})")
+
+
+if len(sys.argv) &gt; 1:
+    report(sys.argv[1])
+else:
+    demo = {
+        "old_repo/requirements.txt": "mujoco-py&lt;2.2,&gt;=2.1\ngym==0.21.0\n",
+        "old_repo/train.py": "import gym\nimport mujoco_py\nsim = mujoco_py.MjSim(model)\n",
+        "new_repo/pyproject.toml": 'dependencies = ["mujoco&gt;=3.3", "gymnasium[mujoco]"]\n',
+        "new_repo/env.py": "import mujoco\nspec = mujoco.MjSpec.from_file('robot.xml')\n",
+        "new_repo/robot.xml": "&lt;camera orthographic='true'/&gt;\n",
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        for name, text in demo.items():
+            (Path(tmp) / name).parent.mkdir(parents=True, exist_ok=True)
+            (Path(tmp) / name).write_text(text)
+        for repo in ["old_repo", "new_repo"]:
+            report(Path(tmp) / repo)</code></pre>
+<pre class="output">== old_repo
+  &lt;=2.1 (mujoco-py)            OpenAI mujoco-py bindings                  (requirements.txt, train.py)
+  old gym                      pre-Gymnasium RL API                       (requirements.txt, train.py)
+== new_repo
+  3.x                          pinned to MuJoCo 3                         (pyproject.toml)
+  &lt;3.5                         camera orthographic attribute (renamed in 3.5) (robot.xml)
+  &gt;=2.1.2 (official bindings)  official Python bindings                   (env.py)
+  &gt;=3.2                        MjSpec model editing                       (env.py)</pre>
+<p>Run it on a real clone with <code>python detect_mujoco_era.py path\to\repo</code>. Then choose: <strong>port</strong>
+to 4.1 with the checklist of lesson <a href="15-03-porting.html">15.3</a> (best for code you will keep), or
+<strong>reproduce</strong> first in a separate venv with the old pinned version (best for checking a paper's results),
+then port.</p>
+
+<div class="callout tip"><div class="callout-title">Tip</div>
+<p>When you reproduce in an old version, give that environment its own folder and venv
+(<code>.venv-mujoco3</code>) so it never mixes with your course environment. Very old versions may have no wheels for
+Python 3.12; that alone is often a good reason to port instead.</p></div>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>Many older quadrotor RL repositories combine <code>gym</code> + <code>mujoco_py</code> + a hand-written XML. Port them in
+three passes: the XML (usually loads as-is), the simulation calls (the mujoco-py table), then the environment API
+(gym → Gymnasium). Test each pass before the next — exactly the "split MuJoCo from the wrapper" idea of lesson
+<a href="14-03-bridge-node.html">14.3</a>.</p></div>
+
+<h2>Summary</h2>
+<ul>
+<li>mujoco-py's <code>MjSim</code> becomes <code>MjModel</code> + <code>MjData</code> + free functions; named getters become
+named access (<code>data.body("b").xpos</code>).</li>
+<li>dm_control is maintained (requires mujoco ≥ 4.1); <code>physics.model.ptr</code>/<code>physics.data.ptr</code> give the
+raw MuJoCo objects.</li>
+<li>Gymnasium: <code>reset()</code> → <code>(obs, info)</code>; <code>step()</code> → 5 values with
+<code>terminated</code>/<code>truncated</code>; use <code>-v5</code> MuJoCo envs.</li>
+<li>2.x XML mostly loads; <code>limited="true"</code> is redundant since 3.0; global coordinates and some options are gone.</li>
+<li>Identify a repo's era from pins, imports and XML, then port or reproduce in a separate venv.</li>
+</ul>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>Translate to the official bindings:</p>
+<pre><code class="language-python">sim = mujoco_py.MjSim(mujoco_py.load_model_from_path("arm.xml"))
+for _ in range(100):
+    sim.data.ctrl[0] = 0.1
+    sim.step()
+img = sim.render(640, 480, camera_name="front")[::-1]</code></pre>
+<details class="solution"><summary>Show Solution</summary>
+<pre><code class="language-python">model = mujoco.MjModel.from_xml_path("arm.xml")
+data = mujoco.MjData(model)
+for _ in range(100):
+    data.ctrl[0] = 0.1
+    mujoco.mj_step(model, data)
+with mujoco.Renderer(model, 480, 640) as renderer:   # height first!
+    renderer.update_scene(data, camera="front")
+    img = renderer.render()                          # no [::-1] flip needed</code></pre></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>An old training loop does <code>obs, reward, done, info =
+env.step(a)</code> and fails with "too many values to unpack". Fix it without changing the rest of the loop.</p>
+<details class="solution"><summary>Show Solution</summary><p><code>obs, reward, terminated, truncated, info = env.step(a)</code>
+followed by <code>done = terminated or truncated</code>. (For correct RL value targets, the learner should eventually use
+<code>terminated</code> and <code>truncated</code> separately.)</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>A repo's <code>requirements.txt</code> says
+<code>mujoco&gt;=3.1</code> and its XML uses <code>&lt;camera orthographic="true"/&gt;</code>. Will it load on 4.1? What is the
+minimal change?</p>
+<details class="solution"><summary>Show Solution</summary><p>No — <code>orthographic</code> was renamed in 3.5, so 4.1 reports
+"Schema violation: unrecognized attribute: 'orthographic'". Replace it with
+<code>projection="orthographic"</code>. (The requirement <code>&gt;=3.1</code> was too loose: the code really needed
+<code>&lt;3.5</code>.)</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

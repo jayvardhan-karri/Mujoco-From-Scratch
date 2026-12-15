@@ -1,0 +1,455 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="5.1">
+<article class="lesson">
+
+<p>Everything you have simulated so far has been passive: boxes fell, pendulums swung, and the only way to change what
+happened was to edit <code>qpos</code> or <code>qvel</code> by hand. A robot is different. It has motors, and a
+controller decides, many times per second, how hard each motor should push. In MuJoCo the motors are called
+<strong>actuators</strong>, and this lesson shows you what kinds there are and what each one actually computes.</p>
+
+<p>The plan for the chapter: this lesson introduces actuators; <a href="05-02-ctrl-loops.html">lesson 5.2</a> shows
+how to send them commands in a loop; <a href="05-03-pd-controller.html">lesson 5.3</a> writes a real controller.</p>
+
+<h2>Your first actuator: a motor</h2>
+
+<p>An actuator turns one number that <em>you</em> write — the <strong>control</strong>, stored in
+<code>data.ctrl</code> — into a force or torque that the physics applies. Actuators live in their own
+<code>&lt;actuator&gt;</code> section of the MJCF file, after <code>&lt;worldbody&gt;</code>, and each one names the
+joint (or tendon, or site) it acts on. The simplest kind is <code>&lt;motor&gt;</code>: the force is just the control
+value.</p>
+
+<pre data-file="examples/ch05/motor_basic.py"><code class="language-python">"""A motor actuator: ctrl is a torque (times gear)."""
+import mujoco
+
+XML = """
+&lt;mujoco&gt;
+  &lt;option gravity="0 0 0"/&gt;
+  &lt;worldbody&gt;
+    &lt;body name="wheel"&gt;
+      &lt;joint name="spin" type="hinge" axis="0 0 1"/&gt;
+      &lt;geom type="cylinder" size="0.2 0.02" mass="1"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+  &lt;actuator&gt;
+    &lt;motor name="m1" joint="spin" gear="10"/&gt;
+  &lt;/actuator&gt;
+&lt;/mujoco&gt;
+"""
+model = mujoco.MjModel.from_xml_string(XML)
+data = mujoco.MjData(model)
+
+data.ctrl[0] = 0.5                     # our command
+for _ in range(500):                   # 1 second at the default 2 ms timestep
+    mujoco.mj_step(model, data)
+
+print("ctrl            :", data.ctrl[0])
+print("actuator_force  :", data.actuator_force[0])   # gain * ctrl
+print("qfrc_actuator   :", data.qfrc_actuator[0])    # gear * actuator_force
+print("joint velocity  :", round(data.qvel[0], 3), "rad/s")
+print("inertia about z :", model.body_inertia[1][2])</code></pre>
+<pre class="output">ctrl            : 0.5
+actuator_force  : 0.5
+qfrc_actuator   : 5.0
+joint velocity  : 250.0 rad/s
+inertia about z : 0.020000000000000004</pre>
+
+<p>Let's walk through it. The model has one disc on a vertical hinge (gravity is switched off so nothing else
+happens). <code>model.nu</code> is 1, so <code>data.ctrl</code> is an array with one entry, and we set it to 0.5.
+Then three different arrays tell the story:</p>
+
+<ul>
+<li><code>data.ctrl</code> — what you asked for: 0.5.</li>
+<li><code>data.actuator_force</code> — what the actuator produced, in its own units. For a motor that is exactly the
+control: 0.5.</li>
+<li><code>data.qfrc_actuator</code> — the torque that actually reaches the joint (one entry per degree of freedom).
+It is 5.0, because the motor has <code>gear="10"</code>.</li>
+</ul>
+
+<p>The <strong>gear</strong> is a scale factor between the actuator and the joint, like a gearbox: 0.5 N·m at the
+motor becomes 5 N·m at the joint. Newton's law for rotation then says the angular acceleration is
+torque / inertia = 5 / 0.02 = 250 rad/s², so after one second the disc spins at 250 rad/s. The simulation agrees
+exactly.</p>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div>
+<p>There are three different "forces" for every actuator: the <em>command</em> (<code>data.ctrl</code>, written by
+you), the <em>actuator force</em> (<code>data.actuator_force</code>, computed by MuJoCo) and the <em>generalized
+force</em> it causes on the joints (<code>data.qfrc_actuator</code>, after the gear and the geometry of the
+transmission). When a robot doesn't move the way you expect, print all three.</p></div>
+
+<h2>One actuator model to rule them all</h2>
+
+<p>MuJoCo has many actuator element names — <code>motor</code>, <code>position</code>, <code>velocity</code> and
+more — but internally there is only <em>one</em> actuator type, called <code>general</code>. Every other element is a
+<strong>shortcut</strong> that fills in the general actuator's parameters for you. The general actuator is built from
+three pieces:</p>
+
+<ol>
+<li><strong>Transmission</strong> — <em>where</em> the force goes: a joint, a tendon, a site, … plus the
+<code>gear</code>. It also defines the actuator's <em>length</em> (for a joint transmission: the joint angle times
+the gear) and its velocity.</li>
+<li><strong>Activation dynamics</strong> (optional) — an internal state <code>act</code> that follows the control
+with some delay or integration, like the air pressure in a pneumatic cylinder. Without dynamics the input is simply
+<code>ctrl</code>.</li>
+<li><strong>Force generation</strong> — the formula that turns the input into a force:</li>
+</ol>
+
+<p style="text-align:center"><strong>force = gain · input + bias</strong><br>
+gain = gainprm[0] + gainprm[1]·length + gainprm[2]·velocity<br>
+bias = biasprm[0] + biasprm[1]·length + biasprm[2]·velocity</p>
+
+<p>(The <code>gain</code> uses only <code>gainprm[0]</code> when its type is <em>fixed</em>, and the full
+three-term formula when it is <em>affine</em>.) It is a small formula, but you can build a surprising amount from
+it. The next program declares six actuators on the same joint and prints what each shortcut compiled to:</p>
+
+<pre data-file="examples/ch05/actuator_zoo.py"><code class="language-python">"""Every actuator shortcut compiles to the same general actuator. Print what each became."""
+import mujoco
+
+XML = """
+&lt;mujoco&gt;
+  &lt;worldbody&gt;
+    &lt;body&gt;
+      &lt;joint name="j" type="hinge" axis="0 1 0"/&gt;
+      &lt;geom type="capsule" fromto="0 0 0 0.5 0 0" size="0.03" mass="1"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+  &lt;actuator&gt;
+    &lt;motor       name="motor"       joint="j"/&gt;
+    &lt;position    name="position"    joint="j" kp="20" kv="2"/&gt;
+    &lt;velocity    name="velocity"    joint="j" kv="3"/&gt;
+    &lt;intvelocity name="intvelocity" joint="j" kp="20" actrange="-1.5 1.5"/&gt;
+    &lt;damper      name="damper"      joint="j" kv="4" ctrlrange="0 1"/&gt;
+    &lt;general     name="general"     joint="j" gainprm="20" biasprm="0 -20 -2"
+                 biastype="affine"/&gt;
+  &lt;/actuator&gt;
+&lt;/mujoco&gt;
+"""
+model = mujoco.MjModel.from_xml_string(XML)
+
+print(f"{'name':12s} {'dyn':11s} {'gain':7s} {'bias':7s} gainprm[:3]      biasprm[:3]")
+for i in range(model.nu):
+    a = model.actuator(i)
+    dyn = mujoco.mjtDyn(a.dyntype[0]).name[6:]       # strip the 'mjDYN_' prefix
+    gain = mujoco.mjtGain(a.gaintype[0]).name[7:]
+    bias = mujoco.mjtBias(a.biastype[0]).name[7:]
+    print(f"{a.name:12s} {dyn:11s} {gain:7s} {bias:7s} "
+          f"{str(a.gainprm[:3]):16s} {a.biasprm[:3]}")</code></pre>
+<pre class="output">name         dyn         gain    bias    gainprm[:3]      biasprm[:3]
+motor        NONE        FIXED   NONE    [1. 0. 0.]       [0. 0. 0.]
+position     NONE        FIXED   AFFINE  [20.  0.  0.]    [  0. -20.  -2.]
+velocity     NONE        FIXED   AFFINE  [3. 0. 0.]       [ 0.  0. -3.]
+intvelocity  INTEGRATOR  FIXED   AFFINE  [20.  0.  0.]    [  0. -20.   0.]
+damper       NONE        AFFINE  NONE    [ 0.  0. -4.]    [0. 0. 0.]
+general      NONE        FIXED   AFFINE  [20.  0.  0.]    [  0. -20.  -2.]</pre>
+
+<p>Reading the table row by row, with <em>q</em> the joint angle and <em>q̇</em> its velocity:</p>
+
+<table>
+<tr><th>Shortcut</th><th>Force it produces</th><th>What <code>ctrl</code> means</th></tr>
+<tr><td><code>motor</code></td><td>ctrl</td><td>a force or torque</td></tr>
+<tr><td><code>position</code></td><td>kp·ctrl − kp·q − kv·q̇ = kp·(ctrl − q) − kv·q̇</td><td>a target position</td></tr>
+<tr><td><code>velocity</code></td><td>kv·ctrl − kv·q̇ = kv·(ctrl − q̇)</td><td>a target velocity</td></tr>
+<tr><td><code>intvelocity</code></td><td>kp·(act − q), with act = ∫ctrl dt</td><td>a velocity; its integral is the position target</td></tr>
+<tr><td><code>damper</code></td><td>−kv·q̇·ctrl</td><td>how much damping to switch on (0…1)</td></tr>
+<tr><td><code>general</code></td><td>anything the formula allows</td><td>whatever you design</td></tr>
+</table>
+
+<p>Notice the last row: the <code>general</code> actuator with <code>gainprm="20"</code> and
+<code>biasprm="0 -20 -2"</code> compiled to exactly the same numbers as <code>position kp="20" kv="2"</code>. That is
+not a coincidence — it is what the shortcut does.</p>
+
+<p>There are more shortcuts that we only mention here: <code>cylinder</code> (a pneumatic or hydraulic cylinder with a
+first-order lag between command and pressure), <code>muscle</code> (a biomechanical muscle model with
+force–length–velocity curves, used for human and animal models), <code>adhesion</code> (a force that sticks a body's
+geoms to whatever they touch — think suction cups or gecko feet), and <code>orientation</code>. The
+<a href="https://mujoco.readthedocs.io/en/latest/XMLreference.html#actuator">actuator section of the XML
+reference</a> documents every attribute, and the
+<a href="https://mujoco.readthedocs.io/en/latest/computation/index.html#actuation-model">actuation model</a> in the
+Computation chapter gives the full equations.</p>
+
+<h2>A position actuator is a PD controller in disguise</h2>
+
+<p>The <code>position</code> row deserves a closer look, because you will use it constantly. Many robot arms in
+MuJoCo Menagerie are driven by position servos: the Kinova Gen3 uses <code>&lt;position&gt;</code> elements, and the
+Franka Panda writes the same thing as <code>&lt;general gainprm="4500" biasprm="0 -4500 -450"&gt;</code> — now you
+can read that line as "kp = 4500, kv = 450". Rearranged, the position actuator's force is</p>
+
+<p style="text-align:center"><strong>force = kp · (target − q) − kv · q̇</strong></p>
+
+<p>which is exactly a <strong>PD controller</strong>: a spring pulling the joint towards the target, plus a damper
+resisting motion. Let's prove it numerically by computing the PD formula by hand and comparing:</p>
+
+<pre data-file="examples/ch05/position_is_pd.py"><code class="language-python">"""A position actuator is a PD controller in disguise."""
+import mujoco
+import numpy as np
+
+XML = """
+&lt;mujoco&gt;
+  &lt;option gravity="0 0 0"/&gt;
+  &lt;worldbody&gt;
+    &lt;body name="arm"&gt;
+      &lt;joint name="hinge" type="hinge" axis="0 1 0"/&gt;
+      &lt;geom type="capsule" fromto="0 0 0 0.5 0 0" size="0.03" mass="1"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+  &lt;actuator&gt;
+    &lt;position name="servo" joint="hinge" kp="20" kv="2"/&gt;
+  &lt;/actuator&gt;
+&lt;/mujoco&gt;
+"""
+model = mujoco.MjModel.from_xml_string(XML)
+data = mujoco.MjData(model)
+np.set_printoptions(precision=3, suppress=True)
+
+print("gaintype:", mujoco.mjtGain(model.actuator_gaintype[0]).name)
+print("biastype:", mujoco.mjtBias(model.actuator_biastype[0]).name)
+print("gainprm[:3]:", model.actuator_gainprm[0, :3])
+print("biasprm[:3]:", model.actuator_biasprm[0, :3])
+
+data.ctrl[0] = 1.0                   # target angle: 1 rad
+data.qpos[0] = 0.2                   # current angle
+data.qvel[0] = 0.5                   # current velocity
+mujoco.mj_forward(model, data)
+
+kp, kv = 20, 2
+by_hand = kp * (data.ctrl[0] - data.qpos[0]) - kv * data.qvel[0]
+print("MuJoCo force :", data.actuator_force[0])
+print("PD by hand   :", by_hand)</code></pre>
+<pre class="output">gaintype: mjGAIN_FIXED
+biastype: mjBIAS_AFFINE
+gainprm[:3]: [20.  0.  0.]
+biasprm[:3]: [  0. -20.  -2.]
+MuJoCo force : 15.0
+PD by hand   : 15.0</pre>
+
+<p>With the joint at 0.2 rad moving at 0.5 rad/s and a target of 1.0 rad: 20·(1.0 − 0.2) − 2·0.5 = 15. Identical.
+So "a position-controlled robot" in MuJoCo is really "a robot with a PD controller running inside the physics engine
+at every timestep". You will write the same controller yourself in <a href="05-03-pd-controller.html">lesson
+5.3</a>, which is the best way to understand what <code>kp</code> and <code>kv</code> do.</p>
+
+<p>The position shortcut accepts three useful attributes:</p>
+<ul>
+<li><code>kp</code> (default 1) — the stiffness, in N·m/rad for a hinge.</li>
+<li><code>kv</code> (default 0) — the damping, in N·m·s/rad.</li>
+<li><code>dampratio</code> (default 0) — an alternative to <code>kv</code>: the damping as a
+<em>damping ratio</em>. <code>dampratio="1"</code> means critically damped (fastest response without overshoot);
+the compiler works out the matching <code>kv</code> from the joint's inertia. Use either <code>kv</code> or
+<code>dampratio</code>, not both.</li>
+</ul>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p>Actuators with velocity terms (<code>kv</code>, <code>dampratio</code>, <code>velocity</code>,
+<code>damper</code>) can make the simulation explode if the damping is large compared to the joint's inertia and the
+default <em>Euler</em> integrator is used. The XML reference recommends the <code>implicitfast</code> integrator
+(<code>&lt;option integrator="implicitfast"/&gt;</code>) for such models. We'll see the explosion and the fix in
+<a href="06-06-integrators-stability.html">lesson 6.6</a>.</p></div>
+
+<h2>Limits: ctrlrange and forcerange</h2>
+
+<p>Real motors can't produce unlimited torque, and real servos only accept targets inside the joint's range. Two
+attributes model that:</p>
+
+<ul>
+<li><code>ctrlrange="lo hi"</code> clamps the <em>control</em> before it is used.</li>
+<li><code>forcerange="lo hi"</code> clamps the <em>force</em> after it is computed.</li>
+</ul>
+
+<pre data-file="examples/ch05/ctrl_force_limits.py"><code class="language-python">"""ctrlrange clamps the command, forcerange clamps the output force."""
+import mujoco
+
+XML = """
+&lt;mujoco&gt;
+  &lt;option gravity="0 0 0"/&gt;
+  &lt;worldbody&gt;
+    &lt;body&gt;
+      &lt;joint name="j" type="hinge" axis="0 1 0"/&gt;
+      &lt;geom type="capsule" fromto="0 0 0 0.5 0 0" size="0.03" mass="1"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+  &lt;actuator&gt;
+    &lt;motor    name="motor" joint="j" ctrlrange="-1 1"/&gt;
+    &lt;position name="servo" joint="j" kp="100" ctrlrange="-1.57 1.57" forcerange="-5 5"/&gt;
+  &lt;/actuator&gt;
+&lt;/mujoco&gt;
+"""
+model = mujoco.MjModel.from_xml_string(XML)
+data = mujoco.MjData(model)
+print("ctrllimited :", model.actuator_ctrllimited)
+print("forcelimited:", model.actuator_forcelimited)
+
+data.actuator("motor").ctrl = 3.0      # outside [-1, 1]
+data.actuator("servo").ctrl = 0.5      # 0.5 rad target, but kp*0.5 = 50 &gt; 5
+mujoco.mj_forward(model, data)
+
+print("motor: ctrl =", data.actuator("motor").ctrl, " force =", data.actuator("motor").force)
+print("servo: ctrl =", data.actuator("servo").ctrl, " force =", data.actuator("servo").force)</code></pre>
+<pre class="output">ctrllimited : [ True  True]
+forcelimited: [False  True]
+motor: ctrl = [3.]  force = [1.]
+servo: ctrl = [0.5]  force = [5.]</pre>
+
+<p>Three things to notice. First, the limits switched on automatically: with the default compiler setting
+<code>autolimits="true"</code>, writing a <code>ctrlrange</code> sets <code>ctrllimited</code> to true (you will see
+<code>ctrllimited="true"</code> written explicitly in older models). Second, the motor's force is 1, not 3: the
+command was clamped. Third — and this surprises everyone — <code>data.ctrl</code> <em>still says 3</em>. MuJoCo
+clamps a private copy internally and never edits your array. The servo shows the other limit: its PD formula asked for
+100·0.5 = 50 N·m, but <code>forcerange</code> capped it at 5.</p>
+
+<div class="callout tip"><div class="callout-title">Tip</div>
+<p>Named access works for actuators like everything else in <a href="03-04-named-access.html">lesson 3.4</a>:
+<code>data.actuator("servo").ctrl</code> and <code>data.actuator("servo").force</code>. Each returns a small array
+(length 1 for ordinary actuators), so print it or index it with <code>[0]</code>.</p></div>
+
+<h2>Transmissions: joint, tendon and site</h2>
+
+<p>So far every actuator acted on a joint (<code>joint="..."</code>). There are other targets:</p>
+
+<ul>
+<li><code>tendon="..."</code> — pull on a tendon (a cable routed through the model). Lesson
+<a href="05-06-tendons.html">5.6</a> covers tendons.</li>
+<li><code>site="..."</code> — apply a force and/or torque at a site, in the <em>site's own frame</em>. Here the
+<code>gear</code> has six numbers, <code>"fx fy fz tx ty tz"</code>: the force and torque produced per unit of
+actuator force. This is how MuJoCo models <strong>propellers and thrusters</strong>.</li>
+<li>Rarer ones: <code>jointinparent</code>, a slider-crank mechanism (<code>cranksite</code>/<code>slidersite</code>),
+and <code>body</code> (used by adhesion).</li>
+</ul>
+
+<pre data-file="examples/ch05/thruster_sites.py"><code class="language-python">"""Drone-style thrusters: motor actuators acting on sites."""
+import mujoco
+import numpy as np
+
+XML = """
+&lt;mujoco&gt;
+  &lt;worldbody&gt;
+    &lt;body name="quad" pos="0 0 1"&gt;
+      &lt;freejoint/&gt;
+      &lt;geom type="box" size="0.1 0.1 0.02" mass="0.8"/&gt;
+      &lt;geom name="rotor1" type="cylinder" pos=" 0.15  0.15 0.03" size="0.06 0.005"
+            mass="0.05" contype="0" conaffinity="0"/&gt;
+      &lt;geom name="rotor2" type="cylinder" pos="-0.15  0.15 0.03" size="0.06 0.005"
+            mass="0.05" contype="0" conaffinity="0"/&gt;
+      &lt;geom name="rotor3" type="cylinder" pos="-0.15 -0.15 0.03" size="0.06 0.005"
+            mass="0.05" contype="0" conaffinity="0"/&gt;
+      &lt;geom name="rotor4" type="cylinder" pos=" 0.15 -0.15 0.03" size="0.06 0.005"
+            mass="0.05" contype="0" conaffinity="0"/&gt;
+      &lt;site name="t1" pos=" 0.15  0.15 0.03"/&gt;
+      &lt;site name="t2" pos="-0.15  0.15 0.03"/&gt;
+      &lt;site name="t3" pos="-0.15 -0.15 0.03"/&gt;
+      &lt;site name="t4" pos=" 0.15 -0.15 0.03"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+  &lt;actuator&gt;
+    &lt;!-- gear = [fx fy fz tx ty tz] in the SITE frame: push along the site's +z --&gt;
+    &lt;motor name="thrust1" site="t1" gear="0 0 1 0 0 0" ctrlrange="0 6"/&gt;
+    &lt;motor name="thrust2" site="t2" gear="0 0 1 0 0 0" ctrlrange="0 6"/&gt;
+    &lt;motor name="thrust3" site="t3" gear="0 0 1 0 0 0" ctrlrange="0 6"/&gt;
+    &lt;motor name="thrust4" site="t4" gear="0 0 1 0 0 0" ctrlrange="0 6"/&gt;
+  &lt;/actuator&gt;
+&lt;/mujoco&gt;
+"""
+model = mujoco.MjModel.from_xml_string(XML)
+data = mujoco.MjData(model)
+
+mass = model.body("quad").subtreemass[0]
+hover = mass * 9.81 / 4                      # each rotor carries a quarter of the weight
+print(f"total mass {mass:.2f} kg -&gt; hover thrust per rotor {hover:.3f} N")
+
+data.ctrl[:] = hover
+for _ in range(1000):                        # 2 seconds
+    mujoco.mj_step(model, data)
+print("after 2 s of hover thrust, z =", np.round(data.qpos[2], 4))
+
+data.ctrl[:] = [hover * 1.05, hover * 1.05, hover * 0.95, hover * 0.95]
+for _ in range(250):                         # 0.5 seconds
+    mujoco.mj_step(model, data)
+print("after uneven thrust, body quat =", np.round(data.qpos[3:7], 3))</code></pre>
+<pre class="output">total mass 1.00 kg -&gt; hover thrust per rotor 2.453 N
+after 2 s of hover thrust, z = 1.0
+after uneven thrust, body quat = [0.821 0.571 0.    0.   ]</pre>
+
+<p>Each rotor is a <code>motor</code> acting on a site with <code>gear="0 0 1 0 0 0"</code>, so the control is a
+thrust in newtons along the site's +z axis. Because the sites are attached to the quadrotor body, the thrust tilts
+with the body — exactly like a real propeller. With each rotor carrying a quarter of the weight, the quad hovers
+perfectly still at z = 1.0. Making the two rotors on the +y side 5 % stronger and the other two 5 % weaker creates a
+torque about the x-axis, and after half a second the body has rolled a long way (the quaternion's x component is
+large). Nothing is stabilizing it — that is the attitude controller's job in <a href="11-04-attitude-mixer.html">lesson
+11.4</a>.</p>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>This is exactly how MuJoCo Menagerie models its quadrotors. The Skydio X2 (<code>skydio_x2/x2.xml</code>) declares
+four <code>&lt;motor&gt;</code> actuators on sites <code>thrust1</code>…<code>thrust4</code> with
+<code>gear="0 0 1 0 0 -.0201"</code> (and <code>+.0201</code> for the other diagonal) and
+<code>ctrlrange="0 13"</code>. The sixth gear number adds a yaw torque of 0.0201 N·m per newton of thrust —
+the rotor drag torque that real propellers produce, with opposite signs for clockwise and counter-clockwise props.
+Notice also that the rotor geoms in our example have <code>contype="0" conaffinity="0"</code>: they are visual only
+and never collide (collision filtering is <a href="06-02-collision-filtering.html">lesson 6.2</a>).</p></div>
+
+<h2>Newer actuators: pid and dcmotor</h2>
+
+<p>MuJoCo 3.12 added two richer actuator shortcuts that you may meet in newer models:</p>
+
+<ul>
+<li><code>&lt;pid&gt;</code> — a full PID controller with <code>kp</code>, <code>ki</code>, <code>kv</code> (or
+<code>dampratio</code>), an anti-windup limit <code>imax</code> and a setpoint slew-rate limit
+<code>slewmax</code>. Its integral is stored as an activation state. We'll try it in
+<a href="05-03-pd-controller.html">lesson 5.3</a>.</li>
+<li><code>&lt;dcmotor&gt;</code> — a model of an electric DC motor: motor constant, resistance, optional inductance,
+cogging torque, LuGre friction, a thermal model and even a built-in controller. By default its control input is a
+<em>voltage</em>. It is the tool for when you need realistic motor saturation and heating, which is beyond this
+chapter — see <a href="https://mujoco.readthedocs.io/en/latest/XMLreference.html#actuator-dcmotor">its reference
+entry</a>.</li>
+</ul>
+
+<div class="callout mj4"><div class="callout-title">MuJoCo 4 note</div>
+<p>In old tutorials, "number of actuators" and "number of controls" are the same thing: <code>model.nu</code>. In
+recent versions an actuator may have <em>several</em> inputs. A <code>&lt;pid&gt;</code> actuator, by default, takes
+two: a position setpoint and a velocity setpoint (its <code>input</code> attribute, default <code>"pos vel"</code>).
+So a model with one pid actuator has <code>model.nactuator == 1</code> but <code>model.nu == 2</code>, and
+<code>data.ctrl</code> has two entries. For the classic shortcuts (motor, position, velocity, …) one actuator still
+means one control, which is why this course mostly uses <code>nu</code>. If you index <code>data.ctrl</code> by
+actuator number in a model with multi-input actuators, use <code>model.actuator_ctrladr</code> to find where each
+actuator's controls start — or simply use named access.</p></div>
+
+<h2>Summary</h2>
+<ul>
+<li>An actuator maps <code>data.ctrl</code> → <code>data.actuator_force</code> → <code>data.qfrc_actuator</code>.</li>
+<li>Every shortcut is a <code>general</code> actuator: force = gain·input + bias, with optional activation dynamics.</li>
+<li><code>position</code> = PD controller (kp, kv or dampratio); <code>velocity</code> = P controller on velocity;
+<code>motor</code> = raw force.</li>
+<li><code>ctrlrange</code> clamps the command (but never edits <code>data.ctrl</code>); <code>forcerange</code>
+clamps the output.</li>
+<li>Site transmissions with a 6-number <code>gear</code> model thrusters and propellers.</li>
+</ul>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>A joint has <code>&lt;position kp="50"
+kv="5"/&gt;</code>. The joint is at rest at q = 0.3 rad and you set <code>ctrl = 0.5</code>. What
+<code>actuator_force</code> does MuJoCo compute?</p>
+<details class="solution"><summary>Show Solution</summary><p>50·(0.5 − 0.3) − 5·0 = 10 (N·m for a hinge). The
+velocity term is zero because the joint is at rest.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>A motor has <code>ctrlrange="-2 2"</code> and
+<code>gear="3"</code>. You write <code>data.ctrl[0] = 5</code> and call <code>mj_forward</code>. What are
+<code>data.ctrl[0]</code>, <code>data.actuator_force[0]</code> and <code>data.qfrc_actuator</code> for its joint?</p>
+<details class="solution"><summary>Show Solution</summary><p><code>data.ctrl[0]</code> stays 5 (MuJoCo never edits it);
+the clamped control is 2, so <code>actuator_force</code> is 2; the joint receives gear·force = 6.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>Write a <code>&lt;general&gt;</code> actuator that
+behaves exactly like <code>&lt;velocity joint="j" kv="4"/&gt;</code>.</p>
+<details class="solution"><summary>Show Solution</summary><p><code>&lt;general joint="j" gainprm="4" biasprm="0 0 -4"
+biastype="affine"/&gt;</code> — the force is 4·ctrl − 4·q̇. Compare with the <code>velocity</code> row printed by
+<code>actuator_zoo.py</code>.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

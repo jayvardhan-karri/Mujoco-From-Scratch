@@ -1,0 +1,48 @@
+<mujoco model="arm with defaults">
+  <!-- Lesson 2.11: the same arm; shared settings moved into default classes. -->
+  <option integrator="implicitfast"/>
+
+  <default>
+    <default class="arm">                       <!-- for every part of the arm -->
+      <joint type="hinge" damping="0.5" armature="0.01"/>
+      <geom type="capsule" rgba="0.9 0.5 0.1 1"/>
+      <default class="finger">                  <!-- inherits from "arm", then overrides -->
+        <joint type="slide" range="0 0.025" damping="0.1"/>
+        <geom type="box" size="0.04 0.005 0.01" pos="0.04 0 0" rgba="0.7 0.7 0.7 1"/>
+      </default>
+    </default>
+  </default>
+
+  <worldbody>
+    <light pos="0 -1 3" dir="0 0.3 -1"/>
+    <geom type="plane" size="1 1 0.1" rgba="0.85 0.85 0.8 1"/>
+
+    <body name="base" pos="0 0 0.05" childclass="arm">
+      <geom type="cylinder" size="0.1 0.05" rgba="0.2 0.2 0.2 1"/>
+      <body name="link1" pos="0 0 0.05">
+        <joint name="yaw" axis="0 0 1" range="-180 180"/>
+        <geom fromto="0 0 0  0 0 0.3" size="0.04"/>
+        <body name="link2" pos="0 0 0.3">
+          <joint name="shoulder" axis="0 1 0" range="-90 90"/>
+          <geom fromto="0 0 0  0.3 0 0" size="0.035"/>
+          <body name="link3" pos="0.3 0 0">
+            <joint name="elbow" axis="0 1 0" range="-135 135"/>
+            <geom fromto="0 0 0  0.25 0 0" size="0.03"/>
+            <body name="hand" pos="0.25 0 0">
+              <joint name="wrist" axis="1 0 0" range="-180 180"/>
+              <geom type="box" size="0.02 0.05 0.02" rgba="0.2 0.2 0.2 1"/>
+              <body name="finger_left" pos="0.02 0.03 0" childclass="finger">
+                <joint name="finger_left" axis="0 -1 0"/>
+                <geom/>
+              </body>
+              <body name="finger_right" pos="0.02 -0.03 0" childclass="finger">
+                <joint name="finger_right" axis="0 1 0"/>
+                <geom/>
+              </body>
+            </body>
+          </body>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+</mujoco>

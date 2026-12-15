@@ -1,0 +1,337 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="12.1">
+<article class="lesson">
+
+<p>So far your robots have been either bolted to the world (the Panda arm in chapter 10) or flying freely with no
+contact at all (the drones in chapter 11). A <strong>legged robot</strong> sits in between, and that is what makes it
+interesting: its body floats freely like a drone, but the only way it can push itself around is through feet that
+touch the ground, slip, lift off and touch down again.</p>
+
+<p>This short chapter is a <em>first look</em>. You will load a real quadruped, make it stand up and survive a shove
+with a PD controller you write yourself (<a href="12-02-standing.html">lesson 12.2</a>), and then see why walking is a
+much harder problem — hard enough that most modern quadrupeds learn to walk with reinforcement learning
+(<a href="12-03-why-walking-is-hard.html">lesson 12.3</a>), which is exactly where <a href="13-01-rl-in-one-page.html">chapter 13</a>
+takes you.</p>
+
+<p>The robot is the <strong>Unitree Go2</strong>, a popular commercial quadruped, from MuJoCo Menagerie
+(<a href="09-01-menagerie-intro.html">lesson 9.1</a>).</p>
+
+<figure><img src="../img/ch12/go2_home.png" alt="The Unitree Go2 quadruped standing on a checkered floor, seen from the front left" width="640">
+<figcaption>The Go2 in its <code>home</code> keyframe, rendered offscreen with <code>mujoco.Renderer</code>.</figcaption></figure>
+
+<h2>The files</h2>
+
+<p>The model lives in <code>third_party/mujoco_menagerie/unitree_go2/</code>. Following the Menagerie convention:</p>
+
+<table>
+<tr><th>File</th><th>What it is</th></tr>
+<tr><td><code>go2.xml</code></td><td>The robot only: bodies, joints, meshes, actuators, one keyframe.</td></tr>
+<tr><td><code>scene.xml</code></td><td><code>&lt;include&gt;</code>s <code>go2.xml</code> and adds a floor, light, skybox. <strong>Load this one.</strong></td></tr>
+<tr><td><code>go2_mjx.xml</code>, <code>scene_mjx.xml</code></td><td>A variant tuned for MJX/GPU simulation (sphere-only collisions, pyramidal friction cone). We meet MJX in <a href="13-05-gpu-sim.html">lesson 13.5</a>; lesson <a href="16-02-anatomy-of-mjx-models.html">16.2</a> explains every difference.</td></tr>
+<tr><td><code>assets/</code></td><td>OBJ meshes for the visual geometry.</td></tr>
+</table>
+
+<div class="callout tip"><div class="callout-title">Tip</div><p>If you don't have the Menagerie cloned, the official
+package works too: <code>pip install mujoco-menagerie</code>, then <code>import mujoco_menagerie as mm</code> and
+<code>model = mm.load("unitree_go2")</code>. This course uses the cloned folder so you can open the XML and read it.</p></div>
+
+<p>Before writing any code, open <code>go2.xml</code> in VS Code and skim it. It is only about 220 lines — a real
+robot is not magic, it is the same <code>&lt;body&gt;</code>, <code>&lt;joint&gt;</code>, <code>&lt;geom&gt;</code> and
+<code>&lt;motor&gt;</code> elements you wrote by hand in chapter 2, just more of them.</p>
+
+<h2>Exploring it with a script</h2>
+
+<p>In <a href="09-02-exploring-a-robot.html">lesson 9.2</a> you learned to interrogate an unknown model instead of
+guessing. Let's do that for the Go2: sizes, every joint with its range, every actuator with its limits, and the
+keyframe.</p>
+
+<pre data-file="examples/ch12/go2_inspect.py"><code class="language-python">"""Lesson 12.1: inspect the Unitree Go2 quadruped from MuJoCo Menagerie."""
+from pathlib import Path
+
+import mujoco
+
+MENAGERIE = Path(__file__).resolve().parents[2] / "third_party" / "mujoco_menagerie"
+model = mujoco.MjModel.from_xml_path(str(MENAGERIE / "unitree_go2" / "scene.xml"))
+
+print(f"nq={model.nq}  nv={model.nv}  nu={model.nu}  nbody={model.nbody}  "
+      f"ngeom={model.ngeom}  nkey={model.nkey}  timestep={model.opt.timestep}")
+
+print("\nJoints (type, qpos address, range):")
+type_names = {0: "free", 1: "ball", 2: "slide", 3: "hinge"}
+for j in range(model.njnt):
+    jnt = model.joint(j)
+    lo, hi = jnt.range
+    rng = f"[{lo:+.2f}, {hi:+.2f}]" if jnt.limited[0] else "unlimited"
+    print(f"  {jnt.name or '(unnamed)':16s} {type_names[int(jnt.type[0])]:5s} "
+          f"qposadr={int(jnt.qposadr[0]):2d}  {rng}")
+
+print("\nActuators (joint, ctrlrange, gain):")
+for a in range(model.nu):
+    act = model.actuator(a)
+    joint_name = model.joint(act.trnid[0]).name
+    lo, hi = act.ctrlrange
+    print(f"  {act.name:9s} -&gt; {joint_name:15s} ctrl [{lo:+6.2f}, {hi:+6.2f}]  "
+          f"gain={act.gainprm[0]:.0f} biasprm={act.biasprm[:3]}")
+
+print("\nFoot geoms:", [model.geom(n).name for n in ("FL", "FR", "RL", "RR")])
+print("Sites:", [model.site(i).name for i in range(model.nsite)])
+print("Total mass: %.2f kg" % model.body_subtreemass[1])
+
+key = model.key("home")
+print("\nKeyframe 'home': base z =", key.qpos[2])
+print("  leg qpos =", key.qpos[7:].round(2))
+print("  ctrl     =", key.ctrl.round(2))</code></pre>
+<pre class="output">nq=19  nv=18  nu=12  nbody=14  ngeom=57  nkey=1  timestep=0.002
+
+Joints (type, qpos address, range):
+  (unnamed)        free  qposadr= 0  unlimited
+  FL_hip_joint     hinge qposadr= 7  [-1.05, +1.05]
+  FL_thigh_joint   hinge qposadr= 8  [-1.57, +3.49]
+  FL_calf_joint    hinge qposadr= 9  [-2.72, -0.84]
+  FR_hip_joint     hinge qposadr=10  [-1.05, +1.05]
+  FR_thigh_joint   hinge qposadr=11  [-1.57, +3.49]
+  FR_calf_joint    hinge qposadr=12  [-2.72, -0.84]
+  RL_hip_joint     hinge qposadr=13  [-1.05, +1.05]
+  RL_thigh_joint   hinge qposadr=14  [-0.52, +4.54]
+  RL_calf_joint    hinge qposadr=15  [-2.72, -0.84]
+  RR_hip_joint     hinge qposadr=16  [-1.05, +1.05]
+  RR_thigh_joint   hinge qposadr=17  [-0.52, +4.54]
+  RR_calf_joint    hinge qposadr=18  [-2.72, -0.84]
+
+Actuators (joint, ctrlrange, gain):
+  FL_hip    -&gt; FL_hip_joint    ctrl [-23.70, +23.70]  gain=1 biasprm=[0. 0. 0.]
+  FL_thigh  -&gt; FL_thigh_joint  ctrl [-23.70, +23.70]  gain=1 biasprm=[0. 0. 0.]
+  FL_calf   -&gt; FL_calf_joint   ctrl [-45.43, +45.43]  gain=1 biasprm=[0. 0. 0.]
+  ...
+  RR_calf   -&gt; RR_calf_joint   ctrl [-45.43, +45.43]  gain=1 biasprm=[0. 0. 0.]
+
+Foot geoms: ['FL', 'FR', 'RL', 'RR']
+Sites: ['imu']
+Total mass: 15.21 kg
+
+Keyframe 'home': base z = 0.27
+  leg qpos = [ 0.   0.9 -1.8  0.   0.9 -1.8  0.   0.9 -1.8  0.   0.9 -1.8]
+  ctrl     = [ 0.   0.9 -1.8  0.   0.9 -1.8  0.   0.9 -1.8  0.   0.9 -1.8]</pre>
+
+<p>A few lines of output tell you most of what you need to know about this robot. Let's go through them.</p>
+
+<h3>nq = 19, nv = 18: the floating base</h3>
+
+<p>The first joint has no name and type <code>free</code>. In the XML it is just <code>&lt;freejoint/&gt;</code> inside
+the <code>base</code> body. As you saw in <a href="02-06-joints.html">lesson 2.6</a> and
+<a href="03-03-generalized-coords.html">lesson 3.3</a>, a free joint gives a body all six degrees of freedom, stored
+as 7 numbers in <code>qpos</code> (a position and a <code>[w, x, y, z]</code> quaternion) and 6 numbers in
+<code>qvel</code> (linear and angular velocity). The legs add 12 hinges, one number each:</p>
+
+<table>
+<tr><th>Slice</th><th>Meaning</th></tr>
+<tr><td><code>qpos[0:3]</code></td><td>base (trunk) position in the world, metres</td></tr>
+<tr><td><code>qpos[3:7]</code></td><td>base orientation quaternion <code>[w, x, y, z]</code></td></tr>
+<tr><td><code>qpos[7:19]</code></td><td>12 joint angles, in the order FL, FR, RL, RR × (hip, thigh, calf)</td></tr>
+<tr><td><code>qvel[0:6]</code></td><td>base linear and angular velocity</td></tr>
+<tr><td><code>qvel[6:18]</code></td><td>12 joint angular velocities, same order</td></tr>
+</table>
+
+<p>This is called a <strong>floating base</strong>: nothing holds the trunk up except the legs pushing on the floor.
+It is exactly the same free joint your quadrotor had in <a href="11-02-build-quadrotor.html">lesson 11.2</a>.</p>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div><p>The Go2 has 18 degrees of freedom but
+only 12 motors. The 6 degrees of freedom of the base have <em>no actuator</em>: the robot can only move its body
+indirectly, by pushing against the ground through its feet. A system with fewer actuators than degrees of freedom is
+called <strong>underactuated</strong>. This single fact is the root of most of what makes legged locomotion hard, and
+we come back to it in <a href="12-03-why-walking-is-hard.html">lesson 12.3</a>.</p></div>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div><p>Your X2 drone is underactuated too: 6 degrees
+of freedom, 4 rotors. You can't push it sideways directly; you must tilt it first so the thrust has a sideways
+component — that is why the position controller in <a href="11-05-position-waypoints.html">lesson 11.5</a> commands
+<em>attitude</em>. A quadruped has the same problem with a twist: its "thrusters" (feet) only work while they touch the
+ground, and only push, never pull.</p></div>
+
+<h3>Three joints per leg</h3>
+
+<p>Leg names use the convention <strong>F</strong>ront/<strong>R</strong>ear + <strong>L</strong>eft/<strong>R</strong>ight:
+<code>FL</code>, <code>FR</code>, <code>RL</code>, <code>RR</code>. Each leg is a chain hip → thigh → calf, with one
+hinge per link. Unitree's names are a little confusing, so here is what each joint actually does:</p>
+
+<table>
+<tr><th>Joint name</th><th>Axis</th><th>Common name</th><th>What it does</th></tr>
+<tr><td><code>*_hip_joint</code></td><td>x (forward)</td><td>hip abduction/adduction (HAA)</td><td>swings the whole leg out to the side and back in</td></tr>
+<tr><td><code>*_thigh_joint</code></td><td>y (sideways)</td><td>hip flexion/extension (HFE)</td><td>swings the leg forward and backward</td></tr>
+<tr><td><code>*_calf_joint</code></td><td>y (sideways)</td><td>knee (KFE)</td><td>bends the knee</td></tr>
+</table>
+
+<figure><img src="../img/ch12/go2_joint_axes.png" alt="See-through Go2 with red arrows along the hip abduction axes pointing forward, and green and blue arrows along the thigh and knee axes pointing sideways" width="640">
+<figcaption>Joint axes drawn as arrows from <code>data.xanchor</code> along <code>data.xaxis</code>: red = hip abduction (x),
+green = thigh/hip pitch (y), blue = knee (y). Only the simple collision shapes are shown so the arrows are visible.</figcaption></figure>
+
+<p>Look at the ranges in the output. The knee (<code>calf_joint</code>) range is <code>[-2.72, -0.84]</code> rad:
+<em>entirely negative</em>. The knee can only bend one way (like yours), and it can never be fully straight. The rear
+thighs have a different range from the front ones because the rear legs are mounted mirrored. The XML sets these with
+default classes (<code>abduction</code>, <code>front_hip</code>, <code>back_hip</code>, <code>knee</code>) — the same
+trick you learned in <a href="02-11-defaults.html">lesson 2.11</a>. Note <code>&lt;compiler angle="radian"&gt;</code> at the
+top of <code>go2.xml</code>, so these numbers really are radians.</p>
+
+<div class="callout warning"><div class="callout-title">Warning</div><p>If you create <code>MjData</code> and don't load a
+keyframe, every hinge starts at <code>qpos = 0</code>. For the knee, 0 is <em>outside</em> its range, so the
+simulation begins with the legs locked straight and a violated joint limit that the solver immediately fights. Always
+start a legged robot from a sensible pose — usually the <code>home</code> keyframe
+(<a href="03-07-keyframes.html">lesson 3.7</a>).</p></div>
+
+<h3>Actuators: motors, not position servos</h3>
+
+<p>Every actuator has <code>gain=1</code> and zero bias: these are plain <code>&lt;motor&gt;</code> actuators
+(<a href="05-01-actuators.html">lesson 5.1</a>). <code>data.ctrl[i]</code> is a <strong>torque in N·m</strong>, limited
+to ±23.7 N·m for hips and thighs and ±45.43 N·m for knees (the knee has a gear reduction on the real robot, so it is
+stronger). That matches how real quadrupeds are usually driven: the low-level command is a joint torque, and position
+control is something <em>you</em> build on top with a PD loop. You will do exactly that in
+<a href="12-02-standing.html">lesson 12.2</a>.</p>
+
+<p>Now look at the keyframe again: its <code>ctrl</code> is <code>0, 0.9, -1.8, ...</code> — the same numbers as the
+joint angles. For a torque motor that means "apply 0.9 N·m and −1.8 N·m", which is nowhere near enough to hold the
+robot up. Keep that in mind; it is the trap we fall into (on purpose) at the start of the next lesson.</p>
+
+<h3>Feet, contact and the IMU</h3>
+
+<p>Each calf ends in a small sphere geom named after its leg (<code>FL</code>, <code>FR</code>, <code>RL</code>,
+<code>RR</code>). They belong to the <code>foot</code> default class, which gives them:</p>
+<ul>
+<li><code>condim="6"</code> and <code>friction="0.8 0.02 0.01"</code>: sliding, torsional and rolling friction
+(<a href="06-03-friction.html">lesson 6.3</a>);</li>
+<li>a softer <code>solimp</code>, to mimic rubber feet (<a href="06-04-solref-solimp.html">lesson 6.4</a>) — in the
+<code>home</code> pose they sink about 1.8 cm into the floor;</li>
+<li><code>priority="1"</code>, so their contact parameters win over the floor's.</li>
+</ul>
+<p>Also note the global <code>&lt;option cone="elliptic" impratio="100"/&gt;</code>: an elliptic friction cone and a
+high impedance ratio, which together make feet stick to the ground instead of slowly creeping. The model also has one
+site, <code>imu</code>, on the trunk — where the real robot's inertial sensor is. The total mass is 15.2 kg; the
+trunk alone is 6.9 kg.</p>
+
+<p>As with every Menagerie robot (<a href="08-02-collision-visual.html">lesson 8.2</a>), the pretty meshes you see are
+visual only (group 2, no collisions). Physics uses simple boxes, cylinders and spheres in group 3:</p>
+
+<figure><img src="../img/ch12/go2_collision.png" alt="The Go2 drawn only with its grey collision primitives: a box trunk, cylinders for the hips and legs, spheres for the feet" width="640">
+<figcaption>The collision geometry (group 3) that MuJoCo actually uses for contacts.</figcaption></figure>
+
+<h2>Rendering the pictures</h2>
+
+<p>Here is the program that produced the three images in this lesson. Nothing in it is new: a free camera
+(<a href="04-06-offscreen-renderer.html">lesson 4.6</a>), geom-group switches in <code>MjvOption</code>, and extra arrow
+geoms added to the scene (<a href="04-09-vis-options-markers.html">lesson 4.9</a>).</p>
+
+<pre data-file="examples/ch12/go2_render.py"><code class="language-python">"""Lesson 12.1: render the Go2 in its 'home' pose from two viewpoints."""
+from pathlib import Path
+
+import mujoco
+from PIL import Image
+
+MENAGERIE = Path(__file__).resolve().parents[2] / "third_party" / "mujoco_menagerie"
+OUT = Path(__file__).resolve().parents[2] / "site" / "img" / "ch12"
+OUT.mkdir(parents=True, exist_ok=True)
+
+model = mujoco.MjModel.from_xml_path(str(MENAGERIE / "unitree_go2" / "scene.xml"))
+data = mujoco.MjData(model)
+mujoco.mj_resetDataKeyframe(model, data, model.key("home").id)
+mujoco.mj_forward(model, data)
+
+cam = mujoco.MjvCamera()
+cam.lookat[:] = data.body("base").xpos
+cam.lookat[2] = 0.18
+
+with mujoco.Renderer(model, height=420, width=640) as renderer:
+    # 1) three-quarter view, normal appearance
+    cam.distance, cam.azimuth, cam.elevation = 1.1, 135, -20
+    renderer.update_scene(data, camera=cam)
+    Image.fromarray(renderer.render()).save(OUT / "go2_home.png")
+
+    # 2) see-through robot with one arrow per hinge axis:
+    #    red = hip abduction (x axis), green = hip/thigh (y), blue = knee/calf (y)
+    opt = mujoco.MjvOption()
+    opt.flags[mujoco.mjtVisFlag.mjVIS_TRANSPARENT] = True
+    opt.geomgroup[:] = 0
+    opt.geomgroup[0] = 1  # floor
+    opt.geomgroup[3] = 1  # simple collision shapes: easier to see the arrows through
+    cam.distance, cam.azimuth, cam.elevation = 1.0, 150, -22
+    renderer.update_scene(data, camera=cam, scene_option=opt)
+    colors = {"hip": [1, 0.2, 0.2, 1], "thigh": [0.2, 0.9, 0.2, 1], "calf": [0.3, 0.5, 1, 1]}
+    scn = renderer.scene
+    for j in range(1, model.njnt):  # skip the free joint (index 0)
+        name = model.joint(j).name            # e.g. "FL_thigh_joint"
+        part = name.split("_")[1]             # "hip", "thigh" or "calf"
+        start = data.xanchor[j]
+        end = start + 0.16 * data.xaxis[j]
+        geom = scn.geoms[scn.ngeom]
+        mujoco.mjv_initGeom(geom, mujoco.mjtGeom.mjGEOM_ARROW, [0, 0, 0], [0, 0, 0],
+                            [0, 0, 0, 1, 0, 0, 0, 1, 0], colors[part])
+        mujoco.mjv_connector(geom, mujoco.mjtGeom.mjGEOM_ARROW, 0.014, start, end)
+        scn.ngeom += 1
+    Image.fromarray(renderer.render()).save(OUT / "go2_joint_axes.png")
+
+    # 3) the collision geometry the physics actually uses (geom group 3)
+    opt = mujoco.MjvOption()
+    opt.geomgroup[:] = 0
+    opt.geomgroup[0] = 1  # the floor lives in group 0
+    opt.geomgroup[3] = 1  # Go2 collision geoms
+    cam.distance, cam.azimuth, cam.elevation = 1.1, 135, -20
+    renderer.update_scene(data, camera=cam, scene_option=opt)
+    Image.fromarray(renderer.render()).save(OUT / "go2_collision.png")
+
+print("saved:", sorted(p.name for p in OUT.glob("go2_*.png")))</code></pre>
+<pre class="output">saved: ['go2_collision.png', 'go2_home.png', 'go2_joint_axes.png']</pre>
+
+<p>Two details worth noticing. First, <code>data.xanchor[j]</code> and <code>data.xaxis[j]</code> give every joint's
+anchor point and axis in world coordinates after <code>mj_forward</code> — handy whenever you need to know where a
+joint actually is. Second, the joint name is split on <code>_</code> to decide the colour: Menagerie's consistent naming
+lets you write code that works for all four legs at once.</p>
+
+<h2>Looking at it interactively</h2>
+
+<p>Open the scene in the viewer (<a href="04-01-interactive-viewer.html">lesson 4.1</a>):</p>
+<pre><code class="language-powershell">.venv\Scripts\python.exe -m mujoco.viewer --mjcf=third_party\mujoco_menagerie\unitree_go2\scene.xml</code></pre>
+
+<p>You'll see the robot start with straight legs and immediately fold into a heap: every <code>ctrl</code> is zero, so
+no motor resists gravity. In the left panel, open <strong>Simulation</strong> and use the <strong>Key</strong> slider and
+<strong>Load key</strong> to jump to <code>home</code> — it still sinks, because the keyframe's ctrl values are tiny
+torques. Then open the <strong>Control</strong> panel (right side) and drag one knee slider towards either end: that leg
+kicks hard, because the slider sets a torque, not an angle. In the <strong>Rendering</strong> panel, turn on contact points and contact forces
+(<a href="06-05-reading-contacts.html">lesson 6.5</a>) and watch the feet.</p>
+
+<div class="callout ros2"><div class="callout-title">Looking ahead to ROS 2</div><p>The Go2 model is derived from Unitree's
+public URDF (<code>unitree_ros</code>), which is what ROS 2 tools such as RViz and <code>robot_state_publisher</code>
+use. The joint names match, so a <code>sensor_msgs/JointState</code> message from a ROS 2 system maps one-to-one onto
+<code>qpos[7:19]</code>. <a href="14-04-urdf-mjcf.html">Lesson 14.4</a> discusses keeping URDF and MJCF in sync.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>The Go2 has 12 joints in its legs. Why is <code>nq</code>
+19 and <code>nv</code> 18?</p>
+<details class="solution"><summary>Show Solution</summary><p>The trunk has a free joint: 7 position numbers (3 for
+position + 4 for the quaternion) and 6 velocity numbers. 7 + 12 = 19, 6 + 12 = 18. The quaternion uses 4 numbers to
+describe 3 rotational degrees of freedom, which is why <code>nq</code> is one larger than <code>nv</code>.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>Which index of <code>data.qpos</code> holds the rear-right
+knee angle? And which index of <code>data.ctrl</code> drives it?</p>
+<details class="solution"><summary>Show Solution</summary><p><code>RR_calf_joint</code> has <code>qposadr=18</code>, so
+<code>data.qpos[18]</code> (the last element). Its velocity is <code>data.qvel[17]</code>. Actuators are listed in the
+same leg order, so it is the last actuator: <code>data.ctrl[11]</code>. Safer than counting: <code>data.joint("RR_calf_joint").qpos</code>
+and <code>data.actuator("RR_calf").ctrl</code>.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>You set <code>data.ctrl[2] = -1.8</code> hoping to bend the
+front-left knee to −1.8 rad. What actually happens?</p>
+<details class="solution"><summary>Show Solution</summary><p>The Go2's actuators are torque motors, so you applied a
+constant torque of −1.8 N·m to the knee. With the robot's weight on the leg that is far too weak; the knee goes wherever
+gravity and contacts push it. To reach an <em>angle</em> you need a position controller — the PD loop of the next
+lesson.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

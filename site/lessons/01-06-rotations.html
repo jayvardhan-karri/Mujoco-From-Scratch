@@ -1,0 +1,408 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="1.6">
+<article class="lesson">
+
+<p>Positions are easy: three numbers, add and subtract. <strong>Orientations</strong> are where 3D gets tricky. There
+are several ways to write down "which way is this drone facing and how is it tilted?", each with strengths and traps,
+and different software picks different ones — sometimes with the same name but a different order of numbers. This
+lesson covers the four representations you'll meet (rotation matrices, Euler angles, axis-angle and quaternions), how
+MuJoCo uses them, and the conversion traps between MuJoCo, SciPy and ROS. It's the most mathematical lesson in the
+chapter; aim for intuition and correct code, not derivations.</p>
+
+<h2>Rotation matrices</h2>
+
+<p>You met them in <a href="01-05-coordinate-frames.html">lesson 1.5</a>: a 3×3 matrix <code>R</code> whose columns are
+a body's x, y, z axes expressed in world coordinates. Multiplying a vector by <code>R</code> rotates it. Here are the
+rotations about single axes, with right-handed positive angles:</p>
+
+<pre data-label="elementary rotations"><code class="language-text">        ⎡1   0    0 ⎤          ⎡ cos  0  sin⎤          ⎡cos  −sin  0⎤
+Rx(a) = ⎢0  cos −sin⎥  Ry(a) = ⎢  0   1   0 ⎥  Rz(a) = ⎢sin   cos  0⎥
+        ⎣0  sin  cos⎦          ⎣−sin  0  cos⎦          ⎣ 0     0   1⎦</code></pre>
+
+<pre data-file="examples/ch01/rotation_matrices.py"><code class="language-python">import numpy as np
+
+
+def rot_x(a):
+    c, s = np.cos(a), np.sin(a)
+    return np.array([[1, 0, 0], [0, c, -s], [0, s, c]])
+
+
+def rot_z(a):
+    c, s = np.cos(a), np.sin(a)
+    return np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]])
+
+
+Rz = rot_z(np.radians(90))
+v = np.array([1.0, 0.0, 0.0])
+print("Rz(90) @ x-axis =", (Rz @ v).round(6))          # x turns into y
+
+# The columns of R are the body's axes written in world coordinates.
+print("columns of Rz(90):\n", Rz.round(6))
+
+# A rotation matrix is orthonormal: R^T R = I, and det(R) = +1
+print("R^T R = I ?", np.allclose(Rz.T @ Rz, np.eye(3)), "  det =", round(np.linalg.det(Rz), 6))
+
+# Order matters: rotating about x then z is not the same as z then x.
+Rx = rot_x(np.radians(90))
+a = Rz @ Rx @ v
+b = Rx @ Rz @ v
+print("Rz @ Rx @ v =", a.round(6), "   Rx @ Rz @ v =", b.round(6))
+
+# Undo a rotation with the transpose
+w = Rz @ v
+print("Rz.T @ (Rz @ v) =", (Rz.T @ w).round(6))</code></pre>
+
+<pre class="output">Rz(90) @ x-axis = [0. 1. 0.]
+columns of Rz(90):
+ [[ 0. -1.  0.]
+ [ 1.  0.  0.]
+ [ 0.  0.  1.]]
+R^T R = I ? True   det = 1.0
+Rz @ Rx @ v = [0. 1. 0.]    Rx @ Rz @ v = [0. 0. 1.]
+Rz.T @ (Rz @ v) = [1. 0. 0.]</pre>
+
+<p>Three properties to remember:</p>
+<ul>
+<li><strong>Orthonormal</strong>: the columns are unit length and mutually perpendicular, so
+<code>Rᵀ R = I</code> — which means <strong><code>Rᵀ</code> is the inverse</strong> of <code>R</code>. Undoing a rotation
+is just a transpose (the last line). The determinant is +1 (a determinant of −1 would be a mirror, not a rotation).</li>
+<li><strong>Order matters</strong>: <code>Rz @ Rx</code> and <code>Rx @ Rz</code> send the same vector to different
+places. Hold a book and try it: 90° about x then 90° about z ends differently from the reverse.</li>
+<li>They're <strong>unambiguous and easy to use</strong> (just <code>@</code>), but nine numbers for three degrees of
+freedom is redundant, and after many multiplications rounding errors make them slightly non-orthonormal.</li>
+</ul>
+
+<p>MuJoCo gives you rotation matrices as <code>data.xmat</code> (bodies), <code>data.geom_xmat</code>,
+<code>data.site_xmat</code>, each row-major with 9 numbers per object — <code>.reshape(3, 3)</code> them.</p>
+
+<h2>Euler angles</h2>
+
+<p><strong>Euler angles</strong> describe an orientation as three successive rotations about coordinate axes. They're
+the most intuitive for humans — "yaw 30°, pitch 10°, roll 5°" — and the format you'll often type in by hand. For
+vehicles, the usual convention is:</p>
+<ul>
+<li><strong>yaw</strong> ψ about z (heading), then <strong>pitch</strong> θ about the new y (nose up/down), then
+<strong>roll</strong> φ about the new x (bank), so <code>R = Rz(yaw) · Ry(pitch) · Rx(roll)</code>.</li>
+</ul>
+
+<p>The catch is that "Euler angles" is not one thing. There are 12 possible axis orders (xyz, zyx, zxz, …), and each can
+be <strong>intrinsic</strong> (each rotation about the <em>body's new</em> axes) or <strong>extrinsic</strong> (about the
+<em>fixed world</em> axes). Three numbers are meaningless unless you know the convention. (A useful fact: intrinsic
+z-y-x equals extrinsic x-y-z — same matrix product, read in opposite directions.)</p>
+
+<div class="callout warning"><div class="callout-title">Warning: upper and lower case mean opposite things</div>
+<p>In MuJoCo (<code>mju_euler2Quat</code> and the MJCF <code>&lt;compiler eulerseq&gt;</code>), <strong>lowercase
+= intrinsic</strong> (axes rotate with the body) and uppercase = extrinsic. In SciPy's <code>Rotation.from_euler</code> it's
+the reverse: <strong>uppercase = intrinsic</strong>, lowercase = extrinsic. So MuJoCo's <code>"zyx"</code> equals SciPy's
+<code>"ZYX"</code>. MJCF's default <code>eulerseq</code> is <code>"xyz"</code> (intrinsic) and its angles are in
+<strong>degrees</strong> unless <code>&lt;compiler angle="radian"/&gt;</code> (<a href="02-05-pos-orientation.html">lesson
+2.5</a>).</p></div>
+
+<h3>Gimbal lock</h3>
+
+<p>Euler angles have a deeper flaw. When the middle rotation reaches ±90° (pitch straight up for yaw-pitch-roll), the
+first and third rotations end up turning about the <em>same</em> axis, and one degree of freedom vanishes. This is
+<strong>gimbal lock</strong>:</p>
+
+<pre data-file="examples/ch01/euler_gimbal_lock.py"><code class="language-python"># Euler angles: one convention, and the gimbal-lock problem.
+import numpy as np
+
+
+def rot_x(a):
+    c, s = np.cos(a), np.sin(a)
+    return np.array([[1, 0, 0], [0, c, -s], [0, s, c]])
+
+
+def rot_y(a):
+    c, s = np.cos(a), np.sin(a)
+    return np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]])
+
+
+def rot_z(a):
+    c, s = np.cos(a), np.sin(a)
+    return np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]])
+
+
+def rpy_to_matrix(roll, pitch, yaw):
+    """Aerospace / ROS convention: yaw about z, then pitch about the new y, then roll about the new x."""
+    return rot_z(yaw) @ rot_y(pitch) @ rot_x(roll)
+
+
+d = np.radians
+R1 = rpy_to_matrix(d(10), d(20), d(30))
+print("roll=10, pitch=20, yaw=30:\n", R1.round(3))
+
+# Gimbal lock: at pitch = 90 deg, roll and yaw turn about the same axis.
+A = rpy_to_matrix(d(40), d(90), d(10))
+B = rpy_to_matrix(d(30), d(90), d(0))
+C = rpy_to_matrix(d(0), d(90), d(-30))
+print("A == B ?", np.allclose(A, B), "  A == C ?", np.allclose(A, C))
+print("(roll, yaw) = (40, 10), (30, 0) and (0, -30) all give the same orientation")</code></pre>
+
+<pre class="output">roll=10, pitch=20, yaw=30:
+ [[ 0.814 -0.441  0.379]
+ [ 0.47   0.883  0.018]
+ [-0.342  0.163  0.925]]
+A == B ? True   A == C ? True
+(roll, yaw) = (40, 10), (30, 0) and (0, -30) all give the same orientation</pre>
+
+<p>At pitch = 90°, only <em>roll − yaw</em> matters: (40, 10), (30, 0) and (0, −30) are all "30", so all three give the
+same orientation. Consequences: converting a matrix back to Euler angles has infinitely many answers there, and near
+that pitch, tiny orientation changes can make the angles jump wildly. Fine for displaying a drone's attitude to a human;
+dangerous inside a controller or a neural network's input.</p>
+
+<h2>Axis-angle</h2>
+
+<p>Every rotation, however complicated, is equivalent to a single rotation by some angle θ about some unit axis
+<b>n</b> (Euler's rotation theorem). "90° about z" is axis-angle. It's intuitive and compact, and it's what angular
+velocity looks like: an axis times a rate. MJCF accepts it (<code>axisangle="0 0 1 90"</code>).</p>
+
+<h2>Quaternions</h2>
+
+<p>A unit <strong>quaternion</strong> is four numbers built from axis-angle:</p>
+
+<p style="text-align:center"><strong>q = [w, x, y, z] = [cos(θ/2), nₓ·sin(θ/2), n_y·sin(θ/2), n_z·sin(θ/2)]</strong></p>
+
+<p>You don't need quaternion algebra to use them. What matters:</p>
+<ul>
+<li>Four numbers with length 1. <strong>No gimbal lock</strong>, cheap to compose, easy to re-normalise. That's why
+MuJoCo, game engines, ROS and flight controllers store orientation as quaternions.</li>
+<li>The identity (no rotation) is <strong>[1, 0, 0, 0]</strong> in MuJoCo's order.</li>
+<li><strong>q and −q are the same rotation</strong> (rotating by θ about n equals rotating by 360°−θ about −n). So two
+different-looking quaternions can be equal orientations — compare orientations by angle, not by subtracting
+quaternions.</li>
+<li>The inverse (conjugate) negates x, y, z: [w, −x, −y, −z].</li>
+</ul>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div>
+<p>MuJoCo quaternions are ordered <strong>[w, x, y, z]</strong> — scalar first. You'll see them in
+<code>data.qpos[3:7]</code> for a free joint, <code>data.xquat</code> for every body, the MJCF <code>quat</code>
+attribute, and keyframes.</p></div>
+
+<h3>MuJoCo's quaternion helpers</h3>
+
+<p>MuJoCo's C library includes small rotation utilities (prefix <code>mju_</code>, "MuJoCo utility"), available in
+Python. Like most MuJoCo functions, they write their result into an output array you pass first:</p>
+
+<pre data-file="examples/ch01/quaternions_mujoco.py"><code class="language-python"># Quaternions with MuJoCo's own helper functions. MuJoCo order: [w, x, y, z].
+import mujoco
+import numpy as np
+
+# 1. Axis-angle -&gt; quaternion: 90 degrees about +z
+q_yaw = np.zeros(4)
+mujoco.mju_axisAngle2Quat(q_yaw, np.array([0.0, 0.0, 1.0]), np.radians(90))
+print("90 deg about z  :", q_yaw.round(6))          # [cos 45, 0, 0, sin 45]
+
+# 2. Euler angles -&gt; quaternion ("xyz" = intrinsic x, then y, then z, like MJCF's default)
+q_euler = np.zeros(4)
+mujoco.mju_euler2Quat(q_euler, np.radians([0.0, 0.0, 90.0]), "xyz")
+print("euler 0 0 90    :", q_euler.round(6))        # same rotation, same quaternion
+
+# 3. Quaternion -&gt; rotation matrix (MuJoCo fills 9 numbers, row by row)
+mat = np.zeros(9)
+mujoco.mju_quat2Mat(mat, q_yaw)
+print("as a matrix:\n", mat.reshape(3, 3).round(6))
+
+# 4. Rotate a vector
+v = np.zeros(3)
+mujoco.mju_rotVecQuat(v, np.array([1.0, 0.0, 0.0]), q_yaw)
+print("x-axis rotated  :", v.round(6) + 0.0)   # + 0.0 turns -0.0 into 0.0
+
+# 5. Compose rotations: first q_yaw, then 90 deg about the NEW x axis -&gt; q_yaw * q_roll
+q_roll = np.zeros(4)
+mujoco.mju_axisAngle2Quat(q_roll, np.array([1.0, 0.0, 0.0]), np.radians(90))
+q_total = np.zeros(4)
+mujoco.mju_mulQuat(q_total, q_yaw, q_roll)
+print("yaw then roll   :", q_total.round(6))
+
+# 6. q and -q are the same rotation; the inverse (conjugate) undoes a rotation
+mujoco.mju_rotVecQuat(v, np.array([1.0, 0.0, 0.0]), -q_yaw)
+print("rotated by -q   :", v.round(6) + 0.0)
+q_inv = np.zeros(4)
+mujoco.mju_negQuat(q_inv, q_yaw)
+print("inverse of q    :", q_inv.round(6) + 0.0)
+print("identity        :", np.array([1.0, 0, 0, 0]), "norm of q_total:", np.linalg.norm(q_total))</code></pre>
+
+<pre class="output">90 deg about z  : [0.707107 0.       0.       0.707107]
+euler 0 0 90    : [0.707107 0.       0.       0.707107]
+as a matrix:
+ [[ 0. -1.  0.]
+ [ 1.  0.  0.]
+ [ 0.  0.  1.]]
+x-axis rotated  : [0. 1. 0.]
+yaw then roll   : [0.5 0.5 0.5 0.5]
+rotated by -q   : [0. 1. 0.]
+inverse of q    : [ 0.707107  0.        0.       -0.707107]
+identity        : [1. 0. 0. 0.] norm of q_total: 1.0000000000000002</pre>
+
+<ul>
+<li><code>mju_axisAngle2Quat(q, axis, angle)</code> and <code>mju_euler2Quat(q, euler, seq)</code> both produce
+[cos 45°, 0, 0, sin 45°] = [0.7071, 0, 0, 0.7071] for 90° about z.</li>
+<li><code>mju_quat2Mat(mat9, q)</code> gives the same matrix as <code>Rz(90°)</code> earlier.
+<code>mju_rotVecQuat(res, vec, q)</code> rotates a vector: x → y.</li>
+<li><code>mju_mulQuat(res, q1, q2)</code> composes: <code>q1 * q2</code> means "rotate by q1, then by q2 about the
+<em>new</em> (body) axes" — like <code>R1 @ R2</code>. Yaw 90° then roll 90° gives [0.5, 0.5, 0.5, 0.5], a 120° turn
+about the (1, 1, 1) diagonal (try it with a book!).</li>
+<li>Rotating by <code>-q_yaw</code> gave the same result as <code>q_yaw</code>; <code>mju_negQuat</code> gives the
+inverse. Other useful helpers: <code>mju_mat2Quat</code>, <code>mju_quat2Vel</code>, <code>mju_subQuat</code>,
+<code>mju_normalize4</code>.</li>
+</ul>
+
+<p>Here they are in a simulation: setting a free body's orientation from yaw/pitch/roll and reading it back in every
+form MuJoCo offers:</p>
+
+<pre data-file="examples/ch01/quat_in_simulation.py"><code class="language-python"># Set a free body's orientation from roll/pitch/yaw, then read it back in several forms.
+import mujoco
+import numpy as np
+from scipy.spatial.transform import Rotation
+
+XML = """
+&lt;mujoco&gt;
+  &lt;worldbody&gt;
+    &lt;body name="drone" pos="0 0 1"&gt;
+      &lt;freejoint/&gt;
+      &lt;geom type="box" size="0.1 0.1 0.02"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;
+"""
+model = mujoco.MjModel.from_xml_string(XML)
+data = mujoco.MjData(model)
+
+# Yaw 30 deg, then pitch 10 deg, then roll 5 deg (intrinsic z-y-x = the usual roll/pitch/yaw).
+q = np.zeros(4)
+mujoco.mju_euler2Quat(q, np.radians([30.0, 10.0, 5.0]), "zyx")
+data.qpos[3:7] = q                       # a free joint's orientation lives in qpos[3:7], [w, x, y, z]
+mujoco.mj_forward(model, data)
+
+print("qpos quaternion [w,x,y,z]:", data.qpos[3:7].round(4))
+print("xquat           [w,x,y,z]:", data.body("drone").xquat.round(4))
+print("xmat:\n", data.body("drone").xmat.reshape(3, 3).round(4))
+
+r = Rotation.from_quat(data.body("drone").xquat, scalar_first=True)
+print("back to yaw/pitch/roll (deg):", r.as_euler("ZYX", degrees=True).round(4))
+
+x, y, z, w = r.as_quat()                 # SciPy default order = ROS geometry_msgs order
+print(f"for a ROS Quaternion message: x={x:.4f} y={y:.4f} z={z:.4f} w={w:.4f}")</code></pre>
+
+<pre class="output">qpos quaternion [w,x,y,z]: [0.9623 0.0194 0.0954 0.2539]
+xquat           [w,x,y,z]: [0.9623 0.0194 0.0954 0.2539]
+xmat:
+ [[ 0.8529 -0.485   0.1934]
+ [ 0.4924  0.8703  0.011 ]
+ [-0.1736  0.0858  0.9811]]
+back to yaw/pitch/roll (deg): [30. 10.  5.]
+for a ROS Quaternion message: x=0.0194 y=0.0954 z=0.2539 w=0.9623</pre>
+
+<p>The quaternion we wrote into <code>qpos[3:7]</code> comes back unchanged in <code>xquat</code> (because this body
+hangs directly off the world), <code>xmat</code> is the same orientation as a matrix, and SciPy's intrinsic
+<code>"ZYX"</code> recovers yaw 30°, pitch 10°, roll 5° — note MuJoCo's lowercase <code>"zyx"</code> and SciPy's
+uppercase <code>"ZYX"</code> meaning the same thing.</p>
+
+<h2>The SciPy order trap: [x, y, z, w]</h2>
+
+<p><code>scipy.spatial.transform.Rotation</code> is a convenient Swiss-army knife for rotations: conversions between all
+the representations, composition, interpolation. But by default it orders quaternions <strong>[x, y, z, w]</strong> —
+scalar <em>last</em>. Feed it a MuJoCo quaternion unchanged and it silently computes a different rotation:</p>
+
+<pre data-file="examples/ch01/scipy_quat_order.py"><code class="language-python"># SciPy's Rotation uses [x, y, z, w] by default; MuJoCo uses [w, x, y, z]. Mixing them up is silent.
+import numpy as np
+from scipy.spatial.transform import Rotation
+
+q_mj = np.array([np.cos(np.pi / 4), 0.0, 0.0, np.sin(np.pi / 4)])   # MuJoCo: 90 deg about z, [w, x, y, z]
+
+wrong = Rotation.from_quat(q_mj)                        # BUG: SciPy reads it as [x, y, z, w]
+print("wrong :", wrong.as_euler("xyz", degrees=True).round(3), "(roll, pitch, yaw in deg)")
+
+right = Rotation.from_quat(q_mj, scalar_first=True)     # FIX 1: tell SciPy the scalar comes first
+print("right :", right.as_euler("xyz", degrees=True).round(3))
+
+right2 = Rotation.from_quat(np.roll(q_mj, -1))          # FIX 2: reorder [w,x,y,z] -&gt; [x,y,z,w]
+print("right2:", right2.as_euler("xyz", degrees=True).round(3))
+
+# Going back to MuJoCo order
+r = Rotation.from_euler("xyz", [0, 0, 90], degrees=True)
+print("as_quat()                 :", r.as_quat().round(6), " &lt;- [x, y, z, w]")
+print("as_quat(scalar_first=True):", r.as_quat(scalar_first=True).round(6), " &lt;- [w, x, y, z] for MuJoCo")
+print("rotation matrix:\n", right.as_matrix().round(6))</code></pre>
+
+<pre class="output">wrong : [90.  0.  0.] (roll, pitch, yaw in deg)
+right : [ 0.  0. 90.]
+right2: [ 0.  0. 90.]
+as_quat()                 : [0.       0.       0.707107 0.707107]  &lt;- [x, y, z, w]
+as_quat(scalar_first=True): [0.707107 0.       0.       0.707107]  &lt;- [w, x, y, z] for MuJoCo
+rotation matrix:
+ [[ 0. -1.  0.]
+ [ 1.  0.  0.]
+ [ 0.  0.  1.]]</pre>
+
+<p>The bug is nasty because the wrong answer looks plausible: our 90° yaw became a 90° <em>roll</em>. Two fixes:</p>
+<ul>
+<li>Since SciPy 1.14, <code>from_quat</code> and <code>as_quat</code> accept <code>scalar_first=True</code>, which means
+MuJoCo's order. The course venv has SciPy 1.18.1, so use this.</li>
+<li>With any version, reorder by hand: <code>np.roll(q_mj, -1)</code> turns [w, x, y, z] into [x, y, z, w]; and
+<code>np.roll(q_scipy, 1)</code> goes back.</li>
+</ul>
+
+<div class="callout ros2"><div class="callout-title">Looking ahead to ROS 2</div>
+<p>ROS's <code>geometry_msgs/msg/Quaternion</code> has fields <code>x, y, z, w</code>, and tf2, Eigen's
+coefficient storage, and SciPy's default all put w last; <code>tf_transformations.quaternion_from_euler</code> returns
+[x, y, z, w] too. MuJoCo, and MuJoCo-based tools, put w first. At every MuJoCo ↔ ROS boundary, convert explicitly — for
+example <code>msg.x, msg.y, msg.z = q[1], q[2], q[3]; msg.w = q[0]</code> — and test with a non-symmetric rotation
+(a pure 90° yaw like above, where swapping w and z still gives a valid unit quaternion, is a great test case).</p></div>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>PX4 stores attitude quaternions as [w, x, y, z] like MuJoCo, but in the NED/FRD frames (z <em>down</em>), while ROS
+uses ENU/FLU (z up), and MAVROS converts between them. So moving an attitude between MuJoCo, ROS and PX4 can involve both
+a reorder <em>and</em> a frame change. Write one small, tested conversion function per boundary and never inline it. For
+control, use quaternions or rotation matrices internally (no gimbal lock when your drone flips!), and convert to
+roll/pitch/yaw only for logging and display.</p></div>
+
+<h2>Which representation when?</h2>
+
+<table>
+<tr><th>Representation</th><th>Numbers</th><th>Good for</th><th>Watch out for</th></tr>
+<tr><td>Rotation matrix</td><td>9</td><td>Rotating vectors, frame changes (<code>R @ v</code>, <code>R.T @ v</code>)</td><td>Redundant; drifts from orthonormal</td></tr>
+<tr><td>Euler angles</td><td>3</td><td>Typing by hand, displaying to humans</td><td>Convention chaos; gimbal lock</td></tr>
+<tr><td>Axis-angle</td><td>3–4</td><td>Intuition, angular velocity, small rotations</td><td>Awkward to compose</td></tr>
+<tr><td>Quaternion</td><td>4</td><td>Storage, composition, interpolation, MuJoCo state</td><td>[w,x,y,z] vs [x,y,z,w]; q ≡ −q</td></tr>
+</table>
+
+<p>For further reading, the MuJoCo docs' <a href="https://mujoco.readthedocs.io/en/latest/programming/simulation.html">Simulation</a>
+chapter covers the utility functions, and the SciPy
+<a href="https://docs.scipy.org/doc/scipy/reference/generated/scipy.spatial.transform.Rotation.html">Rotation</a> page
+documents every conversion.</p>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>Write the MuJoCo quaternion for a rotation of 180° about
+the x axis.</p>
+<details class="solution"><summary>Show Solution</summary><p>θ = 180°, so cos(90°) = 0 and sin(90°) = 1:
+<strong>[0, 1, 0, 0]</strong> (and [0, −1, 0, 0] is the same rotation).</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>A colleague passes <code>data.xquat[1]</code> straight to
+<code>Rotation.from_quat(...)</code> and the drone's reported attitude looks "almost right but weird". What's wrong, and
+how do you fix it?</p>
+<details class="solution"><summary>Show Solution</summary><p>SciPy expects [x, y, z, w] by default; MuJoCo gives
+[w, x, y, z]. Use <code>Rotation.from_quat(data.xquat[1], scalar_first=True)</code> or
+<code>Rotation.from_quat(np.roll(data.xquat[1], -1))</code>.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>Why is a controller that computes errors in roll/pitch/yaw
+risky for an acrobatic drone?</p>
+<details class="solution"><summary>Show Solution</summary><p>Near pitch ±90° Euler angles hit gimbal lock: roll and
+yaw become indistinguishable, and the angles can jump discontinuously for tiny attitude changes, producing huge
+spurious errors. Quaternion- or rotation-matrix-based attitude errors don't have this problem.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

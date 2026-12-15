@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="9.x">
+<article class="lesson">
+
+<p>You can now take a professionally built robot model, understand it, drive it, and drop it into a world of your own.
+That is the bridge between "MuJoCo the toolkit" (chapters 2–8) and "MuJoCo for robotics" (chapters 10–12).</p>
+
+<h2>Chapter review</h2>
+<ul>
+<li><a href="09-01-menagerie-intro.html">9.1 What is MuJoCo Menagerie?</a> A curated library of robot models by Google
+DeepMind. Each folder has <code>&lt;robot&gt;.xml</code> (robot only), <code>scene.xml</code> (robot + floor + lights),
+sometimes MJX variants, an <code>assets/</code> folder, a README with derivation steps and its own <code>LICENSE</code>
+(Apache-2.0, BSD-2/3 or MIT for the robots we use). Clone it with git, or <code>pip install mujoco-menagerie</code>. Don't
+edit the files in place.</li>
+<li><a href="09-02-exploring-a-robot.html">9.2 Exploring an unknown robot model</a>. <code>inspect_model.py</code> reads the
+compiled model: body tree, joints with ranges and <code>qpos</code>/<code>qvel</code> addresses, actuators classified
+from <code>gainprm</code>/<code>biasprm</code>, sensors, sites, cameras, keyframes, total mass. Default classes in the XML
+explain where values come from.</li>
+<li><a href="09-03-franka-panda.html">9.3 Driving a robot arm: the Franka Panda</a>. The Panda's actuators are position
+servos (ctrl = target angle); the gripper is 0…255. Reset from the <code>home</code> keyframe to get consistent
+<code>qpos</code> and <code>ctrl</code>. Use minimum-jerk trajectories, not steps. Position servos sag under gravity
+(error = τ<sub>g</sub>/kp) and lag moving targets (error ≈ kv/kp · q̇).</li>
+<li><a href="09-04-robots-in-arena.html">9.4 Putting Menagerie robots in your own arena</a>. <code>arena.attach(robot,
+prefix=..., frame=... or site=...)</code> brings in a robot with prefixed names; set physics options in the parent;
+attach grippers at <code>attachment_site</code>; combine keyframes per prefix. Alternatives: <code>&lt;include&gt;</code>
+(no prefix, mind <code>meshdir</code>) and XML <code>&lt;model&gt;</code> + <code>&lt;attach&gt;</code>.</li>
+</ul>
+
+<h2>Glossary</h2>
+<table>
+<tr><th>Term</th><th>Meaning</th></tr>
+<tr><td>Menagerie</td><td>DeepMind's curated collection of MuJoCo robot models.</td></tr>
+<tr><td>scene file</td><td>Small XML that includes a robot and adds floor, lights, skybox.</td></tr>
+<tr><td>position servo</td><td>Actuator with force = kp·(ctrl − q) − kv·q̇; <code>ctrl</code> is a target position.</td></tr>
+<tr><td>transmission</td><td>What an actuator acts on: a joint, tendon, site, body… (<code>model.actuator_trntype</code>).</td></tr>
+<tr><td>sag</td><td>Steady error of a position servo under a constant load such as gravity: τ/kp.</td></tr>
+<tr><td>trajectory</td><td>A desired position as a function of time, fed to the controller step by step.</td></tr>
+<tr><td>minimum-jerk</td><td>Blend 10s³ − 15s⁴ + 6s⁵: smooth start and stop (zero velocity and acceleration).</td></tr>
+<tr><td>attachment site</td><td>Site on an arm's flange where a gripper or tool is attached.</td></tr>
+<tr><td>prefix</td><td>String prepended to every name of an attached model, e.g. <code>panda/joint1</code>.</td></tr>
+<tr><td>attach conflict</td><td>Parent and child specs disagree on a global option; the parent wins by default.</td></tr>
+</table>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+
+<div class="question"><p><strong>Question #1</strong></p><p>Which of these should you pass to
+<code>MjSpec.from_file</code> if you want to attach a Go2 to your own terrain: <code>go2.xml</code>,
+<code>scene.xml</code> or <code>go2_mjx.xml</code>?</p>
+<details class="solution"><summary>Show Solution</summary><p><code>go2.xml</code>. <code>scene.xml</code> brings its own floor
+and lights; <code>go2_mjx.xml</code> is the simplified variant tuned for MJX/GPU simulation (fine for training, but use the
+normal model unless you have a reason).</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p><code>inspect_model.py</code> prints, for an actuator:
+<code>position servo (kp=500, kv=100); ctrlrange [-6.2831, 6.2831]; forcerange [-28.0, 28.0]</code>. If the joint must
+hold a 10 N·m gravity load, how large is the steady-state error, and what is the largest load it can hold at all?</p>
+<details class="solution"><summary>Show Solution</summary><p>10/500 = 0.02 rad. The force limit is 28 N·m, so above a
+28 N·m load the servo saturates and the joint can't be held, however large the error. (This is a UR5e wrist actuator.)</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>What does this print, and why?</p>
+<pre><code class="language-python">arena = build_arena()
+add_panda(arena, pos=[0, 0, 0.4], prefix="robot/")
+model = arena.compile()
+print(model.joint("joint1").id)</code></pre>
+<details class="solution"><summary>Show Solution</summary><p>Nothing useful: it raises a <code>KeyError</code> ("Invalid name
+'joint1'. Valid names: [... 'robot/joint1', ...]"), because attaching prefixed every name. Use
+<code>model.joint("robot/joint1")</code>.</p></details></div>
+
+<div class="question"><p><strong>Question #4</strong></p><p>Your arena attaches the Robotiq 2F-85 but you forgot to set
+<code>cone</code> and <code>impratio</code>. Will the model compile? What will be different?</p>
+<details class="solution"><summary>Show Solution</summary><p>It compiles, with an "Attach conflict" warning, and uses the
+parent's defaults (pyramidal cone, impratio 1). Grasps will slip more easily than the gripper's authors intended — lesson
+10.6 measures how much this matters.</p></details></div>
+
+<div class="question"><p><strong>Question #5 (programming)</strong></p><p>Put a Robotiq 2F-85 on a Franka FR3 (it has an
+<code>attachment_site</code>), add a floor, reset to the FR3's <code>home</code> keyframe, close the gripper for 1 s and
+print the actuator names and the position of the gripper's <code>pinch</code> site.</p>
+<details class="solution"><summary>Show Solution</summary>
+<pre data-file="examples/ch09/ex_fr3_robotiq.py"><code class="language-python">"""Exercise solution: a Robotiq 2F-85 on a Franka FR3, closed for one second."""
+from pathlib import Path
+
+import mujoco
+
+MENAGERIE = Path(__file__).resolve().parents[2] / "third_party" / "mujoco_menagerie"
+fr3 = mujoco.MjSpec.from_file(str(MENAGERIE / "franka_fr3" / "fr3.xml"))
+gripper = mujoco.MjSpec.from_file(str(MENAGERIE / "robotiq_2f85" / "2f85.xml"))
+fr3.option.cone = mujoco.mjtCone.mjCONE_ELLIPTIC      # what the 2F-85 asks for
+fr3.option.impratio = 10
+fr3.attach(gripper, prefix="gripper/", site=fr3.site("attachment_site"))
+fr3.worldbody.add_geom(type=mujoco.mjtGeom.mjGEOM_PLANE, size=[2, 2, 0.1])   # a floor
+
+model = fr3.compile()
+data = mujoco.MjData(model)
+mujoco.mj_resetDataKeyframe(model, data, model.key("home").id)
+print("nu =", model.nu, [model.actuator(i).name for i in range(model.nu)])
+data.actuator("gripper/fingers_actuator").ctrl = 255   # 255 = closed for the 2F-85
+for _ in range(500):
+    mujoco.mj_step(model, data)
+print("pinch site at", data.site("gripper/pinch").xpos.round(3))
+print("driver joint =", round(data.joint("gripper/right_driver_joint").qpos[0], 3), "rad")</code></pre>
+<pre class="output">nu = 8 ['fr3_joint1', 'fr3_joint2', 'fr3_joint3', 'fr3_joint4', 'fr3_joint5', 'fr3_joint6', 'fr3_joint7', 'gripper/fingers_actuator']
+pinch site at [ 0.554 -0.     0.461]
+driver joint = 0.782 rad</pre>
+<p>The FR3's actuators are called <code>fr3_joint1</code>… (not <code>actuator1</code>… like the Panda's): always inspect
+before you assume. The driver joint approaches its 0.8 rad limit because there is nothing between the fingers.</p>
+</details></div>
+
+<div class="question"><p><strong>Question #6 (programming)</strong></p><p>In lesson 9.3 the position servos lagged moving
+targets by about (kv/kp)·q̇. Fix it without changing the model: command
+<code>ctrl = q_des + (kv/kp)·q̇_des</code> (read kp and kv from <code>model.actuator_biasprm</code>) and compare the
+worst tracking error with and without this "lead" on a 2 s minimum-jerk move.</p>
+<details class="solution"><summary>Show Solution</summary>
+<pre data-file="examples/ch09/ex_lead_compensation.py"><code class="language-python">"""Exercise solution: remove the velocity lag of a position servo by 'leading' the target.
+
+A position actuator makes force = kp * (ctrl - q) - kv * qdot. While the joint follows a
+trajectory at speed qdot_des, the kv term only vanishes if ctrl is ahead of q_des by
+(kv / kp) * qdot_des. So we command ctrl = q_des + (kv / kp) * qdot_des.
+"""
+from pathlib import Path
+
+import mujoco
+import numpy as np
+
+MENAGERIE = Path(__file__).resolve().parents[2] / "third_party" / "mujoco_menagerie"
+model = mujoco.MjModel.from_xml_path(str(MENAGERIE / "franka_emika_panda" / "scene.xml"))
+HOME = model.key("home").qpos[:7].copy()
+GOAL = np.array([0.8, 0.4, 0.0, -1.8, 0.0, 2.2, 0.0])
+T = 2.0
+kp = -model.actuator_biasprm[:7, 1]               # 4500, 4500, 3500, ...
+kv = -model.actuator_biasprm[:7, 2]               # 450, 450, 350, ...
+
+for lead in [False, True]:
+    data = mujoco.MjData(model)
+    mujoco.mj_resetDataKeyframe(model, data, model.key("home").id)
+    worst = np.zeros(7)
+    while data.time &lt; T:
+        s = data.time / T
+        q_des = HOME + (GOAL - HOME) * (10 * s**3 - 15 * s**4 + 6 * s**5)
+        qd_des = (GOAL - HOME) * (30 * s**2 - 60 * s**3 + 30 * s**4) / T
+        data.ctrl[:7] = q_des + (kv / kp) * qd_des if lead else q_des
+        mujoco.mj_step(model, data)
+        worst = np.maximum(worst, np.abs(data.qpos[:7] - q_des))
+    print(f"lead={lead!s:5}: max tracking error per joint (mrad) = {(worst * 1000).round(1)}")</code></pre>
+<pre class="output">lead=False: max tracking error per joint (mrad) = [72.5 28.3  0.5 14.3  0.4 58.1 71.2]
+lead=True : max tracking error per joint (mrad) = [1.3 9.7 0.5 6.8 0.4 1.1 1.1]</pre>
+<p>With the lead, the servo's damping term and the extra target offset cancel while the joint moves at the desired speed,
+so the lag disappears: joint1's worst error drops from 72.5 to 1.3 mrad. Joints 2 and 4 keep a few mrad — that's
+gravity sag and the arm's own inertia, which only a model-based controller removes (chapter 10). This trick is a
+<em>velocity feed-forward</em>, a first taste of feed-forward control.</p>
+</details></div>
+</div>
+
+</article>
+</body>
+</html>

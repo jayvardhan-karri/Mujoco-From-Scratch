@@ -1,0 +1,343 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="6.7">
+<article class="lesson">
+
+<p>MuJoCo is fast — fast enough that a single CPU core can simulate a simple robot hundreds of times faster than real
+time. When you train RL policies, which need millions of simulation steps, and then speed suddenly matters
+a lot. This lesson shows you how to measure simulation speed, which model and option choices make a difference, and
+how to use all of your CPU cores with <code>mujoco.rollout</code> and <code>mujoco.batch</code>.</p>
+
+<div class="callout note"><div class="callout-title">Note</div>
+<p>All numbers in this lesson were measured on the author's laptop (AMD Ryzen 9 5900HX, 8 cores / 16 threads, Windows
+11, MuJoCo 4.1.0, Python 3.12) while other programs were running. Your numbers will differ; the <em>ratios</em> between
+them are what matter. Run the scripts yourself.</p></div>
+
+<h2>Measuring speed</h2>
+
+<p>The basic measurement is simple: time many calls to <code>mj_step</code> with <code>time.perf_counter()</code> and
+divide. Two derived numbers are useful: <strong>steps per second</strong>, and the <strong>real-time factor</strong>
+(steps per second × timestep) — how many seconds of simulated time you get per second of computation.</p>
+
+<pre data-file="examples/ch06/benchmark_models.py"><code class="language-python">"""How fast does MuJoCo step different models on this PC? (numbers depend on your CPU)"""
+import time
+from pathlib import Path
+
+import mujoco
+
+ROOT = Path(__file__).resolve().parents[2]
+MENAGERIE = ROOT / "third_party" / "mujoco_menagerie"
+
+BOXES = """
+&lt;mujoco&gt;
+  &lt;worldbody&gt;
+    &lt;geom type="plane" size="2 2 0.1"/&gt;
+    {boxes}
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;
+"""
+
+
+def box_pile(n):
+    """n boxes in a loose column-grid, falling onto the floor and onto each other."""
+    bodies = [f'&lt;body pos="{(i % 4) * 0.12} {(i // 4 % 4) * 0.12} {0.1 + (i // 16) * 0.12}"&gt;'
+              f'&lt;freejoint/&gt;&lt;geom type="box" size="0.05 0.05 0.05"/&gt;&lt;/body&gt;' for i in range(n)]
+    return mujoco.MjModel.from_xml_string(BOXES.format(boxes="\n".join(bodies)))
+
+
+def steps_per_second(model, keyframe=None, seconds=1.0):
+    data = mujoco.MjData(model)
+    if keyframe is not None:
+        mujoco.mj_resetDataKeyframe(model, data, keyframe)
+    for _ in range(500):                         # warm up (and let piles settle into contact)
+        mujoco.mj_step(model, data)
+    n, start = 0, time.perf_counter()
+    while time.perf_counter() - start &lt; seconds:
+        for _ in range(100):
+            mujoco.mj_step(model, data)
+        n += 100
+    rate = n / (time.perf_counter() - start)
+    return rate, data.ncon, rate * model.opt.timestep   # steps/s, contacts, x real time
+
+
+models = {
+    "pendulum (ch05)": (mujoco.MjModel.from_xml_path(str(ROOT / "examples/ch05/pendulum.xml")), None),
+    "16 boxes": (box_pile(16), None),
+    "64 boxes": (box_pile(64), None),
+    "Unitree Go2 (meshes)": (mujoco.MjModel.from_xml_path(str(MENAGERIE / "unitree_go2/scene.xml")), 0),
+    "Skydio X2": (mujoco.MjModel.from_xml_path(str(MENAGERIE / "skydio_x2/scene.xml")), 0),
+}
+print(f"{'model':22s} {'nv':&gt;4s} {'ncon':&gt;5s} {'steps/s':&gt;10s} {'x real time':&gt;12s}")
+for name, (model, key) in models.items():
+    rate, ncon, rt = steps_per_second(model, key)
+    print(f"{name:22s} {model.nv:4d} {ncon:5d} {rate:10,.0f} {rt:12,.0f}")</code></pre>
+<pre class="output">model                    nv  ncon    steps/s  x real time
+pendulum (ch05)           1     0    478,015          956
+16 boxes                 96    64     33,634           67
+64 boxes                384   256      8,109           16
+Unitree Go2 (meshes)     18     7     62,424          125
+Skydio X2                 6     0    308,817        3,088</pre>
+
+<p>The spread is huge: almost half a million steps per second for the one-joint pendulum, a few thousand for a pile of
+64 boxes. The main cost drivers are visible in the columns: the number of degrees of freedom (<code>nv</code>) and
+above all the number of <strong>contacts</strong> (<code>ncon</code>) the solver has to handle. The 64-box pile has
+256 contacts and runs only 16× faster than real time. The Unitree Go2 quadruped (18 DOFs, meshes for visuals,
+simple primitives for collision) runs 125× faster than real time on one core, and the Skydio X2 — one free body, no
+contacts while hovering, and a 10 ms timestep — about 3000×.</p>
+
+<div class="callout note"><div class="callout-title">Note</div>
+<p>The script loads the Go2 and X2 from the course's clone of MuJoCo Menagerie in <code>third_party/mujoco_menagerie</code>
+(lesson <a href="09-01-menagerie-intro.html">9.1</a>). If you don't have it, <code>pip install mujoco-menagerie</code>
+provides the same models through <code>import mujoco_menagerie</code>, or simply delete those two lines from the
+<code>models</code> dictionary.</p></div>
+
+<div class="callout tip"><div class="callout-title">Tip</div>
+<p>To find out <em>where</em> the time goes inside a step, MuJoCo keeps internal timers in <code>data.timer</code>
+(indexed by <code>mujoco.mjtTimer</code>, e.g. <code>mjTIMER_POS_COLLISION</code>, <code>mjTIMER_CONSTRAINT</code>).
+Each entry has <code>.duration</code> (accumulated seconds) and <code>.number</code> (how many times it ran), so
+<code>data.timer[mujoco.mjtTimer.mjTIMER_POS_COLLISION].duration / data.timer[mujoco.mjtTimer.mjTIMER_STEP].duration</code>
+is the fraction of step time spent in collision detection.</p></div>
+
+<h2>What makes a model fast or slow</h2>
+
+<p>Now let's keep the model fixed (64 boxes falling into a pile and settling) and change one option at a time. Each
+measurement is the best of three runs over 1.5 s of simulated time:</p>
+
+<pre data-file="examples/ch06/benchmark_settings.py"><code class="language-python">"""Which settings make a falling 64-box pile faster or slower? (numbers depend on your CPU)"""
+import time
+
+import mujoco
+
+BOXES = "".join(f'&lt;body pos="{(i % 4) * 0.12} {(i // 4 % 4) * 0.12} {0.1 + (i // 16) * 0.12}"&gt;'
+                f'&lt;freejoint/&gt;&lt;geom type="box" size="0.05 0.05 0.05"/&gt;&lt;/body&gt;' for i in range(64))
+XML = f'&lt;mujoco&gt;&lt;worldbody&gt;&lt;geom type="plane" size="2 2 0.1"/&gt;{BOXES}&lt;/worldbody&gt;&lt;/mujoco&gt;'
+
+
+def measure(label, **opt):
+    model = mujoco.MjModel.from_xml_string(XML)
+    for key, value in opt.items():
+        setattr(model.opt, key, value)              # e.g. model.opt.iterations = 10
+    best = 0.0
+    for _ in range(3):                              # best of 3 runs: less noise from other programs
+        data = mujoco.MjData(model)
+        start = time.perf_counter()
+        while data.time &lt; 1.5:                      # the boxes fall, collide and settle
+            mujoco.mj_step(model, data)
+        best = max(best, data.time / (time.perf_counter() - start))
+    print(f"{label:30s} {best:6.1f} x real time  ({best / model.opt.timestep:7,.0f} steps/s)")
+
+
+measure("default (Euler, Newton, 2 ms)")
+measure("timestep 4 ms", timestep=0.004)
+measure("iterations 100 -&gt; 5", iterations=5)
+measure("integrator implicitfast", integrator=mujoco.mjtIntegrator.mjINT_IMPLICITFAST)
+measure("integrator RK4", integrator=mujoco.mjtIntegrator.mjINT_RK4)
+measure("cone elliptic", cone=mujoco.mjtCone.mjCONE_ELLIPTIC)
+measure("solver CG", solver=mujoco.mjtSolver.mjSOL_CG)
+measure("solver PGS", solver=mujoco.mjtSolver.mjSOL_PGS)
+measure("noslip_iterations 10", noslip_iterations=10)</code></pre>
+<pre class="output">default (Euler, Newton, 2 ms)    13.9 x real time  (  6,932 steps/s)
+timestep 4 ms                    27.3 x real time  (  6,817 steps/s)
+iterations 100 -&gt; 5              14.2 x real time  (  7,111 steps/s)
+integrator implicitfast          10.3 x real time  (  5,158 steps/s)
+integrator RK4                    3.7 x real time  (  1,844 steps/s)
+cone elliptic                    13.7 x real time  (  6,826 steps/s)
+solver CG                         8.3 x real time  (  4,136 steps/s)
+solver PGS                        1.8 x real time  (    887 steps/s)
+noslip_iterations 10              5.0 x real time  (  2,494 steps/s)</pre>
+
+<p>What we learn, line by line:</p>
+<ul>
+<li><strong>Timestep</strong>: doubling it to 4 ms costs about the same per step, so you get twice the simulated time
+per second. The cheapest speed-up there is — as long as the model stays stable and accurate
+(<a href="06-06-integrators-stability.html">lesson 6.6</a>).</li>
+<li><strong>Solver iterations</strong>: cutting <code>iterations</code> from 100 to 5 hardly changes anything, because
+the Newton solver usually converges in a couple of iterations anyway. The cap only matters when the solver struggles.
+</li>
+<li><strong>Integrator</strong>: implicitfast costs about a third more time here, RK4 about 4× (four evaluations per step).
+For a robot, implicitfast is usually worth its price (stability); RK4 rarely is.</li>
+<li><strong>Cone</strong>: elliptic cones were about as fast as pyramidal in this test (within measurement noise),
+so their better friction (<a href="06-03-friction.html">lesson 6.3</a>) comes cheap here.</li>
+<li><strong>Solver</strong>: for this contact-rich scene the default Newton solver was fastest, CG about 1.7× slower and
+PGS ~7× slower.</li>
+<li><strong>noslip</strong>: 10 noslip iterations cut the speed by about 3×. Use it only where slip really matters.</li>
+</ul>
+
+<p>Model choices matter at least as much as options:</p>
+<ul>
+<li><strong>Collision geometry</strong>: primitives (sphere, capsule, box) have fast dedicated colliders; meshes need
+the general convex algorithm and are much slower per pair. Collide with primitives, render with meshes
+(<a href="08-02-collision-visual.html">lesson 8.2</a>).</li>
+<li><strong>Filter contacts</strong> you don't need (<a href="06-02-collision-filtering.html">lesson 6.2</a>): every
+pair that is never checked is free.</li>
+<li><strong>Rendering</strong> is often the real bottleneck: rendering a camera image every step can cost far more
+than the physics. Render only every N steps, at a low resolution, and only when you need it.</li>
+<li><strong>Python overhead</strong>: for tiny models, the cost of calling <code>mj_step</code> from Python and doing
+NumPy work per step can rival the physics. That is where the tools below help.</li>
+</ul>
+
+<h2>Many simulations at once: mujoco.rollout</h2>
+
+<p>RL, system identification and sampling-based planning all need <em>many</em> simulations of the same model from
+different starting points. <code>mujoco.rollout.rollout</code> runs them in C, optionally on many threads (one
+<code>MjData</code> per thread), with open-loop controls given in advance:</p>
+
+<pre data-file="examples/ch06/rollout_demo.py"><code class="language-python">"""mujoco.rollout: simulate many trajectories from many initial states, in C, on many threads."""
+import os
+import time
+from pathlib import Path
+
+import mujoco
+import numpy as np
+from mujoco import rollout
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parents[1] / "ch05" / "two_link_arm.xml"))
+NBATCH, NSTEP = 256, 1000                       # 256 arms, 2 s each
+
+# Build 256 initial states with random joint angles (full physics state: time, qpos, qvel, act...)
+spec = mujoco.mjtState.mjSTATE_FULLPHYSICS
+nstate = mujoco.mj_stateSize(model, spec)
+rng = np.random.default_rng(0)
+data = mujoco.MjData(model)
+initial = np.zeros((NBATCH, nstate))
+for i in range(NBATCH):
+    mujoco.mj_resetData(model, data)
+    data.qpos[:] = rng.uniform(-1.0, 1.0, model.nq)
+    mujoco.mj_getState(model, data, initial[i], spec)
+
+# 1) a plain Python loop
+start = time.perf_counter()
+final_loop = np.zeros((NBATCH, model.nq))
+for i in range(NBATCH):
+    mujoco.mj_setState(model, data, initial[i], spec)
+    for _ in range(NSTEP):
+        mujoco.mj_step(model, data)
+    final_loop[i] = data.qpos
+t_loop = time.perf_counter() - start
+print(f"{'Python loop':20s}: {t_loop:6.3f} s  for {NBATCH} x {NSTEP} steps")
+
+# 2) rollout with one MjData (one thread), then 3) with one MjData per thread
+for label, datas in [("rollout, 1 thread", mujoco.MjData(model)),
+                     (f"rollout, {os.cpu_count()} threads", [mujoco.MjData(model) for _ in range(os.cpu_count())])]:
+    start = time.perf_counter()
+    state, sensordata = rollout.rollout(model, datas, initial, nstep=NSTEP)
+    t = time.perf_counter() - start
+    final_qpos = state[:, -1, 1:1 + model.nq]   # state layout: [time, qpos, qvel, ...]
+    same = np.allclose(final_qpos, final_loop)
+    print(f"{label:20s}: {t:6.3f} s  (speed-up vs loop: {t_loop / t:4.1f}x), same result: {same}")
+print("state array shape:", state.shape)</code></pre>
+<pre class="output">Python loop         :  0.747 s  for 256 x 1000 steps
+rollout, 1 thread   :  0.575 s  (speed-up vs loop:  1.3x), same result: True
+rollout, 16 threads :  0.074 s  (speed-up vs loop: 10.1x), same result: True
+state array shape: (256, 1000, 5)</pre>
+
+<p>The states are packed as "full physics" state vectors (<code>mj_getState</code>/<code>mj_setState</code> with
+<code>mjSTATE_FULLPHYSICS</code>: time, qpos, qvel, actuator activations, …), and the result has shape
+(nbatch, nstep, nstate). On one thread, rollout is only a little faster than the Python loop for this small model — the
+physics dominates. On 16 threads it is about 10× faster, and gives bit-for-bit the same result.</p>
+
+<h2>Closed-loop batches: mujoco.batch</h2>
+
+<p><code>rollout</code> needs the controls in advance. If your controller has to look at the state (feedback, or an RL
+policy), use <code>mujoco.batch.Batch</code> (added in MuJoCo 3.17): many copies of one model, stepped together on a
+thread pool, with live NumPy views of their state. You compute the controls for <em>all</em> simulations with one
+vectorized NumPy line, then step them all:</p>
+
+<pre data-file="examples/ch06/batch_demo.py"><code class="language-python">"""mujoco.batch: many copies of one model, stepped together on all CPU cores (closed loop)."""
+import time
+from pathlib import Path
+
+import mujoco
+import mujoco.batch                                # a submodule: import it explicitly
+import numpy as np
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parents[1] / "ch05" / "two_link_arm.xml"))
+NSIM, DECIMATION, NCONTROL = 256, 2, 500            # 256 arms, 250 Hz control for 2 s
+rng = np.random.default_rng(0)
+targets = rng.uniform(-1.0, 1.0, (NSIM, model.nq))  # every arm gets its own target pose
+KP, KD = np.array([60.0, 30.0]), np.array([6.0, 2.0])   # gains from the 5.x exercise
+
+# --- the batch -------------------------------------------------------------
+batch = mujoco.batch.Batch(model, NSIM)             # nthread=0: use all CPUs
+qpos, qvel = batch.bind("qpos"), batch.bind("qvel") # live (NSIM, nq) views
+ctrl, bias = batch.bind("ctrl"), batch.bind("qfrc_bias")
+start = time.perf_counter()
+for _ in range(NCONTROL):
+    ctrl[:] = KP * (targets - qpos) - KD * qvel + bias   # one NumPy line controls all 256 arms
+    batch.step(nstep=DECIMATION)
+t_batch = time.perf_counter() - start
+err_batch = np.abs(targets - qpos).max()
+
+# --- the same thing with a list of MjData and a Python loop ----------------
+datas = [mujoco.MjData(model) for _ in range(NSIM)]
+start = time.perf_counter()
+for _ in range(NCONTROL):
+    for i, d in enumerate(datas):
+        d.ctrl[:] = KP * (targets[i] - d.qpos) - KD * d.qvel + d.qfrc_bias
+        for _ in range(DECIMATION):
+            mujoco.mj_step(model, d)
+t_loop = time.perf_counter() - start
+err_loop = max(np.abs(targets[i] - d.qpos).max() for i, d in enumerate(datas))
+
+print(f"batch ({batch.nthread} threads): {t_batch:.3f} s, worst final error {err_batch:.4f} rad")
+print(f"python loop        : {t_loop:.3f} s, worst final error {err_loop:.4f} rad")
+print(f"speed-up: {t_loop / t_batch:.1f}x")</code></pre>
+<pre class="output">batch (16 threads): 0.094 s, worst final error 0.0271 rad
+python loop        : 1.504 s, worst final error 0.0271 rad
+speed-up: 16.0x</pre>
+
+<p><code>batch.bind("qpos")</code> returns a (256, 2) array that always shows the current state of all 256 arms, and
+writing into <code>batch.bind("ctrl")</code> sets all their controls. The PD controller from chapter 5 controls all of
+them in one line. Same results as the Python loop, about 16× faster. This is the structure of a vectorized RL
+environment, and you'll meet it again in <a href="13-03-custom-env.html">lesson 13.3</a>.</p>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p><code>mujoco.batch</code> is a submodule: write <code>import mujoco.batch</code> (like <code>mujoco.viewer</code>).
+And never share one <code>MjData</code> between threads in your own threaded code — each thread needs its own, exactly
+as rollout takes one <code>MjData</code> per thread. The <code>MjModel</code> can be shared as long as nobody modifies
+it.</p></div>
+
+<div class="callout advanced"><div class="callout-title">For advanced readers</div>
+<p>Two more speed features in recent versions: <strong>islands</strong> (on by default) split the constraint problem
+into independent groups that are solved separately, and <strong>sleeping</strong>
+(<code>&lt;flag sleep="enable"/&gt;</code>, off by default) stops simulating bodies that have come to rest until
+something touches them — very effective for scenes with many idle objects. For thousands of parallel environments, the
+real step up is the GPU: MJX (JAX) and MuJoCo Warp run batches of simulations on a graphics card, which is the subject
+of <a href="13-05-gpu-sim.html">lesson 13.5</a>.</p></div>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>A quadrotor is one of the cheapest things you can simulate: the Skydio X2 ran about 300 000 steps per second on one
+core here. For drone RL, the physics is rarely the bottleneck — your Python environment code, reward computation and
+especially camera rendering are. Profile before you optimize, and batch your environments.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>Your simulation runs at 2000 steps/s with a 2 ms
+timestep. What is its real-time factor? Name two changes that might double it.</p>
+<details class="solution"><summary>Show Solution</summary><p>2000 × 0.002 = 4× real time. Options: a 4 ms timestep (if
+still stable and accurate), fewer contacts (filter unnecessary pairs, replace mesh collisions with primitives), cheaper
+solver settings (no noslip), or render less often.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>You want to evaluate 1000 random open-loop control
+sequences for a robot arm and keep the best one. Which tool fits, and why?</p>
+<details class="solution"><summary>Show Solution</summary><p><code>mujoco.rollout</code>: the controls are known in
+advance (open loop), and it runs all trajectories in C on many threads, returning all states in one array.</p>
+</details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>Why did cutting <code>opt.iterations</code> from 100 to 5
+barely change the speed?</p>
+<details class="solution"><summary>Show Solution</summary><p><code>iterations</code> is a maximum. The Newton solver
+typically converges in very few iterations, so the limit was rarely reached.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

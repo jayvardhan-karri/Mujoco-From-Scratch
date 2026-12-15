@@ -1,0 +1,84 @@
+<!-- Chapter 4 demo scene: checker floor, a ramp with a ball, three colored
+     targets, and a small "drone" that we fly around from Python.
+     Used by most examples in examples/ch04/. -->
+<mujoco model="ch04_demo">
+  <compiler angle="degree"/>
+  <option timestep="0.002"/>
+
+  <visual>
+    <global offwidth="1280" offheight="720"/>
+    <headlight ambient="0.3 0.3 0.3" diffuse="0.4 0.4 0.4"/>
+  </visual>
+
+  <asset>
+    <texture name="sky" type="skybox" builtin="gradient" rgb1="0.6 0.8 1" rgb2="0.1 0.2 0.35"
+             width="256" height="256"/>
+    <texture name="checker" type="2d" builtin="checker" rgb1="0.85 0.85 0.85" rgb2="0.55 0.55 0.6"
+             width="256" height="256"/>
+    <material name="floor" texture="checker" texrepeat="8 8" reflectance="0.1" specular="0.1"/>
+    <material name="ramp" rgba="0.75 0.6 0.4 1"/>
+  </asset>
+
+  <worldbody>
+    <light name="sun" pos="-1 -1 5" dir="0.2 0.2 -1" castshadow="true" diffuse="0.6 0.6 0.6" specular="0.2 0.2 0.2"/>
+    <geom name="floor" type="plane" size="4 4 0.1" material="floor"/>
+
+    <!-- A tilted board: its +X end is lower, so the ball rolls toward +X. -->
+    <geom name="ramp" type="box" size="0.8 0.3 0.02" pos="-0.9 0 0.29" euler="0 20 0" material="ramp"/>
+
+    <!-- Fixed cameras: defined in worldbody, they never move. -->
+    <camera name="overview" pos="0 -3.2 1.7" xyaxes="1 0 0 0 0.397 0.918"/>
+    <camera name="side" pos="-0.3 -3.2 0.6" xyaxes="1 0 0 0 0.1 1"/>
+    <camera name="top" pos="0 0 6" xyaxes="1 0 0 0 1 0"/>
+    <!-- Fixed position, but always turns to look at the ball. -->
+    <camera name="ball_watch" pos="2.5 -2.5 1.5" mode="targetbody" target="ball"/>
+
+    <body name="ball" pos="-1.42 0 0.61">
+      <freejoint name="ball_free"/>
+      <geom name="ball" type="sphere" size="0.1" rgba="1 0.5 0 1"/>
+      <!-- Follows the ball's position, but does not spin with it. -->
+      <camera name="ball_chase" mode="track" pos="-1.2 -1.2 0.8" xyaxes="1 -1 0 0.35 0.35 1"/>
+    </body>
+
+    <body name="red_box" pos="1.2 0 0.15">
+      <freejoint name="red_box_free"/>
+      <geom name="red_box" type="box" size="0.15 0.15 0.15" rgba="0.85 0.2 0.2 1"/>
+    </body>
+    <body name="green_cyl" pos="1.0 0.6 0.2">
+      <freejoint name="green_cyl_free"/>
+      <geom name="green_cyl" type="cylinder" size="0.12 0.2" rgba="0.2 0.75 0.3 1"/>
+    </body>
+    <body name="blue_capsule" pos="1.0 -0.6 0.1" euler="90 0 0">
+      <freejoint name="blue_capsule_free"/>
+      <geom name="blue_capsule" type="capsule" size="0.1 0.2" rgba="0.2 0.4 0.9 1"/>
+    </body>
+
+    <!-- A mocap body: not moved by physics, we set its pose from Python
+         through data.mocap_pos / data.mocap_quat. -->
+    <body name="drone" mocap="true" pos="-0.5 1.5 1.2">
+      <geom name="drone_body" type="box" size="0.12 0.12 0.03" rgba="0.15 0.15 0.15 1"
+            contype="0" conaffinity="0"/>
+      <geom name="rotor_fl" type="cylinder" size="0.07 0.005" pos="0.14 0.14 0.035" rgba="0.9 0.9 0.9 0.6"
+            contype="0" conaffinity="0"/>
+      <geom name="rotor_fr" type="cylinder" size="0.07 0.005" pos="0.14 -0.14 0.035" rgba="0.9 0.9 0.9 0.6"
+            contype="0" conaffinity="0"/>
+      <geom name="rotor_bl" type="cylinder" size="0.07 0.005" pos="-0.14 0.14 0.035" rgba="0.9 0.9 0.9 0.6"
+            contype="0" conaffinity="0"/>
+      <geom name="rotor_br" type="cylinder" size="0.07 0.005" pos="-0.14 -0.14 0.035" rgba="0.9 0.9 0.9 0.6"
+            contype="0" conaffinity="0"/>
+      <geom name="nose" type="sphere" size="0.03" pos="0.13 0 0" rgba="1 0.1 0.1 1"
+            contype="0" conaffinity="0"/>
+      <!-- First-person view: looks along the drone's +X (forward), tilted 20 deg down. -->
+      <camera name="fpv" pos="0.16 0 0" xyaxes="0 -1 0 0.342 0 0.940" fovy="90"/>
+    </body>
+  </worldbody>
+
+  <keyframe>
+    <!-- Same as the initial state, but the ball starts already at the bottom of the ramp. -->
+    <key name="ball_at_bottom" qpos="0.1 0 0.1 1 0 0 0
+                                    1.2 0 0.15 1 0 0 0
+                                    1.0 0.6 0.2 1 0 0 0
+                                    1.0 -0.6 0.1 0.7071068 0.7071068 0 0"
+         mpos="-0.5 1.5 1.2" mquat="1 0 0 0"/>
+  </keyframe>
+</mujoco>

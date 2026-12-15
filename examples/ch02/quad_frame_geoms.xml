@@ -1,0 +1,28 @@
+<mujoco model="quad frame (geoms only)">
+  <!-- Lesson 2.3: a quadrotor frame made of primitive geoms, all fixed to the world. -->
+  <worldbody>
+    <light pos="0 -0.5 2" dir="0 0.25 -1"/>
+    <geom type="plane" size="0.5 0.5 0.05" rgba="0.85 0.85 0.8 1"/>
+
+    <!-- central body: a flat box, 12 x 8 x 4 cm (half-sizes!) -->
+    <geom name="core" type="box" size="0.06 0.04 0.02" pos="0 0 0.1" rgba="0.2 0.2 0.25 1"/>
+
+    <!-- four arms in an X: capsules from the centre to the motor positions -->
+    <geom name="arm_fr" type="capsule" size="0.01" fromto="0 0 0.1   0.106 -0.106 0.1" rgba="0.8 0.2 0.2 1"/>
+    <geom name="arm_fl" type="capsule" size="0.01" fromto="0 0 0.1   0.106  0.106 0.1" rgba="0.8 0.2 0.2 1"/>
+    <geom name="arm_bl" type="capsule" size="0.01" fromto="0 0 0.1  -0.106  0.106 0.1" rgba="0.3 0.3 0.3 1"/>
+    <geom name="arm_br" type="capsule" size="0.01" fromto="0 0 0.1  -0.106 -0.106 0.1" rgba="0.3 0.3 0.3 1"/>
+
+    <!-- motors: short cylinders at the arm tips -->
+    <geom name="motor_fr" type="cylinder" size="0.015 0.012" pos=" 0.106 -0.106 0.11" rgba="0.1 0.1 0.1 1"/>
+    <geom name="motor_fl" type="cylinder" size="0.015 0.012" pos=" 0.106  0.106 0.11" rgba="0.1 0.1 0.1 1"/>
+    <geom name="motor_bl" type="cylinder" size="0.015 0.012" pos="-0.106  0.106 0.11" rgba="0.1 0.1 0.1 1"/>
+    <geom name="motor_br" type="cylinder" size="0.015 0.012" pos="-0.106 -0.106 0.11" rgba="0.1 0.1 0.1 1"/>
+
+    <!-- propeller discs: very flat, semi-transparent cylinders (there is no "disc" geom type) -->
+    <geom name="prop_fr" type="cylinder" size="0.06 0.002" pos=" 0.106 -0.106 0.125" rgba="0.6 0.8 1 0.4"/>
+    <geom name="prop_fl" type="cylinder" size="0.06 0.002" pos=" 0.106  0.106 0.125" rgba="0.6 0.8 1 0.4"/>
+    <geom name="prop_bl" type="cylinder" size="0.06 0.002" pos="-0.106  0.106 0.125" rgba="0.6 0.8 1 0.4"/>
+    <geom name="prop_br" type="cylinder" size="0.06 0.002" pos="-0.106 -0.106 0.125" rgba="0.6 0.8 1 0.4"/>
+  </worldbody>
+</mujoco>

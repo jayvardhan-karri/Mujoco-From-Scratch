@@ -1,0 +1,790 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="16.7">
+<article class="lesson">
+
+<p>On the CPU, a broken simulation usually announces itself: a warning, a reset, an exception with a line number.
+On a GPU with 4096 worlds, problems are quieter. One world fills with NaN while the others carry on; a buffer
+overflows and robots sink through the floor without an exception; memory runs out at 4096 worlds but not at 2048;
+the script is mysteriously slow. This lesson is a field guide to those problems on a small GPU like this course's
+4 GB laptop RTX 3050 Ti: how to detect each one, what the real messages look like, and how to choose
+<code>nworld</code> and buffer sizes from measurements instead of guesses.</p>
+
+<div class="callout note"><div class="callout-title">Note</div><p>Every number in this lesson was measured on the
+course laptop (RTX 3050 Ti Laptop GPU, 4 GB, Windows 11, mujoco-warp 4.1.0, warp-lang 1.20.0). The final measurements ran
+one at a time with no other GPU job on the machine (only the Windows desktop, using about 0.6 GB of GPU memory). Earlier
+runs made while the same GPU was training an RL policy were up to 2–3 times slower, so expect your timings to depend
+on what else your GPU is doing. Run the scripts on your machine and trust
+your own numbers.</p></div>
+
+<h2>NaN and exploding worlds</h2>
+
+<p>A simulation "explodes" when accelerations become huge or not-a-number (NaN). On the CPU, MuJoCo checks every step
+(<code>mjWARN_BADQACC</code>, lesson <a href="06-06-integrators-stability.html">6.6</a>), prints a warning and resets
+the data. MuJoCo Warp checks too, but <strong>it does not reset anything</strong>: it sets a bit in a per-world integer
+array, <code>d.overflow</code>, prints a message, and keeps stepping. NaN never spreads between worlds — each world's
+arithmetic is separate — so the rest of the batch is fine, but the broken worlds stay broken until <em>you</em>
+reset them. The program below shows two classic bugs and the repair loop.</p>
+
+<pre data-file="examples/ch16/nan_watch.py"><code class="language-python">"""Lesson 16.7: broken worlds among 4096 - find them, repair them, keep the others running.
+
+Two classic bugs:
+  1. a policy outputs NaN motor commands   -&gt; CPU MuJoCo warns; MuJoCo Warp clamps them silently
+  2. a randomization draws masses from a normal distribution, a few come out negative
+     -&gt; those worlds blow up; MuJoCo Warp flags them in d.overflow (BADQACC) and keeps going
+Run:  .venv\\Scripts\\python.exe tools\\run_heavy.py examples\\ch16\\nan_watch.py
+"""
+import mujoco
+import numpy as np
+import warp as wp
+
+import gpu_utils as gu
+mjw = gu.mjw
+
+NWORLD, HOVER = 4096, 2.241585
+mjm = mujoco.MjModel.from_xml_path(str(gu.QUAD_XML))
+quad = mjm.body("quad").id
+
+# --- bug 1 on the CPU and on the GPU: NaN in ctrl
+mjd = mujoco.MjData(mjm)
+mujoco.mj_resetDataKeyframe(mjm, mjd, 0)
+mjd.ctrl[0] = np.nan
+mujoco.mj_step(mjm, mjd)
+print(f"CPU, NaN ctrl: BADCTRL warnings = {mjd.warning[mujoco.mjtWarning.mjWARN_BADCTRL].number}, "
+      f"ctrl is now {mjd.ctrl}")
+m, d = gu.make_batch(mjm, NWORLD, keyframe=0, batch_fields=("body_mass", "body_inertia", "body_subtreemass"))
+ctrl = np.full((NWORLD, 4), HOVER)
+ctrl[7, 0] = np.nan
+d.ctrl.assign(ctrl)
+for _ in range(50):
+    mjw.step(m, d)
+print(f"GPU, NaN ctrl in world 7: overflow flag = {d.overflow.numpy()[7]}, "
+      f"z = {d.qpos.numpy()[7, 2]:.4f} (others {d.qpos.numpy()[8, 2]:.4f}) -&gt; silently clamped")
+
+# --- bug 2: per-world mass ~ Normal(1, 0.4) times nominal; a few draws are negative
+mjw.reset_data_keyframe(m, d, 0)
+rng = np.random.default_rng(0)
+scale = rng.normal(1.0, 0.4, NWORLD)
+print(f"\nnegative mass scales drawn: {(scale &lt;= 0).sum()} worlds")
+
+
+def upload(scale):
+    mass, inertia = m.body_mass.numpy(), m.body_inertia.numpy()
+    mass[:, quad] = mjm.body_mass[quad] * scale
+    inertia[:, quad] = mjm.body_inertia[quad] * scale[:, None]
+    m.body_mass.assign(mass)
+    m.body_inertia.assign(inertia)
+    mjw.set_const(m, d)
+
+
+upload(scale)
+reset = gu.Resetter(m, d, key=0)
+physics = gu.capture(m, d, nsub=2)
+BAD = int(mjw.OverflowType.BADQACC)
+for k in range(1, 101):                                     # 100 control steps = 0.4 s
+    d.ctrl.assign(np.full((NWORLD, 4), HOVER))
+    wp.capture_launch(physics)
+    if k % 25:
+        continue                                            # check 10 times per second
+    qpos, flags = d.qpos.numpy(), d.overflow.numpy()
+    broken = ~np.isfinite(qpos).all(axis=1) | (flags &amp; BAD != 0)
+    print(f"step {k:3d}: {broken.sum()} broken worlds (NaN qpos: {(~np.isfinite(qpos).all(axis=1)).sum()}, "
+          f"BADQACC flag: {(flags &amp; BAD != 0).sum()}), healthy worlds all finite: "
+          f"{np.isfinite(qpos[~broken]).all()}")
+    if broken.any():
+        print(f"  broken worlds had mass scales {np.round(scale[broken][:5], 2)} ...")
+        scale[broken] = np.clip(rng.normal(1.0, 0.4, broken.sum()), 0.5, 1.5)   # repair the cause
+        upload(scale)
+        reset(broken, np.tile(mjm.key_qpos[0], (NWORLD, 1)))   # reset also clears their flags
+print(f"after 0.4 s: all finite = {np.isfinite(d.qpos.numpy()).all()}, "
+      f"flags set: {(d.overflow.numpy() != 0).sum()}")</code></pre>
+<pre class="output">CPU, NaN ctrl: BADCTRL warnings = 1, ctrl is now [     nan 2.241585 2.241585 2.241585]
+GPU, NaN ctrl in world 7: overflow flag = 0, z = 0.9913 (others 1.0000) -&gt; silently clamped
+
+negative mass scales drawn: 25 worlds
+Nan, Inf or huge value in QACC at world 960 DOF 0. The simulation is unstable.
+To disable the print warning: m.opt.warn_overflow &amp;= ~mjw.OverflowType.BADQACC (or = 0 for all)
+Nan, Inf or huge value in QACC at world 1157 DOF 2. The simulation is unstable.
+To disable the print warning: m.opt.warn_overflow &amp;= ~mjw.OverflowType.BADQACC (or = 0 for all)
+...
+step  25: 25 broken worlds (NaN qpos: 25, BADQACC flag: 25), healthy worlds all finite: True
+  broken worlds had mass scales [-0.24 -0.17 -0.51 -0.19 -0.  ] ...
+step  50: 0 broken worlds (NaN qpos: 0, BADQACC flag: 0), healthy worlds all finite: True
+step  75: 0 broken worlds (NaN qpos: 0, BADQACC flag: 0), healthy worlds all finite: True
+step 100: 0 broken worlds (NaN qpos: 0, BADQACC flag: 0), healthy worlds all finite: True
+after 0.4 s: all finite = True, flags set: 0</pre>
+
+<p>(25 such two-line messages were printed, one per broken world; two are shown.)</p>
+
+<ul>
+<li><strong>Bug 1, NaN actions.</strong> The CPU detects a bad control, warns (<code>mjWARN_BADCTRL</code>) and keeps
+the simulation finite. MuJoCo Warp doesn't check controls at all: it clamps <code>ctrl</code> to
+<code>ctrlrange</code>, and clamping NaN happens to give 0 here, so world 7's motor 1 simply switched off for
+0.1 s. No flag, no message — the drone just flew a little lower. In an RL loop this hides a broken policy. Check your
+actions yourself: <code>assert np.isfinite(actions).all()</code> before uploading costs microseconds.</li>
+<li><strong>Bug 2, impossible physics.</strong> A mass scale from <code>rng.normal(1.0, 0.4)</code> is negative in 25
+of 4096 worlds (0.6 %). A negative mass makes the mass matrix invalid, the first step produces NaN accelerations,
+and those worlds get the <code>BADQACC</code> bit and NaN positions. The healthy 4071 worlds are unaffected.</li>
+<li><strong>The repair</strong>: find the broken worlds (NaN in <code>qpos</code> <em>or</em> the flag), fix the
+<em>cause</em> — here, re-draw their masses from a clipped distribution — and only then reset them. Resetting
+without fixing the cause would break them again on the next step. The keyframe reset also clears the flags of
+the reset worlds; flags are otherwise <em>sticky</em>: once set, a bit stays set until that world is reset.</li>
+</ul>
+
+<div class="callout best-practice"><div class="callout-title">Best practice</div><p>Check for broken worlds at a
+low rate (a few times per second of simulated time is plenty), log <em>which</em> worlds broke and their randomized
+parameters, and reset them. A handful of broken worlds in a long RL run is normal with aggressive randomization; a
+growing number is a bug. Draw physical parameters from bounded distributions (<code>uniform</code>, or a clipped
+normal), never from an unbounded normal.</p></div>
+
+<h2>Too few contacts or constraint rows</h2>
+
+<p>GPU memory is allocated once, in <code>make_data</code>, so the number of contacts and constraint rows must be
+bounded in advance (lesson <a href="16-04-gpu-friendly-models.html">16.4</a> measured how many a model needs). In
+mujoco-warp 4.1 the arguments are:</p>
+<table>
+<tr><th>Argument</th><th>Meaning</th><th>If exceeded</th></tr>
+<tr><td><code>nconmax</code></td><td>contacts per world, <em>on average</em>: the contact array is one pool of
+<code>naconmax = nconmax × nworld</code> slots shared by all worlds, so a single world may use more than
+<code>nconmax</code></td><td>flag <code>BROADPHASE</code> / <code>NARROWPHASE</code> in every world; contacts beyond the
+pool are dropped</td></tr>
+<tr><td><code>naconmax</code></td><td>the total pool size directly (overrides <code>nconmax</code>)</td><td>same</td></tr>
+<tr><td><code>njmax</code></td><td>constraint rows per world, a hard per-world limit (each pyramidal condim-3 contact
+needs 4 rows, plus joint limits and equality constraints)</td><td>flag <code>NEFC</code> in that world; rows beyond
+<code>njmax</code> are dropped</td></tr>
+<tr><td><code>nccdmax</code>, <code>njmax_nnz</code>, <code>nvmax</code></td><td>rarer buffers (convex collision,
+sparse Jacobian, sleeping)</td><td>flags <code>CCD</code>, <code>NJMAX_NNZ</code>, <code>NVMAX</code></td></tr>
+</table>
+
+<p>Leave them out and MuJoCo Warp guesses from a simple formula (48 contacts and 64 rows per world for the models
+here). Let's see what happens with good, default and too-small values, using 256 Go2 robots standing on their feet:</p>
+
+<pre data-file="examples/ch16/contact_overflow.py"><code class="language-python">"""Lesson 16.7: what happens when the contact or constraint buffers are too small.
+
+256 Go2 robots (Menagerie's GPU-friendly scene_mjx.xml) start standing with random leg
+poses, servos holding 'home', for 1 s. Four buffer settings for mjw.make_data are compared.
+Run:  .venv\\Scripts\\python.exe tools\\run_heavy.py examples\\ch16\\contact_overflow.py
+"""
+import mujoco
+import numpy as np
+
+import gpu_utils as gu
+mjw = gu.mjw
+
+NWORLD = 256
+mjm = mujoco.MjModel.from_xml_path(str(gu.MENAGERIE / "unitree_go2" / "scene_mjx.xml"))
+rng = np.random.default_rng(7)
+qpos = np.tile(mjm.key_qpos[0], (NWORLD, 1))
+qpos[:, 7:] += rng.uniform(-0.2, 0.2, (NWORLD, 12))
+FLAGS = {int(f): f.name for f in (mjw.OverflowType.NEFC, mjw.OverflowType.BROADPHASE,
+                                  mjw.OverflowType.NARROWPHASE)}
+
+for nconmax, njmax in [(32, 192), (None, None), (2, 192), (32, 8)]:
+    print(f"\n--- make_data(nworld={NWORLD}, nconmax={nconmax}, njmax={njmax})")
+    m, d = gu.make_batch(mjm, NWORLD, nconmax=nconmax, njmax=njmax, keyframe=0)
+    print(f"buffers: naconmax = {d.naconmax} contacts in total ({d.naconmax // NWORLD} per world), "
+          f"njmax = {d.njmax} rows per world")
+    m.opt.warn_overflow = int(mjw.OverflowType.NEFC | mjw.OverflowType.BROADPHASE      # print only
+                              | mjw.OverflowType.NARROWPHASE)                           # these three
+    d.qpos.assign(qpos)
+    mjw.step(m, d)                                       # first step: warnings are printed here
+    gu.wp.synchronize()
+    m.opt.warn_overflow = 0                              # then quiet (we read the flags instead)
+    for _ in range(499):                                 # 1 s
+        mjw.step(m, d)
+    flags = np.bitwise_or.reduce(d.overflow.numpy())
+    z = d.qpos.numpy()[:, 2]
+    print(f"contacts now: {d.nacon.numpy()[0]} in total, max rows in a world: {d.nefc.numpy().max()}")
+    print(f"overflow flags: {[name for bit, name in FLAGS.items() if flags &amp; bit] or 'none'}")
+    print(f"base height after 1 s: mean {z.mean():.3f} m, min {z.min():.3f} m, "
+          f"{(z &lt; 0.15).mean() * 100:.0f} % of robots below 15 cm")</code></pre>
+<pre class="output">--- make_data(nworld=256, nconmax=32, njmax=192)
+buffers: naconmax = 8192 contacts in total (32 per world), njmax = 192 rows per world
+contacts now: 1022 in total, max rows in a world: 40
+overflow flags: none
+base height after 1 s: mean 0.249 m, min 0.239 m, 0 % of robots below 15 cm
+
+--- make_data(nworld=256, nconmax=None, njmax=None)
+buffers: naconmax = 12288 contacts in total (48 per world), njmax = 64 rows per world
+contacts now: 1022 in total, max rows in a world: 40
+overflow flags: none
+base height after 1 s: mean 0.249 m, min 0.232 m, 0 % of robots below 15 cm
+
+--- make_data(nworld=256, nconmax=2, njmax=192)
+buffers: naconmax = 512 contacts in total (2 per world), njmax = 192 rows per world
+broadphase overflow - please increase nconmax beyond 2 or naconmax beyond 512
+To disable the print warning: m.opt.warn_overflow &amp;= ~mjw.OverflowType.BROADPHASE (or = 0 for all)
+contacts now: 512 in total, max rows in a world: 116
+overflow flags: ['BROADPHASE']
+base height after 1 s: mean -1.516 m, min -4.649 m, 43 % of robots below 15 cm
+
+--- make_data(nworld=256, nconmax=32, njmax=8)
+buffers: naconmax = 8192 contacts in total (32 per world), njmax = 8 rows per world
+nefc overflow - please increase njmax beyond 8
+To disable the print warning: m.opt.warn_overflow &amp;= ~mjw.OverflowType.NEFC (or = 0 for all)
+nefc overflow - please increase njmax beyond 8
+To disable the print warning: m.opt.warn_overflow &amp;= ~mjw.OverflowType.NEFC (or = 0 for all)
+...
+contacts now: 1692 in total, max rows in a world: 92
+overflow flags: ['NEFC']
+base height after 1 s: mean 0.133 m, min 0.050 m, 67 % of robots below 15 cm</pre>
+
+<p>(The <code>nefc overflow</code> line, followed each time by a "To disable the print warning" line, was printed
+252 times — once per overflowing world; two are shown.)</p>
+
+<ul>
+<li><strong>Right size</strong> (32 contacts, 192 rows per world): about four contacts per robot (the feet), at most
+40 rows in any world. No flags; the robots stand at 0.25 m.</li>
+<li><strong>Defaults</strong> work for this model, with room to spare. They are a heuristic, though: a model with many
+touching parts (a hand grasping, a robot on rough terrain) can need much more.</li>
+<li><strong>Too few contacts</strong> (2 per world, 512 in total for 1022 real contacts): the broad phase overflows,
+contacts are dropped where the pool runs out, and 43 % of the robots fall <em>through the floor</em> — one ends up
+4.6 m below it. Note that the message is printed once, by world 0, but the flag is set in every world.</li>
+<li><strong>Too few rows</strong> (8 per world): every robot loses most of its contact constraints and sinks into the
+floor; 67 % end below 15 cm. Each world prints its own message, so you get hundreds of lines.</li>
+</ul>
+
+<p>Neither case raises an exception, and the physics is wrong in a way that may look plausible in an RL reward curve.
+That is why the flags exist. The bits of <code>d.overflow</code> (<code>mjw.OverflowType</code>):</p>
+<table>
+<tr><th>Bit</th><th>Meaning</th><th>What to do</th></tr>
+<tr><td><code>NEFC</code>, <code>BROADPHASE</code>, <code>NARROWPHASE</code>, <code>CCD</code>,
+<code>NJMAX_NNZ</code></td><td>a buffer was too small; data was dropped</td><td>increase the buffer; never ignore</td></tr>
+<tr><td><code>BADQACC</code></td><td>NaN/Inf/huge acceleration</td><td>reset the world, fix the cause</td></tr>
+<tr><td><code>ITERATIONS</code>, <code>LS_ITERATIONS</code></td><td>the solver hit its iteration limit (the GPU models of
+16.2–16.4 use few iterations on purpose)</td><td>expected with <code>_mjx</code> models; check the physics once, then
+silence</td></tr>
+</table>
+
+<p>Printing is controlled by the bitmask <code>m.opt.warn_overflow</code> (default: everything). To silence only the
+solver-iteration messages: <code>m.opt.warn_overflow &amp;= ~(mjw.OverflowType.ITERATIONS |
+mjw.OverflowType.LS_ITERATIONS)</code>. Changing it recompiles a small kernel, so set it before capturing graphs. The
+flags in <code>d.overflow</code> are set either way — read them.</p>
+
+<div class="callout warning"><div class="callout-title">Warning</div><p>Do not "fix" overflow messages by turning off
+<code>warn_overflow</code> completely. The messages for the solver iterations are noise; the messages for buffers mean
+your simulation is wrong. Silence the first kind, size buffers for the second, and assert in your training loop that
+<code>d.overflow &amp; (NEFC | BROADPHASE | NARROWPHASE)</code> is zero.</p></div>
+
+<h2>How much GPU memory, and how many worlds?</h2>
+
+<p>Three ways to see memory use:</p>
+<ul>
+<li><code>nvidia-smi</code> in a terminal shows the whole GPU: total memory used by <em>all</em> programs, including
+your desktop and any other program using the GPU. On Windows the per-process column shows "N/A" (the WDDM
+driver doesn't report it), so you only get totals. <code>nvidia-smi --query-gpu=memory.used,memory.total
+--format=csv</code> prints just the numbers; <code>gu.gpu_mem_mb()</code> wraps it.</li>
+<li>Warp's memory pool counts exactly what <em>your</em> process allocated through Warp:
+<code>wp.get_mempool_used_mem_current("cuda:0")</code> (now) and <code>wp.get_mempool_used_mem_high("cuda:0")</code>
+(peak). This is what the sweep below uses.</li>
+<li><code>array.capacity</code> is the size of one Warp array in bytes. Summing it over the fields of
+<code>d</code> tells you which arrays dominate.</li>
+</ul>
+<p>On top of what Warp allocates, every process that uses CUDA pays a fixed cost for its CUDA context and loaded
+kernels — typically a few hundred MB — that the pool counters don't include.</p>
+
+<pre data-file="examples/ch16/memory_sweep.py"><code class="language-python"># check_site: skip   (GPU benchmark, 1-3 minutes; run it with tools/run_heavy.py)
+"""Lesson 16.7: GPU memory and speed versus nworld - how many worlds fit in 4 GB?
+
+For the GPU quadrotor (lesson 16.4), Menagerie's Go2 scene_mjx.xml and the full Go2 scene.xml,
+and nworld = 256 ... 4096 (the full Go2 only up to 2048: it is the memory-hungry one):
+  - GPU memory of model + data, from Warp's memory pool (exact, this process only)
+  - the biggest arrays in Data (what the memory is spent on)
+  - steps per second with a CUDA graph
+Then the Go2 at 2048 worlds with three njmax values. Saves site/img/ch16/memory_vs_nworld.png.
+"""
+import dataclasses
+import gc
+import subprocess
+
+import mujoco
+import numpy as np
+import warp as wp
+
+import gpu_utils as gu
+mjw = gu.mjw
+
+MODELS = {"quadrotor_gpu": (gu.QUAD_XML, 8, 32, 4096),                     # path, nconmax, njmax, max nworld
+          "Go2 scene_mjx": (gu.MENAGERIE / "unitree_go2" / "scene_mjx.xml", 32, 192, 4096),
+          "Go2 scene (full)": (gu.MENAGERIE / "unitree_go2" / "scene.xml", 32, 192, 2048)}
+NWORLDS = [256, 512, 1024, 2048, 4096]
+
+
+def array_bytes(obj, prefix=""):
+    """{field name: bytes} for every Warp array inside a (nested) mjw dataclass."""
+    out = {}
+    for f in dataclasses.fields(obj):
+        v = getattr(obj, f.name, None)
+        if isinstance(v, wp.array):
+            out[prefix + f.name] = v.capacity
+        elif dataclasses.is_dataclass(v):
+            out.update(array_bytes(v, prefix + f.name + "."))
+    return out
+
+
+def measure(mjm, nworld, nconmax, njmax):
+    gc.collect()
+    wp.synchronize()
+    before = wp.get_mempool_used_mem_current("cuda:0")
+    m = mjw.put_model(mjm)
+    m.opt.warn_overflow = 0
+    d = mjw.make_data(mjm, nworld=nworld, nconmax=nconmax, njmax=njmax)
+    mjw.reset_data_keyframe(m, d, 0)
+    graph = gu.capture(m, d, nsub=10)
+    for _ in range(3):
+        wp.capture_launch(graph)                          # warm-up
+    sec = gu.timed(lambda: wp.capture_launch(graph), repeat=20)
+    used = (wp.get_mempool_used_mem_current("cuda:0") - before) / 2**20
+    sizes = array_bytes(d)
+    del m, d, graph
+    return used, nworld * 10 / sec, sizes
+
+
+def smi_used_mb():
+    """Memory used on the whole GPU (all processes), from nvidia-smi - does not start CUDA here."""
+    out = subprocess.run(["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+                         capture_output=True, text=True).stdout
+    return float(out.split()[0])
+
+
+results = {}
+smi_start = smi_used_mb()                         # before this process has touched the GPU
+print(f"GPU memory in use before we start (all processes, nvidia-smi): {smi_start:.0f} MB of 4096 MB")
+overhead = None
+for name, (path, nconmax, njmax, max_nworld) in MODELS.items():
+    mjm = mujoco.MjModel.from_xml_path(str(path))
+    print(f"\n{name}: nv={mjm.nv}, nconmax={nconmax}, njmax={njmax}")
+    results[name] = []
+    for nworld in [n for n in NWORLDS if n &lt;= max_nworld]:
+        used, sps, sizes = measure(mjm, nworld, nconmax, njmax)
+        results[name].append((nworld, used, sps))
+        if overhead is None:                      # CUDA context + loaded kernels, not counted by Warp's pool
+            overhead = smi_used_mb() - smi_start - used
+            print(f"  (this process's fixed overhead, CUDA context + kernels: about {overhead:.0f} MB)")
+        print(f"  nworld {nworld:5d}: {used:7.1f} MB = {used * 2**20 / nworld / 1024:5.1f} KB per world, "
+              f"{sps / 1e6:5.2f} M steps/s   (nvidia-smi total now {smi_used_mb():.0f} MB)")
+    top = sorted(sizes.items(), key=lambda kv: -kv[1])[:5]
+    print(f"  biggest Data arrays at {nworld} worlds:",
+          ", ".join(f"{k} {v / 2**20:.0f} MB" for k, v in top))
+    n, mb = np.array(results[name])[-2:, :2].T                     # straight line through the last two points
+    per_world, fixed = (mb[1] - mb[0]) / (n[1] - n[0]), mb[0] - (mb[1] - mb[0]) / (n[1] - n[0]) * n[0]
+    free = 4096 - smi_start - overhead
+    print(f"  -&gt; {per_world * 1024:.1f} KB per world + {fixed:.0f} MB per model; the {free:.0f} MB that were free "
+          f"would hold about {(free - fixed) / per_world:,.0f} worlds")
+
+mjm = mujoco.MjModel.from_xml_path(str(MODELS["Go2 scene_mjx"][0]))   # the GPU-friendly Go2
+print("\nGo2 scene_mjx, 2048 worlds, nconmax=32:")
+for njmax in (64, 192, 384):
+    used, sps, _ = measure(mjm, 2048, 32, njmax)
+    print(f"  njmax {njmax:3d}: {used:6.1f} MB, {sps / 1e6:4.2f} M steps/s")
+
+plt = gu.plot_style()
+fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10, 3.6))
+for name, rows in results.items():
+    n, mb, sps = np.array(rows).T
+    ax1.plot(n, mb, "o-", label=name)
+    ax2.plot(n, sps / 1e6, "o-", label=name)
+ax1.axhline(4096 - smi_start - overhead, color="#666666", ls="--", lw=1)
+ax1.text(270, (4096 - smi_start - overhead) * 0.6, "free GPU memory when the script started",
+         color="#666666", fontsize=8)
+ax1.set_yscale("log")
+ax1.set_ylim(1, 4096)
+ax1.set_xlabel("nworld")
+ax1.set_ylabel("GPU memory for model + data [MB]")
+ax2.set_xlabel("nworld")
+ax2.set_ylabel("million steps per second")
+for ax in (ax1, ax2):
+    ax.set_xscale("log", base=2)
+    ax.set_xticks(NWORLDS, [str(n) for n in NWORLDS])
+    ax.legend()
+fig.tight_layout()
+fig.savefig(gu.IMG / "memory_vs_nworld.png")
+print("saved", gu.IMG / "memory_vs_nworld.png")</code></pre>
+<pre class="output">GPU memory in use before we start (all processes, nvidia-smi): 588 MB of 4096 MB
+
+quadrotor_gpu: nv=6, nconmax=8, njmax=32
+  (this process's fixed overhead, CUDA context + kernels: about 154 MB)
+  nworld   256:     2.1 MB =   8.5 KB per world,  0.53 M steps/s   (nvidia-smi total now 744 MB)
+  nworld   512:     4.2 MB =   8.5 KB per world,  0.97 M steps/s   (nvidia-smi total now 744 MB)
+  nworld  1024:     8.5 MB =   8.5 KB per world,  2.48 M steps/s   (nvidia-smi total now 744 MB)
+  nworld  2048:    16.9 MB =   8.5 KB per world,  3.98 M steps/s   (nvidia-smi total now 744 MB)
+  nworld  4096:    33.8 MB =   8.5 KB per world,  5.00 M steps/s   (nvidia-smi total now 776 MB)
+  biggest Data arrays at 4096 worlds: efc.J 4 MB, geom_xquat 2 MB, geom_xpos 1 MB, contact.frame 1 MB, contact.friction 1 MB
+  -&gt; 8.5 KB per world + 0 MB per model; the 3354 MB that were free would hold about 406,102 worlds
+
+Go2 scene_mjx: nv=18, nconmax=32, njmax=192
+  nworld   256:    24.8 MB =  99.1 KB per world,  0.55 M steps/s   (nvidia-smi total now 744 MB)
+  nworld   512:    36.9 MB =  73.8 KB per world,  0.77 M steps/s   (nvidia-smi total now 776 MB)
+  nworld  1024:    61.1 MB =  61.1 KB per world,  0.96 M steps/s   (nvidia-smi total now 776 MB)
+  nworld  2048:   109.6 MB =  54.8 KB per world,  1.05 M steps/s   (nvidia-smi total now 840 MB)
+  nworld  4096:   206.4 MB =  51.6 KB per world,  1.10 M steps/s   (nvidia-smi total now 936 MB)
+  biggest Data arrays at 4096 worlds: efc.J 60 MB, qLD 5 MB, qHLD 5 MB, contact.efc_address 5 MB, contact.frame 4 MB
+  -&gt; 48.4 KB per world + 13 MB per model; the 3354 MB that were free would hold about 70,634 worlds
+
+Go2 scene (full): nv=18, nconmax=32, njmax=192
+  nworld   256:    24.7 MB =  98.8 KB per world,  0.21 M steps/s   (nvidia-smi total now 780 MB)
+  nworld   512:    36.7 MB =  73.5 KB per world,  0.27 M steps/s   (nvidia-smi total now 876 MB)
+  nworld  1024:    60.8 MB =  60.8 KB per world,  0.31 M steps/s   (nvidia-smi total now 972 MB)
+  nworld  2048:   108.9 MB =  54.5 KB per world,  0.33 M steps/s   (nvidia-smi total now 1228 MB)
+  biggest Data arrays at 2048 worlds: efc.J 30 MB, qLD 3 MB, qHLD 3 MB, contact.efc_address 2 MB, contact.frame 2 MB
+  -&gt; 48.1 KB per world + 13 MB per model; the 3354 MB that were free would hold about 71,110 worlds
+
+Go2 scene_mjx, 2048 worlds, nconmax=32:
+  njmax  64:   72.6 MB, 1.14 M steps/s
+  njmax 192:  109.6 MB, 1.11 M steps/s
+  njmax 384:  165.1 MB, 1.10 M steps/s
+saved D:\Robotics\mujoco-from-scratch\site\img\ch16\memory_vs_nworld.png</pre>
+
+<figure><img src="../img/ch16/memory_vs_nworld.png" alt="Two panels. Left: GPU memory for model plus data against nworld on a log2 axis, both models growing linearly, the Go2 much steeper than the quadrotor; a dashed line shows the free memory when the script started. Right: million steps per second against nworld; the quadrotor rises steeply, the Go2 rises slowly." width="720">
+<figcaption>Memory and speed versus number of worlds, measured on the RTX 3050 Ti with no other GPU job running. Memory grows linearly;
+speed grows until the GPU is busy.</figcaption></figure>
+
+<p>What the numbers say:</p>
+<ul>
+<li><strong>Memory grows linearly with <code>nworld</code></strong>: 8.5 KB per world for the quadrotor, about 48 KB per
+world for the Go2, plus about 13 MB per Go2 model (meshes, collision tables) that doesn't depend on
+<code>nworld</code>. Even 4096 Go2 worlds need only about 200 MB. On top comes the fixed cost of the process itself:
+about 150 MB here for the CUDA context and the loaded kernels.</li>
+<li><strong>The constraint Jacobian dominates.</strong> <code>efc.J</code> holds <code>nworld × njmax × nv</code>
+float32 numbers (with <code>nv</code> rounded up to 20 for the GPU's tiles): 4096 × 192 × 20 × 4 bytes = 60 MB, more
+than a quarter of everything. The <code>njmax</code> sweep shows the
+lever: 64 rows instead of 192 saves a third of the memory at no cost in speed. That is why lesson 16.4 measured how
+many rows a model really needs.</li>
+<li><strong>The pool counts what stays allocated, not the peak.</strong> During a step MuJoCo Warp also uses scratch
+memory, and Warp's pool keeps freed memory reserved for reuse. <code>nvidia-smi</code> shows it: while the full Go2
+(convex collisions: GJK/EPA) was swept up to 2048 worlds, total GPU use grew by about 450 MB although the pool counter
+says 109 MB. Leave generous headroom.</li>
+<li><strong>So what limits <code>nworld</code> on 4 GB?</strong> For GPU-friendly models, not memory: the
+straight-line estimate says tens of thousands of Go2 worlds would fit in the 3.3 GB that were free. Speed stops
+growing much earlier — the Go2 is close to its limit at 2048 worlds, the drone at 4096 (right panel). Memory becomes the limit with big models (humanoids with many DOFs and contacts, large
+<code>njmax</code>), with convex/mesh collisions, with sensors and rendering buffers, and when your RL code keeps
+its own GPU tensors (observations, replay data, the network) next to the simulation. Lesson 13.5's full Go2 ran out of
+memory at 8192 worlds for exactly those reasons.</li>
+</ul>
+
+<div class="callout best-practice"><div class="callout-title">Best practice</div><p>Choose <code>nworld</code> from a
+small sweep like this one, on your machine, with your real model and buffer sizes: take the point where steps per
+second stop growing (more worlds then only add latency per batch), check that memory stays well below what is free
+(say below 50–70 %, because other programs and scratch memory need room), and prefer powers of two. For this laptop:
+4096 worlds for the drone, 2048–4096 for the GPU-friendly Go2.</p></div>
+
+<h2>Where the time goes</h2>
+
+<h3>Compiling and the kernel cache</h3>
+
+<p>The first <code>mjw.step</code> of a new model compiles GPU kernels (lesson
+<a href="16-01-how-gpu-sim-works.html">16.1</a> measured the cold-start cost). Warp stores the compiled kernels in a
+cache folder — on Windows <code>C:\Users\you\AppData\Local\NVIDIA\warp\Cache\&lt;warp version&gt;</code>, on Linux
+<code>~/.cache/warp/&lt;version&gt;</code>; <code>wp.config.kernel_cache_dir</code> tells you where — and later runs load
+them from disk. What surprises people is what <em>else</em> triggers compilation. MuJoCo Warp specialises its kernels
+for your model and options, so changing an option that kernels are specialised on compiles new versions:</p>
+
+<pre data-file="examples/ch16/compile_cache.py"><code class="language-python"># check_site: skip   (compiles GPU kernels from scratch: one to a few minutes; run it with tools/run_heavy.py)
+"""Lesson 16.7: the kernel cache - what is compiled, when, and what makes Warp compile again.
+
+Uses a brand-new, temporary cache folder (your real cache is not touched) and three child processes:
+  1. cold : empty cache -&gt; every kernel the quadrotor needs is compiled
+  2. warm : same cache   -&gt; kernels are loaded from disk
+  3. warm, but with m.opt.deterministic changed -&gt; only the kernels that depend on it are rebuilt
+"""
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+
+
+def child(cache_dir, deterministic):
+    t0 = time.perf_counter()
+    import warp as wp
+    wp.config.kernel_cache_dir = cache_dir                  # before Warp initialises
+    wp.config.log_level = wp.LOG_WARNING
+    import mujoco
+    import mujoco_warp as mjw
+    mjm = mujoco.MjModel.from_xml_path(str(HERE / "quadrotor_gpu.xml"))
+    m = mjw.put_model(mjm)
+    if deterministic:
+        m.opt.deterministic = int(mjw.DeterminismType.ALL)
+    d = mjw.make_data(mjm, nworld=1024, nconmax=8, njmax=32)
+    t1 = time.perf_counter()
+    mjw.step(m, d)
+    wp.synchronize()
+    t2 = time.perf_counter()
+    mjw.step(m, d)
+    wp.synchronize()
+    t3 = time.perf_counter()
+    print(f"{t1 - t0:.1f} {t2 - t1:.2f} {(t3 - t2) * 1e3:.2f}")
+
+
+if len(sys.argv) == 4 and sys.argv[1] == "--child":
+    child(sys.argv[2], sys.argv[3] == "1")
+    sys.exit()
+
+with tempfile.TemporaryDirectory() as cache:
+    print("temporary kernel cache:", cache)
+    for label, det in (("1 cold cache", 0), ("2 warm cache", 0), ("3 warm, deterministic=ALL", 1)):
+        out = subprocess.run([sys.executable, __file__, "--child", cache, str(det)],
+                             capture_output=True, text=True).stdout.split()
+        files = [f for f in Path(cache).rglob("*") if f.is_file()]
+        mb = sum(f.stat().st_size for f in files) / 2**20
+        print(f"{label:27s}: imports+setup {out[0]:&gt;5s} s, first step {out[1]:&gt;6s} s, "
+              f"second step {out[2]:&gt;6s} ms | cache now {len(files)} files, {mb:.0f} MB")</code></pre>
+<pre class="output">temporary kernel cache: C:\Users\you\AppData\Local\Temp\tmp7j100wsu
+1 cold cache               : imports+setup   3.7 s, first step  12.29 s, second step 1346.09 ms | cache now 148 files, 11 MB
+2 warm cache               : imports+setup   3.7 s, first step   0.37 s, second step  55.44 ms | cache now 148 files, 11 MB
+3 warm, deterministic=ALL  : imports+setup   3.7 s, first step   2.52 s, second step 523.67 ms | cache now 184 files, 14 MB</pre>
+
+<ul>
+<li><strong>Cold cache</strong>: the first step took 12 s and wrote 148 files (11 MB) of compiled kernels. Even the
+second step took 1.3 s, because a few kernels are only used from the second step on (the solver's warm start, for
+example) and were compiled then.</li>
+<li><strong>Warm cache</strong>: the same program in a new process: 0.37 s for the first step (loading the kernels
+from disk), 0.06 s for the second (more loading), then normal speed. The 4 s of "imports+setup" are importing Warp and
+MuJoCo Warp and copying the model; they don't go away.</li>
+<li><strong>One option changed</strong>: with <code>m.opt.deterministic</code> set, 2.5 s of compiling again and 36 new
+files (fewer kernels than the cold start, but still a pause you notice). The kernels are specialised on many model properties — options such as <code>deterministic</code>,
+<code>warn_overflow</code>, integrator, cone and solver, and the model's structure (which geom types collide, how
+many DOFs) — so changing any of these means new kernels. Changing <em>values</em> (masses, gains, <code>qpos</code>,
+<code>ctrl</code>, per-world parameters) never triggers compilation.</li>
+</ul>
+
+<div class="callout tip"><div class="callout-title">Tip</div><p>Settle your model and options before long experiments,
+and run a short "warm-up" script once after changing them (or after upgrading <code>warp-lang</code> or
+<code>mujoco-warp</code>, which starts a fresh cache folder). If the cache folder grows large over many experiments,
+<code>wp.clear_kernel_cache()</code> empties it; the price is a cold start next time.</p></div>
+
+<h3>One control step, piece by piece</h3>
+
+<p>The loop of the drone project (lesson 16.8) does, every 4 ms of simulated time: replay a graph of two physics
+steps, download <code>qpos</code> and <code>qvel</code>, run a NumPy controller for 4096 drones, upload
+<code>ctrl</code>. Timing each piece separately shows where to optimise:</p>
+
+<pre data-file="examples/ch16/loop_budget.py"><code class="language-python">"""Lesson 16.7: where the time goes in one control step of 4096 drones (the loop of lesson 16.8).
+
+Times each piece separately: physics (CUDA graph, 2 steps), GPU -&gt; CPU copies, CPU -&gt; GPU copies,
+the NumPy controller, and getting ONE world back as a full MjData. Plus raw copy bandwidth.
+Run:  .venv\\Scripts\\python.exe tools\\run_heavy.py examples\\ch16\\loop_budget.py
+"""
+import sys
+
+import mujoco
+import numpy as np
+import warp as wp
+
+import gpu_utils as gu
+from swarm_controller import BatchFlightController
+
+sys.path.insert(0, str(gu.ROOT / "examples" / "ch11"))
+import quadlib as ql  # noqa: E402
+
+mjw = gu.mjw
+N = 4096
+mjm = mujoco.MjModel.from_xml_path(str(gu.QUAD_XML))
+m, d = gu.make_batch(mjm, N, nconmax=8, njmax=32, keyframe=0)
+physics = gu.capture(m, d, nsub=2)
+ctl = BatchFlightController(N, ql.total_mass(mjm), ql.body_inertia(mjm), ql.allocation_matrix(mjm),
+                            *mjm.actuator_ctrlrange[0])
+qpos, qvel = d.qpos.numpy(), d.qvel.numpy()
+target = qpos[:, :3] + 1.0
+thrust = ctl.update(qpos, qvel, target)
+mjd = mujoco.MjData(mjm)
+
+parts = {
+    "physics: 2 steps, one graph launch": lambda: wp.capture_launch(physics),
+    "download qpos (4096 x 7 floats)": lambda: d.qpos.numpy(),
+    "download qvel (4096 x 6 floats)": lambda: d.qvel.numpy(),
+    "upload ctrl (4096 x 4 floats)": lambda: d.ctrl.assign(thrust),
+    "NumPy controller for 4096 drones": lambda: ctl.update(qpos, qvel, target),
+    "one world -&gt; MjData (get_data_into)": lambda: mjw.get_data_into(mjd, mjm, d, world_id=5),
+    "one world -&gt; MjData (qpos + mj_forward)": lambda: gu.world_to_mjdata(mjm, d, 5, mjd),
+}
+for name, fn in parts.items():
+    fn()                                                   # warm-up (first call may compile)
+    print(f"{name:42s} {gu.timed(fn, repeat=200) * 1e3:7.3f} ms")
+
+big = wp.zeros(16 * 2**20, dtype=float)                    # 64 MB on the GPU
+host = big.numpy()
+down = gu.timed(lambda: big.numpy(), repeat=10)
+up = gu.timed(lambda: big.assign(host), repeat=10)
+print(f"bandwidth for a 64 MB array: GPU -&gt; CPU {64 / 1024 / down:.1f} GB/s, CPU -&gt; GPU {64 / 1024 / up:.1f} GB/s")</code></pre>
+<pre class="output">physics: 2 steps, one graph launch           1.736 ms
+download qpos (4096 x 7 floats)              0.084 ms
+download qvel (4096 x 6 floats)              0.083 ms
+upload ctrl (4096 x 4 floats)                0.033 ms
+NumPy controller for 4096 drones             7.279 ms
+one world -&gt; MjData (get_data_into)         13.375 ms
+one world -&gt; MjData (qpos + mj_forward)      0.116 ms
+bandwidth for a 64 MB array: GPU -&gt; CPU 3.7 GB/s, CPU -&gt; GPU 5.5 GB/s</pre>
+
+<ul>
+<li>The three copies together cost about 0.2 ms: 4096 drones × 17 numbers is only 280 kB. Copies
+of a few hundred kilobytes are not worth optimising.</li>
+<li>The NumPy controller (7.3 ms) is four times as expensive as the physics (1.7 ms for two steps of 4096 worlds).
+NumPy is fast per element, but the controller is a long chain of small array operations, each with Python overhead,
+on arrays of only 4096 rows. This is the part to move to the GPU (a Warp kernel, or PyTorch for a policy) when speed
+matters — lesson 16.5's altitude controller showed the effect.</li>
+<li>Getting a whole world back with <code>mjw.get_data_into</code> takes 13.6 ms — over 100 times more than copying its
+<code>qpos</code> and calling <code>mj_forward</code> (0.1 ms), because it downloads and reorders every array of
+<code>Data</code>, contacts and constraints included. Use it for debugging one world, not in a loop.</li>
+<li>Raw bandwidth over this laptop's PCIe link: about 3.7 GB/s down and 5.5 GB/s up. Copying a 64 MB array takes
+10–20 ms; copying 100 kB takes far less than the fixed cost of starting a copy.</li>
+</ul>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div><p>On a small GPU with a light model, the
+expensive things are usually on the CPU side: Python launching kernels one by one, and Python/NumPy work per control
+step. Physics on the GPU and small copies are cheap. Measure the pieces before optimising, as above.</p></div>
+
+<h2>Common error messages and their fixes</h2>
+
+<p>Finally, a collection of real messages (and silent failures), each triggered on purpose:</p>
+
+<pre data-file="examples/ch16/common_errors.py"><code class="language-python">"""Lesson 16.7: the error messages (and the silent mistakes) you will meet with MuJoCo Warp.
+
+Each experiment triggers one problem on purpose and prints what you get.
+Run:  .venv\\Scripts\\python.exe tools\\run_heavy.py examples\\ch16\\common_errors.py
+"""
+import mujoco
+import numpy as np
+import warp as wp
+
+import gpu_utils as gu
+mjw = gu.mjw
+
+N = 16
+mjm = mujoco.MjModel.from_xml_path(str(gu.QUAD_XML))
+
+
+def attempt(title, fn):
+    try:
+        fn()
+        print(f"{title}: no error")
+    except Exception as err:                                    # show type + first line only
+        message = str(err).strip().splitlines()[0].split(" (in function")[0]
+        print(f"{title}: {type(err).__name__}: {message[:140]}")
+
+
+m, d = gu.make_batch(mjm, N, keyframe=0)
+attempt("1 batch a structural field", lambda: mjw.put_model(mjm, batch_sizes={"geom_type": N}))
+pgs = mujoco.MjModel.from_xml_string('&lt;mujoco&gt;&lt;option solver="PGS"/&gt;&lt;worldbody/&gt;&lt;/mujoco&gt;')
+attempt("2 unsupported feature", lambda: mjw.put_model(pgs))
+
+
+def wrong_shape():
+    d.qpos.assign(np.arange(N * 6, dtype=np.float32).reshape(N, 6))   # 6 columns, qpos has 7!
+    print("   qpos of world 1 is now", d.qpos.numpy()[1])
+
+
+attempt("3 wrong shape in assign", wrong_shape)
+attempt("4 CPU function on GPU data", lambda: mujoco.mj_step(m, d))
+
+
+def wind_drift(xml_density, replace_after_capture=False):
+    """Hover open-loop 1 s in a 5 m/s wind along x, in air (1.225 kg/m^3); return the x drift [m]."""
+    mjm.opt.density = xml_density                               # what put_model sees
+    m, d = gu.make_batch(mjm, N, keyframe=0)
+    m.opt.density = wp.array([1.225], dtype=float)              # air density set on the GPU model
+    wind = wp.array(np.tile([5.0, 0.0, 0.0], (N, 1)), dtype=wp.vec3)
+    if not replace_after_capture:
+        m.opt.wind = wind
+    graph = gu.capture(m, d, nsub=250)
+    if replace_after_capture:
+        m.opt.wind = wind                                       # too late: the graph has the old array
+    wp.capture_launch(graph)
+    wp.capture_launch(graph)
+    return d.qpos.numpy()[0, 0]
+
+
+print(f"5 wind, done right                  : x drift after 1 s = {wind_drift(1.225):.3f} m")
+print(f"6 wind, but no air in the CPU model  : x drift after 1 s = {wind_drift(0.0):.3f} m")
+print(f"7 wind array replaced after capture  : x drift after 1 s = {wind_drift(1.225, True):.3f} m")
+
+
+def copy_during_capture():
+    with wp.ScopedCapture():
+        mjw.step(m, d)
+        d.qpos.numpy()                                          # a GPU -&gt; CPU copy while recording
+
+
+attempt("8 copy inside a graph capture", copy_during_capture)</code></pre>
+<pre class="output">1 batch a structural field: ValueError: Model field 'geom_type' is not a batched array field.
+2 unsupported feature: NotImplementedError: mjSOL_PGS is unsupported.
+   qpos of world 1 is now [ 7.  8.  9. 10. 11. 12. 13.]
+3 wrong shape in assign: no error
+4 CPU function on GPU data: TypeError: mj_step(): incompatible function arguments. The following argument types are supported:
+5 wind, done right                  : x drift after 1 s = 0.134 m
+6 wind, but no air in the CPU model  : x drift after 1 s = 0.000 m
+7 wind array replaced after capture  : x drift after 1 s = 0.000 m
+8 copy inside a graph capture: RuntimeError: Warp copy error: Warp CUDA error 906: operation would make the legacy stream depend on a capturing blocking stream</pre>
+
+<p>(Experiment 8 also printed two "Warp CUDA error 906" lines, and on this machine Python reported an access violation
+while cleaning up the broken graph at exit. After a failed capture, restart the script.)</p>
+
+<table>
+<tr><th>#</th><th>What you see</th><th>Cause</th><th>Fix</th></tr>
+<tr><td>1</td><td><code>ValueError: Model field 'geom_type' is not a batched array field.</code></td><td>Only numeric
+fields can differ per world (lesson 16.5); structure is shared.</td><td>Different structures need separate
+<code>Model</code>/<code>Data</code> pairs (separate batches).</td></tr>
+<tr><td>2</td><td><code>NotImplementedError: mjSOL_PGS is unsupported.</code> (or another feature)</td><td>The model uses
+something MuJoCo Warp doesn't implement (lesson <a href="16-03-feature-support.html">16.3</a>).</td><td>Change the
+model (here: <code>solver="Newton"</code> or <code>"CG"</code>); keep a GPU variant of the XML (lesson 16.4).</td></tr>
+<tr><td>3</td><td>Nothing! World 1's <code>qpos</code> silently holds numbers from the wrong rows.</td><td><code>assign</code>
+copied a <code>(16, 6)</code> array into a <code>(16, 7)</code> array as a flat block of numbers.</td><td>Check shapes
+yourself before uploading: <code>assert new.shape == d.qpos.shape</code>.</td></tr>
+<tr><td>4</td><td><code>TypeError: mj_step(): incompatible function arguments</code></td><td>A CPU
+<code>mujoco.*</code> function was given GPU objects.</td><td>Use the <code>mjw.*</code> version, or copy one world
+into a CPU <code>MjData</code> first (lesson 16.5).</td></tr>
+<tr><td>6</td><td>Wind does nothing (0.000 m drift)</td><td>The CPU model had no air (density, viscosity and wind all
+0), so <code>put_model</code> switched fluid forces off for good.</td><td>Set <code>density</code> (or
+<code>viscosity</code>) in the XML or on <code>mjm.opt</code> before <code>put_model</code>.</td></tr>
+<tr><td>7</td><td>Wind does nothing, again</td><td>The array was replaced after the CUDA graph was captured; the graph
+still reads the old one.</td><td>Replace arrays before capturing; afterwards only change contents
+(<code>.assign()</code>).</td></tr>
+<tr><td>8</td><td><code>RuntimeError: Warp copy error: Warp CUDA error 906 ...</code></td><td>A copy to the host
+(<code>.numpy()</code>) inside <code>wp.ScopedCapture</code>.</td><td>Only GPU work inside a capture; read results
+after <code>wp.capture_launch</code>.</td></tr>
+<tr><td>–</td><td><code>Warp CUDA error 2: out of memory</code>, then <code>RuntimeError: Failed to allocate 25399551
+bytes on device 'cuda:0'</code></td><td>Out of GPU memory. This one happened for real while writing lesson 16.6: 100
+steps of 2048 Go2 worlds in deterministic mode captured in one graph.</td><td>See the memory section: smaller buffers,
+fewer worlds or steps per graph, close other GPU programs.</td></tr>
+<tr><td>–</td><td>The first step takes minutes</td><td>Kernel compilation, not a hang.</td><td>Wait once; the cache
+makes later runs fast. Avoid changing compile-time options in a loop.</td></tr>
+</table>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>After 10 minutes of RL training, 3 of 4096 worlds have
+NaN positions. What do you do, and what do you check first?</p>
+<details class="solution"><summary>Show Solution</summary><p>Find them (<code>~np.isfinite(qpos).all(axis=1)</code> or the
+<code>BADQACC</code> bit in <code>d.overflow</code>), log their indices and randomized parameters, and reset only
+those worlds. Then check the cause: impossible parameters (negative or zero masses, huge gains), NaN actions from the
+policy (MuJoCo Warp clamps those silently, so check actions with <code>np.isfinite</code>), or a timestep too large for
+the stiffest part of the model.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>You create data with <code>nconmax=16</code> for 1024 worlds.
+One world has 40 contacts, the others about 4. Is there an overflow?</p>
+<details class="solution"><summary>Show Solution</summary><p>No. <code>nconmax</code> sizes a shared pool of
+<code>naconmax = 16 × 1024 = 16384</code> contact slots, and only about 40 + 1023 × 4 ≈ 4100 are used. (The
+constraint rows are different: <code>njmax</code> is a hard per-world limit, so that world needs at least
+40 × 4 = 160 rows with a pyramidal cone.)</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>A script runs fine at 2048 worlds and fails with
+"Failed to allocate ... bytes on device 'cuda:0'" at 4096. Name three ways to make it fit.</p>
+<details class="solution"><summary>Show Solution</summary><p>Reduce <code>njmax</code> (and <code>nconmax</code>) to what
+the model really needs — the constraint arrays usually dominate; use a GPU-friendly model with fewer contacts and
+DOFs; keep fewer extra GPU arrays (logs, observation buffers, a second <code>Data</code>); close other programs using
+the GPU; or run two batches of 2048 one after the other.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

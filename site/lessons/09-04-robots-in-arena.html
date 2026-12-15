@@ -1,0 +1,419 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="9.4">
+<article class="lesson">
+
+<p>Menagerie's <code>scene.xml</code> gives you a robot standing on an empty checkerboard. Real tasks need more: a table,
+objects to manipulate, maybe a second robot. In chapter 8 you built a reusable arena; now you'll put Menagerie robots
+into arenas like it — without copying or editing their files.</p>
+
+<p>There are three ways to combine a robot file with your own world. The most flexible is <code>MjSpec</code> attachment
+(<a href="07-04-attach.html">lesson 7.4</a>), and it is the one this course uses from here on. The XML
+<code>&lt;include&gt;</code> route (<a href="08-04-include.html">lesson 8.4</a>) and the XML <code>&lt;attach&gt;</code>
+element are covered afterwards, so you can read other people's projects.</p>
+
+<h2>Route 1: build the arena in code and attach the robot</h2>
+
+<p>The program below has two functions. <code>build_arena()</code> creates a world with a floor, a light, a skybox, a
+table whose top is at z = 0.4 m and two small cubes with free joints. <code>add_panda()</code> loads
+<code>panda.xml</code> (the robot-only file) into its own <code>MjSpec</code>, creates a <em>frame</em> in the arena at
+the spot where the robot's base should go, and attaches the robot spec there with a name prefix.</p>
+
+<pre data-file="examples/ch09/arena_panda.py"><code class="language-python">"""Build a table-top arena with MjSpec and attach the Menagerie Panda to it."""
+from pathlib import Path
+
+import mujoco
+
+MENAGERIE = Path(__file__).resolve().parents[2] / "third_party" / "mujoco_menagerie"
+BOX = mujoco.mjtGeom.mjGEOM_BOX
+
+
+def build_arena():
+    """Floor, light, a table (top at z = 0.4 m) and two cubes. Returns an MjSpec."""
+    spec = mujoco.MjSpec()
+    spec.option.integrator = mujoco.mjtIntegrator.mjINT_IMPLICITFAST   # what Menagerie uses
+    spec.add_texture(name="sky", type=mujoco.mjtTexture.mjTEXTURE_SKYBOX,
+                     builtin=mujoco.mjtBuiltin.mjBUILTIN_GRADIENT,
+                     rgb1=[0.3, 0.5, 0.7], rgb2=[0, 0, 0], width=512, height=512)
+    spec.add_texture(name="grid", type=mujoco.mjtTexture.mjTEXTURE_2D,
+                     builtin=mujoco.mjtBuiltin.mjBUILTIN_CHECKER,
+                     rgb1=[0.2, 0.3, 0.4], rgb2=[0.1, 0.2, 0.3], width=300, height=300)
+    spec.add_material(name="grid", textures=["", "grid"], texrepeat=[8, 8])
+    world = spec.worldbody
+    world.add_light(pos=[0, 0, 3], dir=[0, 0, -1], type=mujoco.mjtLightType.mjLIGHT_DIRECTIONAL)
+    world.add_geom(name="floor", type=mujoco.mjtGeom.mjGEOM_PLANE, size=[3, 3, 0.1],
+                   material="grid")
+    world.add_geom(name="table", type=BOX, pos=[0.35, 0, 0.2], size=[0.6, 0.45, 0.2],
+                   rgba=[0.55, 0.4, 0.3, 1])
+    for name, y, rgba in [("red_cube", -0.15, [0.9, 0.2, 0.2, 1]),
+                          ("blue_cube", 0.15, [0.2, 0.3, 0.9, 1])]:
+        cube = world.add_body(name=name, pos=[0.55, y, 0.42])
+        cube.add_freejoint(name=name + "_joint")
+        cube.add_geom(type=BOX, size=[0.02, 0.02, 0.02], rgba=rgba, mass=0.1)
+    return spec
+
+
+def add_panda(arena, pos, prefix="panda/"):
+    """Load panda.xml and attach it to the arena at `pos`, with a name prefix."""
+    panda = mujoco.MjSpec.from_file(str(MENAGERIE / "franka_emika_panda" / "panda.xml"))
+    mount = arena.worldbody.add_frame(pos=pos)          # where the robot's base goes
+    arena.attach(panda, prefix=prefix, frame=mount)
+
+
+if __name__ == "__main__":
+    arena = build_arena()
+    add_panda(arena, pos=[-0.15, 0, 0.4])               # base sits on the table top
+    model = arena.compile()
+    print("bodies   :", [model.body(i).name for i in range(model.nbody)])
+    print("actuators:", [model.actuator(i).name for i in range(model.nu)])
+    print("keyframes:", [model.key(i).name for i in range(model.nkey)])
+    print("nq =", model.nq, "(7 arm + 2 fingers + 2 cubes x 7)")</code></pre>
+<pre class="output">bodies   : ['world', 'red_cube', 'blue_cube', 'panda/link0', 'panda/link1', 'panda/link2', 'panda/link3', 'panda/link4', 'panda/link5', 'panda/link6', 'panda/link7', 'panda/hand', 'panda/left_finger', 'panda/right_finger']
+actuators: ['panda/actuator1', 'panda/actuator2', 'panda/actuator3', 'panda/actuator4', 'panda/actuator5', 'panda/actuator6', 'panda/actuator7', 'panda/actuator8']
+keyframes: ['panda/home']
+nq = 23 (7 arm + 2 fingers + 2 cubes x 7)</pre>
+
+<p><code>arena.attach(panda, prefix="panda/", frame=mount)</code> brings the whole robot — bodies, joints, geoms, meshes,
+materials, default classes, tendons, equality constraints, actuators and keyframes — into the arena, placing its
+top-level body (<code>link0</code>) in the frame. Every name gets the prefix: <code>joint1</code> becomes
+<code>panda/joint1</code>, the tendon <code>split</code> becomes <code>panda/split</code>. That's what makes it safe to
+attach two robots that both have a joint called <code>joint1</code>.</p>
+
+<p>Notice the first line of <code>build_arena</code>: <code>spec.option.integrator = ...IMPLICITFAST</code>. Physics options
+belong to the whole world, not to one robot, so <code>attach</code> does <em>not</em> copy the child's
+<code>&lt;option&gt;</code>. If the parent and child disagree, the parent wins and MuJoCo prints a warning. Without that line
+you would see:</p>
+
+<pre><code class="language-bash">WARNING: Attach conflict when attaching 'panda', policy is 'warning'
+integrator: parent has 0 (default), child has 3, keeping parent value</code></pre>
+
+<p>and the Panda would run with the plain Euler integrator, which handles its joint damping less robustly. Read each
+robot's <code>&lt;option&gt;</code> line (the Panda has <code>integrator="implicitfast"</code>, the 2F-85 gripper
+<code>cone="elliptic" impratio="10"</code>) and set the same values in your arena.</p>
+
+<div class="callout mj4"><div class="callout-title">MuJoCo 4 note</div>
+<p>The "Attach conflict" warning and the <code>&lt;compiler conflict="warning|merge|error"/&gt;</code> attribute
+(<code>spec.compiler.conflict</code> in Python) arrived in MuJoCo 3.10. With <code>"merge"</code>, a value that only the
+child sets is adopted by the parent (still with a message); with <code>"error"</code>, any mismatch stops compilation. The
+changelog announces that the default will change from <code>"warning"</code> to <code>"merge"</code> in a future release.
+Tutorials written for earlier 3.x versions attached robots silently, with the parent's options. Setting the options
+yourself, as we do, gives the same result in every version.</p></div>
+
+<h3>Living with prefixes</h3>
+
+<p>Once attached, the robot's names are the prefixed ones, everywhere: named access, <code>mj_name2id</code>, keyframes.
+The next program uses the arena: it shows the error you get with an unprefixed name, resets to the robot's keyframe,
+moves joint 1 and partly closes the gripper, then renders a picture.</p>
+
+<pre data-file="examples/ch09/arena_panda_run.py"><code class="language-python">"""Use the attached Panda: prefixed names, keyframe reset, a short simulation and a picture."""
+from pathlib import Path
+
+import imageio
+import mujoco
+
+from arena_panda import add_panda, build_arena
+
+PREFIX = "panda/"
+arena = build_arena()
+add_panda(arena, pos=[-0.15, 0, 0.4], prefix=PREFIX)
+model = arena.compile()
+data = mujoco.MjData(model)
+
+try:
+    model.actuator("actuator1")                       # the name from panda.xml...
+except KeyError as err:
+    print("KeyError:", err)                           # ...does not exist any more
+
+mujoco.mj_resetDataKeyframe(model, data, model.key(PREFIX + "home").id)
+print("red cube qpos from keyframe:", data.joint("red_cube_joint").qpos.round(3))
+
+# Close the gripper a little and turn joint 1, using prefixed names.
+data.actuator(PREFIX + "actuator1").ctrl = 0.5
+data.actuator(PREFIX + "actuator8").ctrl = 100
+for _ in range(1000):
+    mujoco.mj_step(model, data)
+print(f"{PREFIX}joint1 = {data.joint(PREFIX + 'joint1').qpos[0]:.3f} rad")
+print("hand at", data.body(PREFIX + "hand").xpos.round(3))
+
+cam = mujoco.MjvCamera()
+cam.lookat[:], cam.distance, cam.azimuth, cam.elevation = [0.25, 0, 0.6], 2.2, 150, -25
+with mujoco.Renderer(model, height=360, width=480) as renderer:
+    renderer.update_scene(data, camera=cam)
+    out = Path(__file__).resolve().parents[2] / "site" / "img" / "ch09" / "arena_panda.png"
+    imageio.imwrite(out, renderer.render())
+print("saved", out.name)</code></pre>
+<pre class="output">KeyError: "Invalid name 'actuator1'. Valid names: ['panda/actuator1', 'panda/actuator2', 'panda/actuator3', 'panda/actuator4', 'panda/actuator5', 'panda/actuator6', 'panda/actuator7', 'panda/actuator8']"
+red cube qpos from keyframe: [ 0.55 -0.15  0.42  1.    0.    0.    0.  ]
+panda/joint1 = 0.500 rad
+hand at [0.338 0.267 1.018]
+saved arena_panda.png</pre>
+
+<figure><img src="../img/ch09/arena_panda.png" alt="The Panda mounted on a brown table with a red and a blue cube in front of it, on a blue checkered floor" width="480">
+<figcaption>The Panda on our own table, after turning joint 1 by 0.5 rad.</figcaption></figure>
+
+<p>Three useful details:</p>
+<ul>
+<li><code>from arena_panda import add_panda, build_arena</code> works because Python searches the running script's folder
+for modules, and the <code>if __name__ == "__main__":</code> guard in <code>arena_panda.py</code> keeps its test code from
+running on import.</li>
+<li>The KeyError message lists the valid names — read it, it usually tells you the prefix.</li>
+<li>The keyframe came along as <code>panda/home</code>, and it was <em>expanded</em> to the size of the new model: the
+cubes' free joints got their default pose (where we created them). That's why resetting to it didn't teleport the
+cubes away.</li>
+</ul>
+
+<div class="callout best-practice"><div class="callout-title">Best practice</div>
+<p>Keep the prefix in one variable (<code>PREFIX = "panda/"</code>) and build names with it
+(<code>PREFIX + "joint1"</code>), rather than typing <code>"panda/joint1"</code> all over your code. Then you can attach
+a second Panda with <code>"panda2/"</code> and reuse the same controller.</p></div>
+
+<h2>Two robots and a gripper on an arm</h2>
+
+<p>Many arms in Menagerie come <em>without</em> a hand but with a site called <code>attachment_site</code> on their
+flange (the UR5e, the FR3, the iiwa, <code>panda_nohand.xml</code>). Grippers like the Robotiq 2F-85 are separate
+models. Attaching at a <em>site</em> instead of a frame puts the gripper's base exactly at that site's position and
+orientation:</p>
+
+<pre data-file="examples/ch09/arena_two_robots.py"><code class="language-python">"""Two robots, one arena: the Panda plus a UR5e wearing a Robotiq 2F-85 gripper."""
+from pathlib import Path
+
+import imageio
+import mujoco
+
+from arena_panda import MENAGERIE, add_panda, build_arena
+
+arena = build_arena()
+add_panda(arena, pos=[-0.15, 0, 0.4], prefix="panda/")
+
+# 1) Put the gripper on the UR5e's flange: attach at the site named "attachment_site".
+ur5e = mujoco.MjSpec.from_file(str(MENAGERIE / "universal_robots_ur5e" / "ur5e.xml"))
+gripper = mujoco.MjSpec.from_file(str(MENAGERIE / "robotiq_2f85" / "2f85.xml"))
+# The 2F-85 asks for &lt;option cone="elliptic" impratio="10"/&gt;. Options are global, and on
+# attach the PARENT's options win, so copy them into every parent ourselves.
+for parent in (ur5e, arena):
+    parent.option.cone = mujoco.mjtCone.mjCONE_ELLIPTIC
+    parent.option.impratio = 10
+ur5e.attach(gripper, prefix="gripper/", site=ur5e.site("attachment_site"))
+
+# 2) Put the UR5e (now with gripper) on the far end of the table, facing the Panda.
+mount = arena.worldbody.add_frame(pos=[0.85, 0, 0.4], quat=[0, 0, 0, 1])  # 180 deg about z
+arena.attach(ur5e, prefix="ur5e/", frame=mount)
+
+model = arena.compile()
+data = mujoco.MjData(model)
+print("cone:", mujoco.mjtCone(model.opt.cone).name, " impratio:", model.opt.impratio)
+print("keyframes:", [model.key(i).name for i in range(model.nkey)])
+print("actuators:", [model.actuator(i).name for i in range(model.nu)])
+
+
+def apply_key(model, data, key_name, prefix):
+    """Copy a keyframe's qpos/ctrl, but only for joints/actuators whose name starts with prefix."""
+    key = model.key(key_name)
+    for j in range(model.njnt):
+        if model.joint(j).name.startswith(prefix):
+            adr, n = model.jnt_qposadr[j], len(data.joint(j).qpos)
+            data.qpos[adr:adr + n] = key.qpos[adr:adr + n]
+    for a in range(model.nu):
+        if model.actuator(a).name.startswith(prefix):
+            data.ctrl[a] = key.ctrl[a]
+
+
+apply_key(model, data, "panda/home", "panda/")
+apply_key(model, data, "ur5e/home", "ur5e/")
+data.ctrl[model.actuator("ur5e/gripper/fingers_actuator").id] = 200   # close the 2F-85
+for _ in range(1000):
+    mujoco.mj_step(model, data)
+print("ur5e/gripper pinch site at", data.site("ur5e/gripper/pinch").xpos.round(3))
+
+cam = mujoco.MjvCamera()
+cam.lookat[:], cam.distance, cam.azimuth, cam.elevation = [0.35, 0, 0.6], 2.6, 120, -25
+with mujoco.Renderer(model, height=360, width=480) as renderer:
+    renderer.update_scene(data, camera=cam)
+    out = Path(__file__).resolve().parents[2] / "site" / "img" / "ch09" / "arena_two_robots.png"
+    imageio.imwrite(out, renderer.render())
+print("saved", out.name)</code></pre>
+<pre class="output">cone: mjCONE_ELLIPTIC  impratio: 10.0
+keyframes: ['panda/home', 'ur5e/home']
+actuators: ['panda/actuator1', 'panda/actuator2', 'panda/actuator3', 'panda/actuator4', 'panda/actuator5', 'panda/actuator6', 'panda/actuator7', 'panda/actuator8', 'ur5e/shoulder_pan', 'ur5e/shoulder_lift', 'ur5e/elbow', 'ur5e/wrist_1', 'ur5e/wrist_2', 'ur5e/wrist_3', 'ur5e/gripper/fingers_actuator']
+ur5e/gripper pinch site at [ 0.984 -0.49   0.721]
+saved arena_two_robots.png</pre>
+
+<figure><img src="../img/ch09/arena_two_robots.png" alt="A Panda on the left end and a UR5e with a black Robotiq gripper on the right end of the same table" width="480">
+<figcaption>A Panda and a UR5e + Robotiq 2F-85 sharing a table.</figcaption></figure>
+
+<p>Walk through the new parts:</p>
+<ul>
+<li><strong>Nested attachment.</strong> First the gripper goes onto the UR5e (prefix <code>gripper/</code>), then the
+UR5e-with-gripper goes into the arena (prefix <code>ur5e/</code>). Prefixes stack, so the gripper's actuator is
+<code>ur5e/gripper/fingers_actuator</code>.</li>
+<li><strong>Rotated mount.</strong> <code>quat=[0, 0, 0, 1]</code> is a 180° rotation about z
+(<a href="01-06-rotations.html">lesson 1.6</a>), so the UR5e faces the Panda.</li>
+<li><strong>Options again.</strong> The 2F-85 asks for an elliptic friction cone and <code>impratio = 10</code> (better
+grip, lesson <a href="10-06-grippers.html">10.6</a>). We copy them into <em>both</em> parents — the UR5e spec, which is
+the parent when the gripper is attached, and the arena.</li>
+<li><strong>Two keyframes.</strong> Each robot brought its own <code>home</code> key, and each one stores a full-size
+<code>qpos</code> in which the <em>other</em> robot sits at its default pose. Resetting to one would undo the other. The
+<code>apply_key</code> helper copies only the entries that belong to joints and actuators whose names start with a given
+prefix, using <code>model.jnt_qposadr</code> (lesson <a href="09-02-exploring-a-robot.html">9.2</a>) to find them.</li>
+</ul>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p>By default <code>attach</code> links the child spec into the parent <em>by reference</em> instead of making a deep
+copy, so one <code>MjSpec</code> can be attached only once. A second attach of the same object fails with
+<code>Child spec is already attached by reference; enable deep copy to attach a spec more than once.</code> To add two
+Pandas, load <code>panda.xml</code> twice (two <code>MjSpec.from_file</code> calls), as <code>add_panda()</code> does on
+every call.</p></div>
+
+<h2>Route 2: <code>&lt;include&gt;</code> in your own XML</h2>
+
+<p>The XML way is what Menagerie's own <code>scene.xml</code> does: include the robot file, then add your things. Here is
+an arena file that lives in <code>examples/ch09</code> and includes the Panda from the Menagerie folder:</p>
+
+<pre data-file="examples/ch09/arena_include.xml"><code class="language-xml">&lt;mujoco model="panda arena (include route)"&gt;
+  &lt;!-- Pull in the whole robot file: its assets, defaults, bodies, actuators and keyframe. --&gt;
+  &lt;include file="../../third_party/mujoco_menagerie/franka_emika_panda/panda.xml"/&gt;
+  &lt;!-- panda.xml says meshdir="assets", which would be resolved relative to THIS file.
+       A later &lt;compiler&gt; overrides it with the real location of the meshes. --&gt;
+  &lt;compiler meshdir="../../third_party/mujoco_menagerie/franka_emika_panda/assets"/&gt;
+
+  &lt;visual&gt;
+    &lt;global azimuth="150" elevation="-25"/&gt;
+  &lt;/visual&gt;
+
+  &lt;asset&gt;
+    &lt;texture type="skybox" builtin="gradient" rgb1="0.3 0.5 0.7" rgb2="0 0 0" width="512" height="512"/&gt;
+    &lt;texture name="grid" type="2d" builtin="checker" rgb1="0.2 0.3 0.4" rgb2="0.1 0.2 0.3"
+      width="300" height="300"/&gt;
+    &lt;material name="grid" texture="grid" texrepeat="8 8"/&gt;
+  &lt;/asset&gt;
+
+  &lt;worldbody&gt;
+    &lt;light pos="0 0 3" dir="0 0 -1" directional="true"/&gt;
+    &lt;!-- The robot's base is at the world origin, so the floor/table go around it. --&gt;
+    &lt;geom name="floor" type="plane" size="3 3 0.1" material="grid"/&gt;
+    &lt;geom name="table" type="box" pos="0.5 0 0.15" size="0.25 0.4 0.15" rgba="0.55 0.4 0.3 1"/&gt;
+    &lt;body name="red_cube" pos="0.5 0 0.32"&gt;
+      &lt;freejoint name="red_cube_joint"/&gt;
+      &lt;geom type="box" size="0.02 0.02 0.02" rgba="0.9 0.2 0.2 1" mass="0.1"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;</code></pre>
+<pre data-file="examples/ch09/arena_include.py"><code class="language-python">"""Load arena_include.xml, which &lt;include&gt;s the Menagerie panda.xml."""
+from pathlib import Path
+
+import mujoco
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "arena_include.xml"))
+data = mujoco.MjData(model)
+mujoco.mj_resetDataKeyframe(model, data, model.key("home").id)   # no prefix this time
+for _ in range(500):
+    mujoco.mj_step(model, data)
+print("actuators:", [model.actuator(i).name for i in range(model.nu)])
+print("hand at", data.body("hand").xpos.round(3))
+print("cube at", data.body("red_cube").xpos.round(3))</code></pre>
+<pre class="output">actuators: ['actuator1', 'actuator2', 'actuator3', 'actuator4', 'actuator5', 'actuator6', 'actuator7', 'actuator8']
+hand at [ 0.556 -0.     0.618]
+cube at [ 0.5  -0.    0.32]</pre>
+
+<p>The interesting line is the second <code>&lt;compiler&gt;</code>. Mesh paths are resolved relative to the
+<em>main</em> model file's folder, so <code>panda.xml</code>'s <code>meshdir="assets"</code> now points to the
+non-existent <code>examples\ch09\assets</code>. Remove that line and loading fails with:</p>
+
+<pre><code class="language-bash">ValueError: Error: Error opening file 'assets/third_party/mujoco_menagerie/franka_emika_panda/link0.stl'</code></pre>
+
+<p>Because a later <code>&lt;compiler&gt;</code> overrides an earlier one, we can point <code>meshdir</code> at the real
+folder. (Menagerie avoids the problem by keeping <code>scene.xml</code> next to <code>panda.xml</code>.)</p>
+
+<p>The include route has real limitations: there is no prefix (so you can't include two Pandas — in MuJoCo 4,
+including the same file twice is an error anyway), and the robot's base stays where the robot file put it, at the world
+origin, so your table must be built around it. It's still perfectly good for a single robot and is easy to open in the
+viewer: <code>.venv\Scripts\python.exe -m mujoco.viewer --mjcf=examples\ch09\arena_include.xml</code>.</p>
+
+<h2>Route 3: <code>&lt;model&gt;</code> + <code>&lt;attach&gt;</code> in XML</h2>
+
+<p>MJCF can also do what <code>MjSpec.attach</code> does. You declare the robot file as a <em>model asset</em> and attach
+one of its bodies (with everything below it) anywhere in your tree, with a prefix:</p>
+
+<pre data-file="examples/ch09/arena_attach.xml"><code class="language-xml">&lt;mujoco model="panda arena (XML attach route)"&gt;
+  &lt;compiler angle="radian"/&gt;
+  &lt;option integrator="implicitfast"/&gt;
+
+  &lt;asset&gt;
+    &lt;!-- Declare the robot file as a "model asset"... --&gt;
+    &lt;model name="panda" file="../../third_party/mujoco_menagerie/franka_emika_panda/panda.xml"/&gt;
+    &lt;texture type="skybox" builtin="gradient" rgb1="0.3 0.5 0.7" rgb2="0 0 0" width="512" height="512"/&gt;
+  &lt;/asset&gt;
+
+  &lt;worldbody&gt;
+    &lt;light pos="0 0 3" dir="0 0 -1" directional="true"/&gt;
+    &lt;geom name="floor" type="plane" size="3 3 0.1" rgba="0.75 0.8 0.85 1"/&gt;
+    &lt;geom name="table" type="box" pos="0.35 0 0.2" size="0.6 0.45 0.2" rgba="0.55 0.4 0.3 1"/&gt;
+    &lt;!-- ...then attach its body "link0" (and everything below it) here, with a prefix. --&gt;
+    &lt;frame pos="-0.15 0 0.4"&gt;
+      &lt;attach model="panda" body="link0" prefix="panda/"/&gt;
+    &lt;/frame&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;</code></pre>
+<pre data-file="examples/ch09/arena_attach.py"><code class="language-python">"""Load arena_attach.xml, which uses &lt;model&gt; + &lt;attach&gt; to place a prefixed Panda on a table."""
+from pathlib import Path
+
+import mujoco
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "arena_attach.xml"))
+data = mujoco.MjData(model)
+mujoco.mj_resetDataKeyframe(model, data, model.key("panda/home").id)
+mujoco.mj_forward(model, data)
+print("keyframes:", [model.key(i).name for i in range(model.nkey)])
+print("first actuator:", model.actuator(0).name)
+print("hand at", data.body("panda/hand").xpos.round(3))</code></pre>
+<pre class="output">keyframes: ['panda/home']
+first actuator: panda/actuator1
+hand at [ 0.404 -0.     1.025]</pre>
+
+<p>The robot keeps its own <code>meshdir</code> (it is compiled relative to its own file), gets a prefix and sits on the
+table at the frame's position — the same result as route 1, written in XML.</p>
+
+<table>
+<tr><th>Route</th><th>Prefixes</th><th>Place anywhere</th><th>Several copies</th><th>Good for</th></tr>
+<tr><td><code>MjSpec.attach</code></td><td>yes</td><td>yes</td><td>yes</td><td>Procedural scenes, RL environments, anything
+built in Python</td></tr>
+<tr><td><code>&lt;include&gt;</code></td><td>no</td><td>no (robot's own frame)</td><td>no</td><td>A quick single-robot scene in
+XML</td></tr>
+<tr><td><code>&lt;attach&gt;</code> in XML</td><td>yes</td><td>yes</td><td>yes</td><td>Static scenes you want to share as one
+XML file</td></tr>
+</table>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>The same technique builds a drone test range: an arena with obstacles from <a href="07-05-procedural-worlds.html">lesson
+7.5</a>, plus <code>skydio_x2/x2.xml</code> attached to a frame at the start position (prefix <code>"x2/"</code>). Several
+drones? Attach several copies with prefixes <code>"drone0/"</code>, <code>"drone1/"</code>… — handy for multi-drone experiments. Chapter 11 builds on exactly this kind of arena.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>You attach <code>panda.xml</code> with prefix
+<code>"left/"</code>. What is the name of the gripper tendon, and of the keyframe?</p>
+<details class="solution"><summary>Show Solution</summary><p><code>left/split</code> and <code>left/home</code>.</p></details></div>
+<div class="question"><p><strong>Question #2</strong></p><p>After attaching a robot whose XML says
+<code>&lt;option timestep="0.005"/&gt;</code> to your arena (which doesn't set a timestep), what timestep does the compiled
+model use, under the default conflict policy?</p>
+<details class="solution"><summary>Show Solution</summary><p>The parent's: the default 0.002 s, with an "Attach conflict"
+warning. Set <code>arena.option.timestep = 0.005</code> yourself if that's what you want.</p></details></div>
+<div class="question"><p><strong>Question #3</strong></p><p>Why does including <code>panda.xml</code> from a file in
+another folder fail to find its meshes, while attaching it with <code>MjSpec</code> works?</p>
+<details class="solution"><summary>Show Solution</summary><p><code>&lt;include&gt;</code> pastes the file's contents into the
+main model, so its <code>meshdir="assets"</code> is interpreted relative to the main file's folder.
+<code>MjSpec.from_file</code> parses <code>panda.xml</code> as a model of its own, so its asset paths are resolved relative
+to its own folder before it is attached.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

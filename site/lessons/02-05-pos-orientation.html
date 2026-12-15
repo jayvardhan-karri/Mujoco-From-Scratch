@@ -1,0 +1,292 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="2.5">
+<article class="lesson">
+
+<p>So far every body we built pointed straight up, and the only rotations came for free from <code>fromto</code>. Real
+models need tilted links, cameras looking down at a table, a drone's arms at 45°. In
+<a href="01-06-rotations.html">lesson 1.6</a> you met the mathematical ways to describe a rotation: matrices, Euler
+angles, axis-angle and quaternions. MJCF lets you write <em>any</em> of them, and the compiler turns them all into a
+single quaternion. This lesson shows each option, proves they agree, and points out the two traps that catch everyone:
+degrees versus radians, and the order of Euler angles.</p>
+
+<h2>Position: pos</h2>
+
+<p>You already know <code>pos="x y z"</code>: three numbers in metres, measured in the <strong>parent's frame</strong>
+(<a href="02-04-bodies-tree.html">lesson 2.4</a>). The same attribute works on bodies, geoms, sites, cameras, lights
+and joints. If you leave it out, the element sits at the parent's origin.</p>
+
+<h2>Orientation: five ways to write it</h2>
+
+<p>Bodies, geoms, sites, cameras, frames and <code>&lt;inertial&gt;</code> elements accept exactly one of the following
+orientation attributes. Each describes how the element's own frame is rotated relative to its parent's frame:</p>
+
+<table>
+<tr><th>Attribute</th><th>Numbers</th><th>Meaning</th></tr>
+<tr><td><code>quat</code></td><td>4: w x y z</td><td>A unit quaternion, scalar part first (the MuJoCo convention, as in lesson 1.6). Default <code>1 0 0 0</code> = no rotation.</td></tr>
+<tr><td><code>axisangle</code></td><td>4: x y z angle</td><td>Rotate by <em>angle</em> about the axis (x, y, z).</td></tr>
+<tr><td><code>euler</code></td><td>3 angles</td><td>Three successive rotations, about the axes given by <code>&lt;compiler eulerseq&gt;</code> (default <code>xyz</code>).</td></tr>
+<tr><td><code>xyaxes</code></td><td>6: x-axis, y-axis</td><td>Where the element's x and y axes point, written in the parent frame. z is worked out (z = x × y).</td></tr>
+<tr><td><code>zaxis</code></td><td>3</td><td>Only where the z axis points; MuJoCo picks the smallest rotation that takes the parent's z to it.</td></tr>
+</table>
+
+<p>Here is the same rotation, 90° about the y axis, written all five ways. The box is tallest along its own z axis, so
+without rotation it stands upright (the grey one); rotated, it lies on its side with its z axis pointing along world
++x:</p>
+
+<pre data-file="examples/ch02/orientations.xml"><code class="language-xml">&lt;mujoco model="five ways to say the same rotation"&gt;
+  &lt;!-- Lesson 2.5: every body below (except "none") is rotated 90 degrees about the y axis,
+       written in five different ways. The box's long side is its local z axis. --&gt;
+  &lt;worldbody&gt;
+    &lt;light pos="0 0 3" dir="0 0 -1"/&gt;
+    &lt;geom type="plane" size="1.2 1.2 0.1" rgba="0.85 0.85 0.8 1"/&gt;
+
+    &lt;body name="none" pos="0 -0.75 0.3"&gt;
+      &lt;geom name="none" type="box" size="0.04 0.08 0.16" rgba="0.6 0.6 0.6 1"/&gt;
+    &lt;/body&gt;
+    &lt;body name="quat" pos="0 -0.45 0.3" quat="0.7071068 0 0.7071068 0"&gt;
+      &lt;geom name="quat" type="box" size="0.04 0.08 0.16" rgba="0.9 0.3 0.3 1"/&gt;
+    &lt;/body&gt;
+    &lt;body name="euler" pos="0 -0.15 0.3" euler="0 90 0"&gt;
+      &lt;geom name="euler" type="box" size="0.04 0.08 0.16" rgba="0.95 0.6 0.2 1"/&gt;
+    &lt;/body&gt;
+    &lt;body name="axisangle" pos="0 0.15 0.3" axisangle="0 1 0 90"&gt;
+      &lt;geom name="axisangle" type="box" size="0.04 0.08 0.16" rgba="0.9 0.8 0.2 1"/&gt;
+    &lt;/body&gt;
+    &lt;body name="xyaxes" pos="0 0.45 0.3" xyaxes="0 0 -1  0 1 0"&gt;
+      &lt;geom name="xyaxes" type="box" size="0.04 0.08 0.16" rgba="0.3 0.7 0.4 1"/&gt;
+    &lt;/body&gt;
+    &lt;body name="zaxis" pos="0 0.75 0.3" zaxis="1 0 0"&gt;
+      &lt;geom name="zaxis" type="box" size="0.04 0.08 0.16" rgba="0.3 0.5 0.9 1"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;</code></pre>
+
+<figure><img src="../img/ch02/orientations.png" alt="Six boxes floating above a floor: a grey upright one labelled none, and five coloured ones lying on their side, labelled quat, euler, axisangle, xyaxes and zaxis, all in the same orientation, each with red green and blue axis arrows" width="640"><figcaption>orientations.xml with body frames drawn (red = x, green = y, blue = z). All five rotated boxes have the red x axis pointing down and the blue z axis pointing towards the camera.</figcaption></figure>
+
+<p>Do they really compile to the same thing? <code>model.body_quat</code> holds each body's orientation relative to its
+parent, always as a quaternion:</p>
+
+<pre data-file="examples/ch02/orientation_check.py"><code class="language-python">"""Five orientation attributes, one quaternion (lesson 2.5)."""
+from pathlib import Path
+
+import mujoco
+import numpy as np
+
+np.set_printoptions(precision=4, suppress=True)
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "orientations.xml"))
+
+for i in range(1, model.nbody):                 # skip body 0, the world
+    print(f"{model.body(i).name:10s} body_quat = {model.body_quat[i]}")</code></pre>
+
+<pre class="output">none       body_quat = [1. 0. 0. 0.]
+quat       body_quat = [0.7071 0.     0.7071 0.    ]
+euler      body_quat = [0.7071 0.     0.7071 0.    ]
+axisangle  body_quat = [0.7071 0.     0.7071 0.    ]
+xyaxes     body_quat = [0.7071 0.     0.7071 0.    ]
+zaxis      body_quat = [0.7071 0.     0.7071 0.    ]</pre>
+
+<p>Identical, to four decimals. [0.7071, 0, 0.7071, 0] is cos(45°) + sin(45°)·<strong>j</strong>: a 90° rotation about y,
+exactly as lesson 1.6 predicts. Whatever you write, the compiled model only ever contains quaternions.</p>
+
+<h3>How to read xyaxes</h3>
+
+<p><code>xyaxes="0 0 -1  0 1 0"</code> says: "my x axis points along the parent's −z, my y axis along the parent's +y."
+It is the most <em>intuitive</em> form when you can picture where the axes should point, which is why it is popular
+for cameras ("x to the right of the image, y up in the image"). Two conveniences: the vectors need not have length 1,
+and if your y axis is not quite perpendicular to x, MuJoCo straightens it for you.</p>
+
+<h3>zaxis is not a full orientation</h3>
+
+<p><code>zaxis</code> fixes only one direction; the element could still spin around it. MuJoCo resolves this by picking
+the <em>minimal</em> rotation from the parent's z axis to yours. That is perfect for things that are symmetric about z
+(capsules, cylinders, a spotlight's cone) and a trap for anything that isn't.</p>
+
+<div class="callout note"><div class="callout-title">Note</div>
+<p>Writing two orientation attributes on one element is an error, not a combination:
+<code>XML Error: multiple orientation specifiers are not allowed</code>. A <code>quat</code> that isn't unit length is
+normalised for you (<code>quat="1 0 0 1"</code> compiles to [0.7071, 0, 0, 0.7071]).</p></div>
+
+<h2>Degrees or radians?</h2>
+
+<p>MJCF reads angles in <strong>degrees</strong> by default. This applies to <code>euler</code>, the angle in
+<code>axisangle</code>, and (next lesson) joint ranges and reference angles. The Python API, and everything stored in
+the compiled model, uses <strong>radians</strong>. You can switch the XML to radians for a whole file with
+<code>&lt;compiler angle="radian"/&gt;</code>. Quaternions, <code>xyaxes</code> and <code>zaxis</code> contain no
+angles, so they are unaffected.</p>
+
+<p>The classic bug is writing radians into a degrees file:</p>
+
+<pre data-file="examples/ch02/angle_units.py"><code class="language-python">"""Degrees vs. radians, and Euler sequences (lesson 2.5)."""
+import mujoco
+import numpy as np
+
+np.set_printoptions(precision=4, suppress=True)
+
+
+def quat_of(body_attributes, compiler=""):
+    """Compile a one-body model and return that body's quaternion."""
+    xml = f"&lt;mujoco&gt;{compiler}&lt;worldbody&gt;&lt;body {body_attributes}/&gt;&lt;/worldbody&gt;&lt;/mujoco&gt;"
+    return mujoco.MjModel.from_xml_string(xml).body_quat[1]
+
+
+print("Degrees vs. radians:")
+print("  euler='0 90 0'                     ", quat_of('euler="0 90 0"'))
+print("  euler='0 1.5708 0'                 ", quat_of('euler="0 1.5708 0"'))
+print("  euler='0 1.5708 0', angle='radian' ",
+      quat_of('euler="0 1.5708 0"', '&lt;compiler angle="radian"/&gt;'))
+
+print("Same three angles, different sequences:")
+for seq in ["xyz", "XYZ", "zyx"]:
+    q = quat_of('euler="90 0 90"', f'&lt;compiler eulerseq="{seq}"/&gt;')
+    print(f"  eulerseq='{seq}'  ", q)</code></pre>
+
+<pre class="output">Degrees vs. radians:
+  euler='0 90 0'                      [0.7071 0.     0.7071 0.    ]
+  euler='0 1.5708 0'                  [0.9999 0.     0.0137 0.    ]
+  euler='0 1.5708 0', angle='radian'  [0.7071 0.     0.7071 0.    ]
+Same three angles, different sequences:
+  eulerseq='xyz'   [ 0.5  0.5 -0.5  0.5]
+  eulerseq='XYZ'   [0.5 0.5 0.5 0.5]
+  eulerseq='zyx'   [0.5 0.5 0.5 0.5]</pre>
+
+<p>The second line is the bug: "1.5708" was read as 1.57 <em>degrees</em>, so the body is barely rotated. Nothing
+warns you. The model loads, and the robot simply looks wrong.</p>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p>Models you find online use both conventions, sometimes within the same collection. In Menagerie, the Franka
+Panda, UR5e and Unitree Go2 files declare <code>&lt;compiler angle="radian"/&gt;</code>, while the Skydio X2 and
+Crazyflie 2 drone files don't, so they use degrees. Any file saved by MuJoCo itself (remember
+<code>mj_saveLastXML</code> in <a href="02-02-smallest-model.html">lesson 2.2</a>) uses radians. Before you copy an angle from one file
+into another, check the <code>&lt;compiler&gt;</code> line of both.</p></div>
+
+<div class="callout best-practice"><div class="callout-title">Best practice</div>
+<p>Pick one unit per project and declare it explicitly at the top of every file, even if it's the default. This course
+keeps MuJoCo's default (degrees) in chapter 2 because degrees are easier to read, and you'll see
+<code>angle="radian"</code> in models that come from elsewhere.</p></div>
+
+<h2>Euler angles and eulerseq</h2>
+
+<p>Three Euler angles are meaningless until you say which axes they rotate about, in which order, and whether those
+axes are fixed or move with the body. MuJoCo answers with <code>&lt;compiler eulerseq="..."/&gt;</code>, three letters
+from x, y, z:</p>
+
+<ul>
+<li>The letters give the axes, in the order the three angles are applied. The default is <code>xyz</code>.</li>
+<li><strong>Lowercase</strong> letters mean axes that rotate with the body (<em>intrinsic</em> rotations: "turn about
+your own x, then about your <em>new</em> y, ...").</li>
+<li><strong>Uppercase</strong> letters mean axes fixed in the parent frame (<em>extrinsic</em> rotations).</li>
+</ul>
+
+<p>The last block of output above shows the same angles (90, 0, 90) giving different orientations for different
+sequences. Notice that <code>XYZ</code> (extrinsic) gives the same result as <code>zyx</code> (intrinsic): rotating
+about fixed axes in one order is the same as rotating about moving axes in the opposite order. (In general you'd also
+reverse the list of angles; ours, 90-0-90, reads the same both ways.)</p>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p>SciPy's <code>Rotation.from_euler</code> uses the <em>opposite</em> letter case: in SciPy lowercase means extrinsic and
+uppercase intrinsic. So MuJoCo's default <code>xyz</code> matches SciPy's <code>"XYZ"</code>. We checked: SciPy's
+<code>from_euler("XYZ", [90, 0, 90], degrees=True)</code> gives the same quaternion as the first sequence above, once you
+reorder it: SciPy's <code>as_quat()</code> returns [x, y, z, w], scalar <em>last</em>. When you
+convert angles between tools, test with a non-trivial example like this one rather than trusting the letters.</p></div>
+
+<div class="callout tip"><div class="callout-title">Tip</div>
+<p>Euler angles are convenient for a single tilt ("rotate 30° about x"). For anything more complicated, prefer
+<code>xyaxes</code> (you can see where the axes go) or <code>quat</code> (copied from code that computed it). URDF's
+roll-pitch-yaw angles correspond to <code>eulerseq="XYZ"</code> in MJCF.</p></div>
+
+<h2>Rotations compose down the tree</h2>
+
+<p>A child's position and orientation are measured in its parent's frame, and that frame may itself be rotated. Here the
+turntable is turned 90° about z, and its child <code>tip</code> sits 0.3 m along the turntable's x axis, turned a further
+45°:</p>
+
+<pre data-file="examples/ch02/rotated_parent.xml"><code class="language-xml">&lt;mujoco model="rotated parent"&gt;
+  &lt;!-- Lesson 2.5: a child's pos and orientation are expressed in its parent's (rotated) frame. --&gt;
+  &lt;worldbody&gt;
+    &lt;light pos="0 0 3" dir="0 0 -1"/&gt;
+    &lt;geom type="plane" size="1 1 0.1" rgba="0.85 0.85 0.8 1"/&gt;
+
+    &lt;body name="turntable" pos="0.5 0 0.05" euler="0 0 90"&gt;     &lt;!-- turned 90 deg about z --&gt;
+      &lt;geom type="cylinder" size="0.1 0.05" rgba="0.3 0.3 0.3 1"/&gt;
+      &lt;geom type="box" size="0.15 0.02 0.01" pos="0.15 0 0.06" rgba="0.9 0.3 0.3 1"/&gt;
+
+      &lt;body name="tip" pos="0.3 0 0.06" euler="0 0 45"&gt;          &lt;!-- 0.3 m along the PARENT's x --&gt;
+        &lt;geom type="box" size="0.08 0.02 0.01" pos="0.08 0 0" rgba="0.3 0.5 0.9 1"/&gt;
+      &lt;/body&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;</code></pre>
+
+<pre data-file="examples/ch02/rotated_parent.py"><code class="language-python">"""Where does a child of a rotated body end up? (lesson 2.5)"""
+from pathlib import Path
+
+import mujoco
+import numpy as np
+
+np.set_printoptions(precision=4, suppress=True)
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "rotated_parent.xml"))
+data = mujoco.MjData(model)
+mujoco.mj_forward(model, data)                 # compute world positions and orientations
+
+for name in ["turntable", "tip"]:
+    body_id = model.body(name).id
+    print(f"{name:9s} pos in parent = {model.body_pos[body_id]}   pos in world = {data.xpos[body_id]}")
+    print(f"{'':9s} quat in parent = {model.body_quat[body_id]}  quat in world = {data.xquat[body_id]}")</code></pre>
+
+<pre class="output">turntable pos in parent = [0.5  0.   0.05]   pos in world = [0.5  0.   0.05]
+          quat in parent = [0.7071 0.     0.     0.7071]  quat in world = [0.7071 0.     0.     0.7071]
+tip       pos in parent = [0.3  0.   0.06]   pos in world = [0.5  0.3  0.11]
+          quat in parent = [0.9239 0.     0.     0.3827]  quat in world = [0.3827 0.     0.     0.9239]</pre>
+
+<figure><img src="../img/ch02/rotated_parent.png" alt="Top view: a dark disc with a red bar pointing up the image (world +y) and a blue bar at its end angled up and to the left" width="480"><figcaption>rotated_parent.xml seen from above (world x to the right, y up). The red bar lies along the turntable's x axis, which the 90° turn points along world +y. The blue tip is turned a further 45°.</figcaption></figure>
+
+<p>The tip's <code>pos="0.3 0 0.06"</code> is "0.3 m along the turntable's x", but the turntable's x axis points along
+world +y, so the tip lands at world (0.5, 0.3, 0.11). Its world orientation is the parent's quaternion times its own:
+90° + 45° = 135° about z, and indeed [cos 67.5°, 0, 0, sin 67.5°] = [0.3827, 0, 0, 0.9239]. This "rotate, then add"
+rule is exactly the frame composition of <a href="01-05-coordinate-frames.html">lesson 1.5</a>, and it's what
+<code>mj_forward</code> computes for every body, every time step.</p>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>MuJoCo, like ROS (REP 103), uses a <strong>z-up</strong> world, and robot bodies conventionally have x forward,
+y left, z up ("FLU"). Flight controllers such as PX4 and ArduPilot use <strong>NED</strong> (north-east-down) for the
+world and x forward, y right, z down ("FRD") for the body. Same drone, different axes: a positive pitch or yaw in one
+convention can have the opposite sign in the other. When you port a controller or log data from a real flight
+controller, convert frames explicitly. Our drone model keeps MuJoCo's z-up, x-forward convention throughout.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>Write the orientation "rotated 30° about the x axis" in three
+different ways (in a model that uses the default degrees).</p>
+<details class="solution"><summary>Show Solution</summary>
+<p><code>euler="30 0 0"</code>, <code>axisangle="1 0 0 30"</code> and <code>quat="0.9659 0.2588 0 0"</code>
+(cos 15°, sin 15°, 0, 0). A fourth: <code>xyaxes="1 0 0  0 0.866 0.5"</code> (x unchanged, y tilted 30° up towards
+z).</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>A model contains <code>&lt;compiler angle="radian"/&gt;</code>
+and a body with <code>euler="0 0 90"</code>. What happens?</p>
+<details class="solution"><summary>Show Solution</summary><p>The body is rotated by 90 <em>radians</em> about z. That's
+14.3 full turns plus about 116.6°, so it ends up rotated by roughly 117°, not 90°. No error or warning is
+printed. Write <code>1.5708</code> instead (or remove the compiler line).</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>Why might <code>zaxis="1 0 0"</code> be fine for a capsule
+but a bad idea for a camera?</p>
+<details class="solution"><summary>Show Solution</summary><p><code>zaxis</code> only fixes the z direction; the rotation
+about that axis is chosen by MuJoCo (the minimal rotation). A capsule is symmetric about its z axis, so it doesn't
+matter. A camera's image would come out rolled at whatever angle MuJoCo picked; use <code>xyaxes</code> so you choose
+which way is "up" in the image.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

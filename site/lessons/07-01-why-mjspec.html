@@ -1,0 +1,280 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="7.1">
+<article class="lesson">
+
+<p>Up to now every world you simulated was written by hand as MJCF XML (<a href="02-01-mjcf-xml-primer.html">chapter 2</a>).
+That works well for one robot on one floor. But think about what you will want to do next:</p>
+
+<ul>
+<li>A drone flying through a <strong>forest of 80 trees</strong>, with the trees in a different random place every
+training episode.</li>
+<li>Ten copies of the same robot that differ only in <strong>mass and friction</strong>, so a controller (or an RL policy)
+cannot over-fit to one exact set of numbers.</li>
+<li>A robot arm from one file with a gripper from <strong>another file</strong> bolted onto its wrist.</li>
+<li>A model you downloaded where you just want to <strong>delete a part</strong> or make one link heavier.</li>
+</ul>
+
+<p>Nobody writes 80 trees by hand. You want a program to write the world for you. This chapter shows how, with
+MuJoCo's model-editing API: <strong><code>mujoco.MjSpec</code></strong>. This first lesson explains the problem
+<code>MjSpec</code> solves and how it compares with the obvious alternative — building XML text with Python strings.</p>
+
+<h2>The obvious way: build the XML as a string</h2>
+
+<p>You already know how to load XML from a Python string with <code>mujoco.MjModel.from_xml_string</code>
+(<a href="03-01-mjmodel-mjdata.html">lesson 3.1</a>). So a first idea is to generate that string with a loop and an
+f-string. Here is a row of five boxes, each one taller than the last:</p>
+
+<pre data-file="examples/ch07/xml_template_row.py"><code class="language-python">"""Build a row of boxes by gluing XML strings together (the "template" way)."""
+import mujoco
+
+N = 5  # how many boxes we want
+
+box_lines = []
+for i in range(N):
+    x = 0.3 * i
+    height = 0.05 + 0.05 * i
+    box_lines.append(
+        f'&lt;geom name="box{i}" type="box" pos="{x} 0 {height}" size="0.1 0.1 {height}"/&gt;'
+    )
+
+XML = f"""
+&lt;mujoco&gt;
+  &lt;worldbody&gt;
+    &lt;geom type="plane" size="2 2 0.1"/&gt;
+    {chr(10).join(box_lines)}
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;
+"""
+
+model = mujoco.MjModel.from_xml_string(XML)
+print("geoms:", model.ngeom)
+print(box_lines[2])</code></pre>
+<pre class="output">geoms: 6
+&lt;geom name="box2" type="box" pos="0.6 0 0.15000000000000002" size="0.1 0.1 0.15000000000000002"/&gt;</pre>
+
+<p>The loop produces one <code>&lt;geom&gt;</code> line per box, <code>"\n".join(...)</code> glues the lines together
+(<code>chr(10)</code> is the newline character — backslashes are not allowed inside the <code>{}</code> of an f-string in
+older Pythons, so this is a common trick), and the outer f-string drops them into a model. Six geoms: the floor plus
+five boxes. It works.</p>
+
+<p>This "template" approach is perfectly fine for small jobs, and you will see it in many projects online. But look at
+the printed line: <code>pos="0.6 0 0.15000000000000002"</code>. Python wrote the full floating-point value into your
+XML. Harmless here, but it hints at the real issue: <strong>you are producing text, and Python has no idea that the
+text is supposed to be a model.</strong></p>
+
+<h3>The common mistake</h3>
+
+<p>Sooner or later everybody pastes a NumPy array straight into an f-string:</p>
+
+<pre data-file="examples/ch07/xml_template_bug.py"><code class="language-python">"""A classic template bug: pasting a NumPy array straight into an f-string."""
+import mujoco
+import numpy as np
+
+pos = np.array([0.0, 0.0, 0.5])
+
+XML = f"""
+&lt;mujoco&gt;
+  &lt;worldbody&gt;
+    &lt;body pos="{pos}"&gt;
+      &lt;freejoint/&gt;
+      &lt;geom type="sphere" size="0.1"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;
+"""
+
+print(XML.splitlines()[3])  # look at the line we generated
+model = mujoco.MjModel.from_xml_string(XML)</code></pre>
+<pre class="output">    &lt;body pos="[0.  0.  0.5]"&gt;
+Traceback (most recent call last):
+  File "D:\Robotics\mujoco-from-scratch\examples\ch07\xml_template_bug.py", line 19, in &lt;module&gt;
+    model = mujoco.MjModel.from_xml_string(XML)
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+ValueError: XML Error: bad format in attribute 'pos'
+Element 'body', line 4</pre>
+
+<p>NumPy prints arrays as <code>[0.  0.  0.5]</code>, with brackets. MJCF wants three numbers separated by spaces,
+so the parser rejects it. You get an error that points at "line 4" of a string that only exists in memory — and in a
+bigger generator, finding which loop iteration produced that line is no fun. The fix is to format each number
+yourself (<code>" ".join(str(v) for v in pos)</code>), which is exactly the kind of bookkeeping you would rather not
+do everywhere.</p>
+
+<p>Templates get worse as the job grows:</p>
+
+<ul>
+<li><strong>Editing an existing model</strong> (say a Menagerie robot) means searching and replacing text, or parsing
+the XML with a general XML library that knows nothing about MuJoCo.</li>
+<li><strong>Combining two files</strong> means merging their <code>&lt;asset&gt;</code>, <code>&lt;default&gt;</code>,
+<code>&lt;actuator&gt;</code> sections by hand, fixing relative mesh paths, and renaming anything whose name appears in
+both.</li>
+<li><strong>Errors appear late</strong>: only when the whole string is finally parsed.</li>
+</ul>
+
+<h2>The MuJoCo way: MjSpec</h2>
+
+<p><code>mujoco.MjSpec</code> is a Python object that holds a model <em>before</em> it is compiled. It has the same
+structure as an MJCF file — a <code>worldbody</code> with bodies, geoms, joints and sites, plus lists of actuators,
+sensors, materials, meshes and so on — but you build and edit it with method calls instead of text. Here is the same
+row of boxes:</p>
+
+<pre data-file="examples/ch07/spec_row.py"><code class="language-python">"""The same row of boxes, built with MjSpec instead of strings."""
+import mujoco
+
+N = 5
+
+spec = mujoco.MjSpec()
+spec.worldbody.add_geom(type=mujoco.mjtGeom.mjGEOM_PLANE, size=[2, 2, 0.1])
+
+for i in range(N):
+    height = 0.05 + 0.05 * i
+    spec.worldbody.add_geom(
+        name=f"box{i}",
+        type=mujoco.mjtGeom.mjGEOM_BOX,
+        pos=[0.3 * i, 0, height],
+        size=[0.1, 0.1, height],
+    )
+
+model = spec.compile()
+print("geoms:", model.ngeom)
+print("box2 size:", model.geom("box2").size)
+
+# Need the XML too? MjSpec can write it for you.
+print(spec.to_xml())</code></pre>
+<pre class="output">geoms: 6
+box2 size: [0.1  0.1  0.15]
+&lt;mujoco model="MuJoCo Model"&gt;
+  &lt;compiler angle="radian"/&gt;
+
+  &lt;worldbody&gt;
+    &lt;geom size="2 2 0.1" type="plane"/&gt;
+    &lt;geom name="box0" size="0.1 0.1 0.05" pos="0 0 0.05" type="box"/&gt;
+    &lt;geom name="box1" size="0.1 0.1 0.1" pos="0.3 0 0.1" type="box"/&gt;
+    &lt;geom name="box2" size="0.1 0.1 0.15" pos="0.6 0 0.15" type="box"/&gt;
+    &lt;geom name="box3" size="0.1 0.1 0.2" pos="0.9 0 0.2" type="box"/&gt;
+    &lt;geom name="box4" size="0.1 0.1 0.25" pos="1.2 0 0.25" type="box"/&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;</pre>
+
+<p>Walk through it:</p>
+<ol>
+<li><code>spec = mujoco.MjSpec()</code> creates an empty model. It already contains the world body,
+<code>spec.worldbody</code>.</li>
+<li><code>spec.worldbody.add_geom(...)</code> adds a geom to the world body. The keyword arguments have the
+<em>same names as the XML attributes</em> you already know: <code>name</code>, <code>type</code>, <code>pos</code>,
+<code>size</code>.</li>
+<li>Values are ordinary Python lists or NumPy arrays — no string formatting at all. The geom type is not the string
+<code>"box"</code> but the enum value <code>mujoco.mjtGeom.mjGEOM_BOX</code>; the next lesson explains enums.</li>
+<li><code>spec.compile()</code> turns the spec into an <code>MjModel</code>, exactly the object
+<code>from_xml_string</code> would have given you. From here on, everything from chapters 3–6 applies unchanged.</li>
+<li><code>spec.to_xml()</code> writes the model back out as clean MJCF — handy for debugging, sharing or opening in the
+viewer. Notice it wrote <code>0.15</code>, not <code>0.15000000000000002</code>.</li>
+</ol>
+
+<p>(The <code>&lt;compiler angle="radian"/&gt;</code> line appears because <code>to_xml()</code> writes the compiled
+model, where all angles are stored in radians. We'll come back to this in <a href="07-02-mjspec-basics.html">lesson 7.2</a>.)</p>
+
+<h2>Spec, model, data: three stages</h2>
+
+<p>It helps to have a clear picture of where <code>MjSpec</code> sits:</p>
+
+<table>
+<tr><th>Object</th><th>What it is</th><th>Can you add or remove bodies?</th><th>Fast to simulate?</th></tr>
+<tr><td><code>MjSpec</code></td><td>The editable "source" of a model: a tree of bodies, geoms, joints… plus assets,
+actuators, sensors</td><td>Yes — that's its job</td><td>No (can't be simulated at all)</td></tr>
+<tr><td><code>MjModel</code></td><td>The compiled model: flat, fixed-size NumPy arrays (<code>model.geom_size</code>,
+<code>model.body_mass</code>…)</td><td>No — sizes are fixed at compile time</td><td>Yes</td></tr>
+<tr><td><code>MjData</code></td><td>The changing state: <code>qpos</code>, <code>qvel</code>, contacts, sensor
+values</td><td>No</td><td>—</td></tr>
+</table>
+
+<p>An XML file is one way to <em>describe</em> a spec. In fact, when you call
+<code>MjModel.from_xml_string</code>, MuJoCo internally parses the XML into a spec and then compiles it. With
+<code>MjSpec</code> you simply get your hands on that middle stage.</p>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div>
+<p>XML text → <strong>MjSpec</strong> → <code>compile()</code> → <strong>MjModel</strong> → <code>MjData</code>.
+<code>MjSpec</code> is to <code>MjModel</code> what source code is to a compiled program: you edit the source, then
+compile again. Changing <em>structure</em> (adding a body, deleting a geom, attaching a gripper) always happens in
+the spec.</p></div>
+
+<h2>Comparing the two approaches</h2>
+
+<table>
+<tr><th></th><th>XML string templates</th><th>MjSpec</th></tr>
+<tr><td>Values</td><td>You format every number as text</td><td>Lists / NumPy arrays directly</td></tr>
+<tr><td>Typos in attribute names</td><td>Found only when the whole string is parsed ("Schema violation: unrecognized
+attribute")</td><td>Python raises <code>TypeError</code> at the exact line</td></tr>
+<tr><td>Editing an existing model</td><td>Text search/replace</td><td>Load it, find elements by name, change them</td></tr>
+<tr><td>Combining models</td><td>Manual merging, name clashes</td><td><code>attach()</code> with a name prefix
+(<a href="07-04-attach.html">lesson 7.4</a>)</td></tr>
+<tr><td>Getting XML back</td><td>You already have it</td><td><code>spec.to_xml()</code></td></tr>
+<tr><td>Best for</td><td>Tiny one-off variations</td><td>Procedural worlds, randomization, assembly, editing</td></tr>
+</table>
+
+<div class="callout best-practice"><div class="callout-title">Best practice</div>
+<p>Keep hand-written XML for things a human designs once (a robot, a fixed arena). Use <code>MjSpec</code> for anything
+a <em>program</em> decides: how many obstacles, where they go, which gripper goes on which arm, what the mass is this
+episode. You can mix both freely — load an XML file into a spec and then edit it in code (<a href="07-03-edit-recompile.html">lesson 7.3</a>).</p></div>
+
+<div class="callout mj4"><div class="callout-title">MuJoCo 4 note</div>
+<p><code>MjSpec</code> arrived during the MuJoCo 3.x series and its Python API changed a lot from release to release
+(how assets are passed, how attaching works, how angles and names are handled). Many blog posts and older notebooks
+use names that no longer exist. Everything in this chapter was run on MuJoCo 4.1. If a snippet you find online fails,
+check the current signature with <code>help(mujoco.MjSpec.add_geom)</code> — that is what this course does too.</p></div>
+
+<div class="callout note"><div class="callout-title">Note</div>
+<p>You may meet <strong>PyMJCF</strong> (<code>dm_control.mjcf</code>), an older Python library from DeepMind that
+edits MJCF as a tree of Python objects. It still works, but it manipulates XML text under the hood; the MuJoCo
+documentation describes the native <code>MjSpec</code> API as roughly two orders of magnitude faster. For new code,
+use <code>MjSpec</code>.</p></div>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>Two things you will want for a drone project are exactly what <code>MjSpec</code> is good at: a
+<strong>randomized obstacle field</strong> to fly through (we build one in <a href="07-05-procedural-worlds.html">lesson 7.5</a>
+and fly through it in <a href="11-09-obstacle-course.html">lesson 11.9</a>), and <strong>domain randomization</strong>
+of the airframe — slightly different mass, arm length or motor strength every episode — so a learned policy survives
+the jump to a real drone (<a href="07-03-edit-recompile.html">lesson 7.3</a>).</p></div>
+
+<h2>What's in this chapter</h2>
+<ul>
+<li><a href="07-02-mjspec-basics.html">7.2</a> — creating bodies, geoms, joints, actuators, sensors and materials in code.</li>
+<li><a href="07-03-edit-recompile.html">7.3</a> — loading XML into a spec, editing it, recompiling, and randomizing.</li>
+<li><a href="07-04-attach.html">7.4</a> — attaching one model to another (a gripper onto an arm).</li>
+<li><a href="07-05-procedural-worlds.html">7.5</a> — procedural worlds: grids, random obstacles, terrain and stairs.</li>
+</ul>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>You want to load a Menagerie robot and make its base twice
+as heavy. Which tool fits better, string templates or <code>MjSpec</code>? Why?</p>
+<details class="solution"><summary>Show Solution</summary><p><code>MjSpec</code>. You can load the existing file into a
+spec, find the body or geom by name and change its mass, then compile. With templates you would have to search and
+replace inside someone else's XML text.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>What does this line put into the XML, and will MuJoCo
+accept it?</p>
+<pre><code class="language-python">size = np.array([0.1, 0.2, 0.3])
+xml = f'&lt;geom type="box" size="{size}"/&gt;'</code></pre>
+<details class="solution"><summary>Show Solution</summary><p>It produces <code>size="[0.1 0.2 0.3]"</code> — with
+square brackets, because that is how NumPy prints arrays. MuJoCo rejects it with
+<code>XML Error: bad format in attribute 'size'</code>. Format the numbers yourself, e.g.
+<code>" ".join(str(v) for v in size)</code>, or use <code>MjSpec</code> and pass the array directly.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>Can you call <code>mujoco.mj_step</code> on an
+<code>MjSpec</code>?</p>
+<details class="solution"><summary>Show Solution</summary><p>No. A spec is only a description. You must call
+<code>spec.compile()</code> to get an <code>MjModel</code>, create an <code>MjData</code> from it, and step that.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

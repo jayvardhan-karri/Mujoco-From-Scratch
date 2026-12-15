@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="0.1">
+<article class="lesson">
+
+<p>Welcome! This course teaches you <strong>MuJoCo</strong> — the physics simulator used across robotics research and
+industry — starting from nothing. By the end you will be able to describe robots and worlds in MuJoCo's XML format,
+build them procedurally from Python, look at them through any camera you like, control arms and drones, use real robot
+models from DeepMind's Menagerie, and connect everything to reinforcement learning and ROS 2.</p>
+
+<p>Most MuJoCo material online assumes you already know MuJoCo. The official documentation is excellent but is a
+<em>reference</em>: it tells you what every attribute does, not which ones matter on day one. Tutorials tend to jump
+straight to loading a ready-made humanoid. This course takes the opposite route: we start with a single falling box that
+you write yourself, and add exactly one idea at a time.</p>
+
+<h2>How this course is organised</h2>
+
+<p>The course is split into chapters, and each chapter into short lessons. Each lesson focuses on one idea, shows you
+small programs that demonstrate it, and explains what they print. Every chapter ends with a summary and a quiz.</p>
+
+<table>
+<tr><th>Chapters</th><th>What you learn</th></tr>
+<tr><td>0–1</td><td>Setup on Windows (and Ubuntu), plus just enough Python, NumPy and 3D math</td></tr>
+<tr><td>2–4</td><td>The MJCF XML format, the simulation loop and Python API, viewers, cameras and rendering</td></tr>
+<tr><td>5–8</td><td>Actuators, sensors, first controllers, contacts and stability, building models in code, assets and arenas</td></tr>
+<tr><td>9–12</td><td>Real robots from MuJoCo Menagerie: arms and manipulation, <strong>drones</strong>, legged robots</td></tr>
+<tr><td>13</td><td>What reinforcement learning with MuJoCo looks like: a short overview with a few runnable examples (this course does <em>not</em> teach RL)</td></tr>
+<tr><td>14</td><td>A bridge to ROS 2 Jazzy</td></tr>
+<tr><td>15</td><td>MuJoCo 4: what changed, and how to use the many MuJoCo 3.x resources you will find online</td></tr>
+<tr><td>16</td><td>GPU simulation in depth: building and verifying your own MJX / MuJoCo Warp models and batched scripts</td></tr>
+<tr><td>17</td><td>Building your own viewer (after the basics): a clean classic viewer, notebook-style rendering, fog and haze for drone scenes, MuJoCo Studio plugins and panels</td></tr>
+</table>
+
+<p>The chapters are designed to be read in order. Later lessons assume you know what earlier lessons taught, and they
+link back when they rely on something specific. If you already know a topic (for example NumPy), skim the chapter
+summary and try its quiz: if you can answer the questions, move on.</p>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div>
+<p>Simulation is a skill you learn by running things and watching what happens. Every complete program in this course
+is also saved in the <code>examples/</code> folder of the project, and every printed output you see was produced by
+actually running it with MuJoCo 4.1 on Python 3.12. Run them, then change a number and run them again.</p></div>
+
+<h2>The boxes you will see</h2>
+
+<p>Like learncpp.com, this course uses coloured boxes to flag important information:</p>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div><p>An idea that makes everything around it
+click. If you remember one thing from a lesson, make it this.</p></div>
+<div class="callout best-practice"><div class="callout-title">Best practice</div><p>The way experienced MuJoCo users do
+it. Following these avoids whole classes of bugs.</p></div>
+<div class="callout warning"><div class="callout-title">Warning</div><p>A trap: something that looks right but silently
+gives the wrong result, or a mistake that wastes an afternoon.</p></div>
+<div class="callout tip"><div class="callout-title">Tip</div><p>A shortcut or convenience worth knowing.</p></div>
+<div class="callout advanced"><div class="callout-title">For advanced readers</div><p>Extra depth you can safely skip on
+a first read.</p></div>
+<div class="callout mj4"><div class="callout-title">MuJoCo 4 note</div><p>Something that changed in MuJoCo 4 (or late
+3.x). Useful when you read older tutorials or code written for MuJoCo 3.</p></div>
+<div class="callout drone"><div class="callout-title">Drone corner</div><p>How the current idea applies to drones, the course's running
+example. Chapter 11 brings these together.</p></div>
+<div class="callout ros2"><div class="callout-title">Looking ahead to ROS 2</div><p>How the current idea maps onto ROS 2
+Jazzy on Ubuntu, so the move later feels familiar. Chapter 14 is the full bridge.</p></div>
+
+<h2>Code and output</h2>
+
+<p>Code is shown in boxes with the file name on top and a <strong>Copy</strong> button. When a program prints something,
+the output follows in a grey box:</p>
+
+<pre data-file="examples/ch00/hello_mujoco.py"><code class="language-python">import mujoco
+
+print("MuJoCo version:", mujoco.__version__)</code></pre>
+<pre class="output">MuJoCo version: 4.1.0</pre>
+
+<p>Commands you type in a terminal are shown in boxes labelled <code>powershell</code> (Windows) or <code>bash</code>
+(Ubuntu). Unless a lesson says otherwise, run commands from the project folder,
+<code>D:\Robotics\mujoco-from-scratch</code>:</p>
+
+<pre><code class="language-powershell">.venv\Scripts\python.exe examples\ch00\hello_mujoco.py</code></pre>
+
+<p>Don't worry if that command means nothing yet — lessons <a href="00-04-python-312.html">0.4</a> and
+<a href="00-05-venv-and-install.html">0.5</a> set up the <code>.venv</code> folder it uses, step by step.</p>
+
+<h2>Reading comfortably</h2>
+
+<ul>
+<li>Zoom with <kbd>Ctrl</kbd> + <kbd>+</kbd> / <kbd>Ctrl</kbd> + <kbd>-</kbd>. The layout reflows and long code lines wrap,
+so you never have to scroll sideways.</li>
+<li><strong>☰ Contents</strong> (top left) shows or hides the lesson list. <strong>◐ Theme</strong> switches light/dark.</li>
+<li>Each lesson has Previous / Next links at the top and bottom.</li>
+<li>Quiz solutions are hidden until you click <strong>Show Solution</strong>. Try first — the struggle is the learning.</li>
+</ul>
+
+<h2>Which MuJoCo version?</h2>
+
+<p>This course targets <strong>MuJoCo 4.1</strong> (released December 2026) with <strong>Python 3.12</strong>. MuJoCo 4
+kept the beginner-facing API of MuJoCo 3 almost unchanged — <code>MjModel</code>, <code>MjData</code>,
+<code>mj_step</code>, the viewer and the renderer all work the same — so nearly everything you learn here also applies to
+the MuJoCo 3.x code you'll find on GitHub. Where something differs, a <span style="white-space:nowrap">MuJoCo 4 note</span>
+box tells you, and <a href="15-01-version-history.html">chapter 15</a> collects all of it in one place.</p>
+
+<div class="callout ros2"><div class="callout-title">Looking ahead to ROS 2</div>
+<p>Python 3.12 was chosen on purpose: it is the system Python of Ubuntu 24.04, which is the platform for ROS 2 Jazzy.
+Code you write here on Windows will run unchanged there.</p></div>
+
+<h2>What you need</h2>
+
+<ul>
+<li>A Windows or Linux PC (a GPU helps only for the optional GPU-simulation lesson).</li>
+<li>Basic Python: variables, <code>if</code>, <code>for</code>, functions, lists. Chapter 1 fills in the rest
+(NumPy, rotations, plotting).</li>
+<li>High-school physics (force, mass, velocity). Anything beyond that is explained when it's needed.</li>
+</ul>
+
+<p>Ready? The next lesson explains what a physics simulator actually does, so the rest of the course has something to
+hang on.</p>
+
+</article>
+</body>
+</html>

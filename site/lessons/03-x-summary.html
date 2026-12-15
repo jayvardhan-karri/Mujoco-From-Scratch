@@ -1,0 +1,284 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="3.x">
+<article class="lesson">
+
+<p>This chapter turned the two lines you had been copying since chapter 0 — <code>MjModel</code> and <code>MjData</code> —
+into a working mental model of how a MuJoCo program runs. With it, you can set up any starting state, simulate for a
+precise amount of time, find any part of a model by name, read where everything is and how fast it moves, and record and
+plot the results. Every later chapter builds on exactly these tools.</p>
+
+<h2>Chapter review</h2>
+
+<ul>
+<li><strong><a href="03-01-mjmodel-mjdata.html">3.1 MjModel and MjData</a></strong> — The model is the compiled
+description (sizes like <code>nbody</code>, <code>nq</code>, <code>nv</code>, <code>nu</code>; flat arrays like
+<code>body_mass</code>, <code>geom_size</code>; options in <code>model.opt</code>). The data is the current situation
+(<code>time</code>, <code>qpos</code>, <code>qvel</code>, <code>ctrl</code>) plus everything computed from it. One model can
+have many datas. Options, colours and many parameters can be changed at runtime; after changing masses call
+<code>mj_setConst</code>; changing sizes or structure needs a recompile.</li>
+<li><strong><a href="03-02-mj-step.html">3.2 Stepping time</a></strong> — <code>mj_step</code> computes the accelerations
+(forward dynamics) and integrates by one <code>model.opt.timestep</code>. Simulate <em>T</em> seconds with
+<code>round(T / timestep)</code> steps; <code>while data.time &lt; T</code> can take one step too many. Simulation time is
+not wall-clock time: MuJoCo runs as fast as it can, often hundreds of times faster than real time for small models.</li>
+<li><strong><a href="03-03-generalized-coords.html">3.3 Generalized coordinates</a></strong> — <code>qpos</code> (length
+<code>nq</code>) and <code>qvel</code>/<code>qacc</code> (length <code>nv</code>) hold every joint's numbers in XML order.
+Hinge and slide: 1/1; ball: 4/3; free: 7/6 (position + quaternion; world linear velocity + body-frame angular velocity).
+A joint's slices start at <code>jnt_qposadr</code> and <code>jnt_dofadr</code> — two different addresses.</li>
+<li><strong><a href="03-04-named-access.html">3.4 Named access</a></strong> — <code>model.body("name")</code>,
+<code>data.joint("name").qpos</code>, <code>data.site("name").xpos</code>, <code>data.actuator(...).ctrl</code>,
+<code>data.sensor(...).data</code>, with <code>.id</code> and <code>.name</code>. Wrong names raise a <code>KeyError</code>
+listing valid ones; <code>mj_name2id</code> returns <code>-1</code> silently. Look names up once, outside fast loops.</li>
+<li><strong><a href="03-05-global-quantities.html">3.5 World-frame quantities</a></strong> — <code>xpos</code>,
+<code>xquat</code>, <code>xmat</code> (reshape to 3×3; columns are the body's axes), <code>xipos</code> (centre of mass),
+<code>geom_xpos</code>, <code>site_xpos</code>, <code>subtree_com</code>; velocities with
+<code>mj_objectVelocity</code> ([angular, linear]). They're results, valid after <code>mj_forward</code>/
+<code>mj_kinematics</code>; after <code>mj_step</code> they lag the state by one step.</li>
+<li><strong><a href="03-06-forward-reset.html">3.6 mj_forward and resets</a></strong> — <code>mj_forward</code> computes
+everything without advancing time; <code>mj_kinematics</code> only positions and orientations, much cheaper.
+<code>mj_resetData</code> returns to <code>qpos0</code>, zero velocity, time 0 (model changes stay). Recipe: reset → write
+<code>qpos</code>/<code>qvel</code> → <code>mj_forward</code> → step.</li>
+<li><strong><a href="03-07-keyframes.html">3.7 Keyframes</a></strong> — Named states stored in the model
+(<code>&lt;key name qpos qvel ctrl time mpos mquat/&gt;</code>), loaded with
+<code>mj_resetDataKeyframe(model, data, model.key("name").id)</code>. Keyframe angles are radians; short
+<code>qpos</code> is padded from <code>qpos0</code>, long is an error. Save states with <code>mj_setKeyframe</code>, a
+printed <code>&lt;key&gt;</code> line, or <code>spec.add_key</code>.</li>
+<li><strong><a href="03-08-logging-plotting.html">3.8 Logging and plotting</a></strong> — Pre-allocate NumPy arrays and
+fill one row per step. Appending <code>data.qpos</code> to a list stores views that all show the latest value — use
+<code>.copy()</code>. <code>data.energy</code> needs the energy flag. Time series, energy plots and phase portraits;
+Euler vs implicitfast vs RK4 at a glance.</li>
+<li><strong><a href="03-09-inspect-save.html">3.9 Inspecting and saving</a></strong> — <code>mj_printModel</code> /
+<code>mj_printData</code> dump everything to text; <code>mj_saveLastXML</code> saves the last-loaded XML with current model
+values; <code>mj_saveModel</code> writes a version-specific binary; <code>MjSpec</code> edits, recompiles and writes XML; a
+small summary helper; <code>mujoco.__version__</code> and <code>mj_versionString()</code>.</li>
+</ul>
+
+<h2>Glossary</h2>
+
+<table>
+<tr><th>Term</th><th>Meaning</th></tr>
+<tr><td>MjModel</td><td>The compiled, mostly constant description of the world: sizes, parameters, names, options.</td></tr>
+<tr><td>MjData</td><td>The changing state of one simulation plus all quantities computed from it.</td></tr>
+<tr><td>Compile</td><td>Turn an XML (or an <code>MjSpec</code>) into an <code>MjModel</code>.</td></tr>
+<tr><td>Timestep</td><td>The fixed amount of simulated time advanced by one <code>mj_step</code> (<code>model.opt.timestep</code>).</td></tr>
+<tr><td>Forward dynamics</td><td>Computing accelerations from the current state and forces.</td></tr>
+<tr><td>Integrator</td><td>The method that turns accelerations into new velocities and positions (Euler, implicitfast, RK4…).</td></tr>
+<tr><td>Generalized coordinates</td><td>The joint-space description of a mechanism: <code>qpos</code>, <code>qvel</code>, <code>qacc</code>.</td></tr>
+<tr><td>nq / nv</td><td>Number of position coordinates / number of degrees of freedom (velocity entries).</td></tr>
+<tr><td>Degree of freedom (DoF)</td><td>One independent direction of motion; each has one entry in <code>qvel</code>.</td></tr>
+<tr><td>qpos0</td><td>The model's default pose, used by resets.</td></tr>
+<tr><td>Forward kinematics</td><td>Computing world positions and orientations of bodies from joint positions.</td></tr>
+<tr><td>Body frame</td><td>The coordinate frame attached to a body; its world pose is <code>xpos</code>/<code>xquat</code>/<code>xmat</code>.</td></tr>
+<tr><td>Keyframe</td><td>A named state stored in the model (<code>&lt;key&gt;</code>).</td></tr>
+<tr><td>View (NumPy)</td><td>An array that shares memory with another; MuJoCo's arrays are views into the C structs.</td></tr>
+<tr><td>Phase portrait</td><td>A plot of velocity against position, showing the character of the motion.</td></tr>
+<tr><td>Wall-clock time</td><td>Real elapsed time, as opposed to simulation time <code>data.time</code>.</td></tr>
+</table>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+
+<div class="question"><p><strong>Question #1</strong></p><p>Which of the following are changed by a call to
+<code>mj_step</code>: <code>model.body_mass</code>, <code>data.qpos</code>, <code>model.opt.timestep</code>,
+<code>data.time</code>, <code>data.xpos</code>, <code>model.nq</code>?</p>
+<details class="solution"><summary>Show Solution</summary><p><code>data.qpos</code>, <code>data.time</code> and
+<code>data.xpos</code>. MuJoCo never changes the model while stepping; only you do. (And <code>xpos</code> is updated at
+the start of the step, so afterwards it describes the state one step earlier.)</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>What does this program print?</p>
+<pre data-file="examples/ch03/quiz_nq_nv.py"><code class="language-python">import mujoco
+
+XML = """
+&lt;mujoco&gt;
+  &lt;worldbody&gt;
+    &lt;body name="base" pos="0 0 1"&gt;
+      &lt;freejoint name="root"/&gt;
+      &lt;geom type="box" size="0.2 0.2 0.05"/&gt;
+      &lt;body name="arm" pos="0 0 -0.1"&gt;
+        &lt;joint name="wrist" type="ball"/&gt;
+        &lt;geom type="capsule" fromto="0 0 0 0 0 -0.3" size="0.02"/&gt;
+        &lt;body name="finger" pos="0 0 -0.3"&gt;
+          &lt;joint name="knuckle" type="hinge" axis="1 0 0"/&gt;
+          &lt;geom type="capsule" fromto="0 0 0 0 0 -0.1" size="0.01"/&gt;
+        &lt;/body&gt;
+      &lt;/body&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;
+"""
+model = mujoco.MjModel.from_xml_string(XML)
+print(model.nq, model.nv, model.njnt, model.nbody)
+print(model.joint("knuckle").qposadr, model.joint("knuckle").dofadr)</code></pre>
+<details class="solution"><summary>Show Solution</summary>
+<pre class="output">12 10 3 4
+[11] [9]</pre>
+<p>Free (7/6) + ball (4/3) + hinge (1/1) gives nq = 12 and nv = 10. There are 3 joints and 4 bodies (the world counts).
+The knuckle hinge comes after 7 + 4 = 11 position numbers and 6 + 3 = 9 velocity numbers, so its addresses are 11 and 9
+(printed as one-element arrays, as named accessors always return arrays).</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>What does this print? Explain each of the three values.</p>
+<pre data-file="examples/ch03/quiz_views.py"><code class="language-python">from pathlib import Path
+
+import mujoco
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "pendulum.xml"))
+data = mujoco.MjData(model)
+data.qpos[0] = 0.5
+
+a = data.qpos           # 1
+b = data.qpos.copy()    # 2
+c = data.qpos[0]        # 3
+mujoco.mj_step(model, data, 250)
+
+print(a[0], b[0], c)</code></pre>
+<details class="solution"><summary>Show Solution</summary>
+<pre class="output">0.007981259453677884 0.5 0.5</pre>
+<p><code>a</code> is a view of <code>data.qpos</code>, so it shows the angle <em>after</em> 250 steps (about 0, the
+pendulum is passing the bottom). <code>b</code> is a copy taken before stepping: 0.5. <code>c</code> is a single element,
+which NumPy returns as a separate number, not a view: also 0.5. The lesson: whole arrays (and slices) are views; use
+<code>.copy()</code> to keep them.</p></details></div>
+
+<div class="question"><p><strong>Question #4</strong></p><p>This program is meant to print the height of the box's corner
+after lifting the box to 2 m. It prints 0. Find the bug and fix it. What will the fixed program print?</p>
+<pre data-file="examples/ch03/quiz_debug_xpos.py"><code class="language-python">from pathlib import Path
+
+import mujoco
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "falling_box.xml"))
+data = mujoco.MjData(model)
+
+data.qpos[2] = 2.0                        # lift the box to 2 m
+corner_z = data.site("corner").xpos[2]
+print(f"corner height: {corner_z:.3f} m")</code></pre>
+<pre class="output">corner height: 0.000 m</pre>
+<details class="solution"><summary>Show Solution</summary><p><code>site_xpos</code> is a computed quantity, and nothing has
+computed it since the data was created (a fresh <code>MjData</code> has all positions at zero). Writing
+<code>qpos</code> doesn't trigger any computation. Add <code>mujoco.mj_forward(model, data)</code> (or
+<code>mj_kinematics</code>) after setting <code>qpos</code>. The corner sits 0.1 m above the box centre, so the fixed
+program prints <code>corner height: 2.100 m</code>. Had the program called <code>mj_forward</code> once <em>before</em>
+lifting the box, it would print 1.100 m instead — a stale but believable value, which is even harder to spot.</p></details></div>
+
+<div class="question"><p><strong>Question #5</strong></p><p>A student adds this keyframe to the double pendulum to start
+with the upper arm at 45° and the elbow bent by 30°. What's wrong, and what will happen?</p>
+<pre data-label="snippet"><code class="language-xml">&lt;key name="start" qpos="45 30"/&gt;</code></pre>
+<details class="solution"><summary>Show Solution</summary><p>Keyframe <code>qpos</code> values are raw radians, regardless of
+<code>&lt;compiler angle="degree"/&gt;</code>. The model compiles fine, but the arm starts at 45 rad and 30 rad — many
+full turns, ending in some arbitrary-looking pose. Write <code>qpos="0.7854 0.5236"</code>.</p></details></div>
+
+<div class="question"><p><strong>Question #6</strong></p><p>You want the drone in Menagerie's Skydio X2 model to start 1 m
+above its hover keyframe's position, everything else unchanged, and then read its world position before simulating. Write
+the four lines that do it (model and data already exist).</p>
+<details class="solution"><summary>Show Solution</summary>
+<pre data-label="snippet"><code class="language-python">mujoco.mj_resetDataKeyframe(model, data, model.key("hover").id)
+data.qpos[2] += 1.0                      # free joint: qpos[0:3] is the position
+mujoco.mj_forward(model, data)           # make xpos match the new qpos
+print(data.body("x2").xpos)              # -&gt; [0.  0.  1.3]</code></pre>
+<p>The body name <code>x2</code> comes from the model summary in lesson 3.9.</p></details></div>
+
+<div class="question"><p><strong>Question #7 — exercise</strong></p><p>Simulate the double pendulum for 10 s starting from
+its <code>bent</code> keyframe. Log the shoulder and elbow angles at every step into a pre-allocated array (find the joints'
+<code>qpos</code> addresses by name) and plot both angles against time in one figure, saved as a PNG. What do you notice
+about the elbow angle?</p>
+<details class="solution"><summary>Show Solution</summary>
+<pre data-file="examples/ch03/double_pendulum_exercise.py"><code class="language-python">from pathlib import Path
+
+import matplotlib.pyplot as plt
+import mujoco
+import numpy as np
+
+HERE = Path(__file__).parent
+IMG = HERE.parents[1] / "site" / "img" / "ch03"
+
+model = mujoco.MjModel.from_xml_path(str(HERE / "double_pendulum.xml"))
+data = mujoco.MjData(model)
+mujoco.mj_resetDataKeyframe(model, data, model.key("bent").id)
+
+shoulder_adr = model.joint("shoulder").qposadr[0]
+elbow_adr = model.joint("elbow").qposadr[0]
+
+n_steps = round(10.0 / model.opt.timestep)        # 10 s
+log = np.zeros((n_steps, 3))                      # time, shoulder, elbow
+for i in range(n_steps):
+    mujoco.mj_step(model, data)
+    log[i] = [data.time, data.qpos[shoulder_adr], data.qpos[elbow_adr]]
+
+print("logged", log.shape[0], "rows; final angles", log[-1, 1:].round(3), "rad")
+
+fig, ax = plt.subplots(figsize=(6, 3.4))
+ax.plot(log[:, 0], log[:, 1], color="#257de0", linewidth=1.5, label="shoulder")
+ax.plot(log[:, 0], log[:, 2], color="#f47230", linewidth=1.5, label="elbow")
+ax.set_xlabel("time [s]")
+ax.set_ylabel("joint angle [rad]")
+ax.set_title("Double pendulum from keyframe 'bent'")
+ax.legend(loc="lower left")
+ax.grid(alpha=0.3)
+fig.tight_layout()
+fig.savefig(IMG / "double_pendulum_angles.png", dpi=110)
+print("saved double_pendulum_angles.png")</code></pre>
+<pre class="output">logged 10000 rows; final angles [  0.909 -46.683] rad
+saved double_pendulum_angles.png</pre>
+<figure><img src="../img/ch03/double_pendulum_angles.png" alt="Shoulder angle oscillating irregularly around zero, elbow angle wandering irregularly downwards to about minus 47 radians over 10 seconds" width="600">
+<figcaption>Shoulder and elbow angles of the double pendulum started from <code>bent</code>.</figcaption></figure>
+<p>The motion is irregular — the double pendulum is a classic <em>chaotic</em> system, where tiny changes in the starting
+state lead to completely different motions later. The elbow angle drifts to about −47 rad: the lower link keeps
+spinning all the way around, and a hinge angle is not wrapped into [−π, π], it just keeps counting full turns (−47 rad is
+about 7.4 turns). If you want the angle within one turn, wrap it for plotting:
+<code>(angle + np.pi) % (2 * np.pi) - np.pi</code>.</p></details></div>
+
+<div class="question"><p><strong>Question #8 — exercise</strong></p><p>A textbook pendulum's period doesn't depend on how far
+you swing it — but that's only true for small swings. Measure the period of <code>pendulum.xml</code> released from rest at
+0.1, 1.0, 2.0 and 3.0 rad. Hint: the angular velocity changes sign at each end of the swing, i.e. twice per period.</p>
+<details class="solution"><summary>Show Solution</summary>
+<pre data-file="examples/ch03/pendulum_period_exercise.py"><code class="language-python">from pathlib import Path
+
+import mujoco
+import numpy as np
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "pendulum.xml"))
+data = mujoco.MjData(model)
+
+
+def period(start_angle, duration=12.0):
+    """Release the pendulum from rest at start_angle; return its measured period in seconds."""
+    mujoco.mj_resetData(model, data)
+    data.qpos[0] = start_angle
+    n_steps = round(duration / model.opt.timestep)
+    t = np.zeros(n_steps)
+    w = np.zeros(n_steps)
+    for i in range(n_steps):
+        t[i] = data.time                  # time BEFORE the step...
+        w[i] = data.qvel[0]               # ...matches the velocity before the step
+        mujoco.mj_step(model, data)
+    # The velocity changes sign at each end of the swing: twice per period
+    flips = np.where(np.sign(w[1:]) != np.sign(w[:-1]))[0]
+    flip_times = t[flips[1:]]             # skip the very first entry (w starts at exactly 0)
+    return 2 * np.mean(np.diff(flip_times))
+
+
+for angle in (0.1, 1.0, 2.0, 3.0):
+    print(f"start {angle:.1f} rad: period {period(angle):.3f} s")</code></pre>
+<pre class="output">start 0.1 rad: period 1.994 s
+start 1.0 rad: period 2.125 s
+start 2.0 rad: period 2.648 s
+start 3.0 rad: period 5.124 s</pre>
+<p><code>np.sign</code> gives −1, 0 or +1 for each value, and <code>np.where(...)[0]</code> returns the indices where the sign
+differs from the previous step. The time between consecutive sign changes is half a period. Note that time and velocity
+are both recorded <em>before</em> each step, so they belong together. For small swings the period is 1.994 s, which agrees
+with the small-angle formula 2π√(I / (m g d)) for this rod-and-ball pendulum (≈ 1.993 s). At 3.0 rad, almost upside down,
+the period is more than 2.5 times longer: the pendulum spends a long time creeping over the top.</p></details></div>
+</div>
+
+<p>Next up: <a href="04-01-interactive-viewer.html">chapter 4</a>, where you finally get to <em>watch</em> your simulations
+— in the interactive viewer, in your own loop with a passive viewer, and as images and videos rendered offscreen.</p>
+
+</article>
+</body>
+</html>

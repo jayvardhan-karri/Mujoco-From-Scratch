@@ -1,0 +1,330 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="8.3">
+<article class="lesson">
+
+<p>A flat floor is the friendliest place a robot will ever be. Real ground has bumps, slopes, craters and ridges, and a
+walking robot or a landing drone must cope with them. You could build bumpy ground from thousands of boxes, but MuJoCo
+has a dedicated, efficient primitive for it: the <strong>heightfield</strong>, a regular grid of heights. You met one
+briefly in <a href="07-05-procedural-worlds.html">lesson 7.5</a>; this lesson covers all three ways to fill one — from an
+image, from numbers in XML, and from Python at run time — and exactly how the numbers map to metres.</p>
+
+<h2>The size attribute: four numbers</h2>
+
+<p>A heightfield is an <em>asset</em> (<code>&lt;hfield&gt;</code> inside <code>&lt;asset&gt;</code>), used by a geom of
+<code>type="hfield"</code>. Its <code>size</code> has four numbers, all in metres:</p>
+
+<table>
+<tr><th>Number</th><th>Name</th><th>Meaning</th></tr>
+<tr><td>1</td><td><code>radius_x</code></td><td>Half the extent along x: the field spans −r<sub>x</sub> … +r<sub>x</sub> around the geom</td></tr>
+<tr><td>2</td><td><code>radius_y</code></td><td>Half the extent along y</td></tr>
+<tr><td>3</td><td><code>elevation_z</code></td><td>Height of the highest point above the geom's position</td></tr>
+<tr><td>4</td><td><code>base_z</code></td><td>Thickness of a solid "base" below the lowest point, so the terrain is a solid block</td></tr>
+</table>
+
+<p>The heights themselves are a grid of <code>nrow</code> × <code>ncol</code> numbers. MuJoCo always
+<strong>normalises them to 0…1</strong> (lowest value → 0, highest → 1) when it compiles the model, and then multiplies by
+<code>elevation_z</code>. So only the <em>shape</em> of your data matters; its units don't. Rows run along y and columns
+along x.</p>
+
+<h2>Way 1: a grayscale PNG image</h2>
+
+<p>The most common source is a picture: dark pixels are low, bright pixels high. Any image editor (or a terrain tool,
+or a real elevation map) can make one. Our script paints a 128×128 PNG with NumPy: smooth random hills, a crater
+and a straight ridge.</p>
+
+<pre data-file="examples/ch08/make_hfield_png.py"><code class="language-python">"""Paint a 128 x 128 grayscale PNG to use as a heightfield: hills, a crater and a ridge."""
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+from scipy.ndimage import gaussian_filter
+
+size = 128
+v, u = np.mgrid[0:size, 0:size] / (size - 1)      # u: left-&gt;right, v: top-&gt;bottom, both 0..1
+
+rng = np.random.default_rng(seed=1)
+height = gaussian_filter(rng.random((size, size)), sigma=6)    # smooth random hills
+height = (height - height.min()) / (height.max() - height.min())
+r = np.hypot(u - 0.7, v - 0.3)                                  # crater near the top-right
+height += 0.8 * np.exp(-((r - 0.12) / 0.04) ** 2) - 0.6 * np.exp(-(r / 0.08) ** 2)
+height += 0.6 * np.exp(-((u - 0.25) / 0.03) ** 2) * (v &gt; 0.4)  # a ridge on the left, lower half
+
+height = (height - height.min()) / (height.max() - height.min())   # 0..1
+pixels = (height * 255).astype(np.uint8)                        # 8-bit grayscale: 0 black .. 255 white
+path = Path(__file__).parent / "assets" / "terrain.png"
+Image.fromarray(pixels, mode="L").save(path)
+print("saved", path.name, pixels.shape, pixels.dtype, "min", pixels.min(), "max", pixels.max())</code></pre>
+<pre class="output">saved terrain.png (128, 128) uint8 min 0 max 255</pre>
+
+<p>(<code>scipy.ndimage.gaussian_filter</code> blurs random noise into smooth hills; <code>np.mgrid</code> gives the
+row and column coordinate of every pixel. Neither is MuJoCo-specific.) The model file only needs the file name and
+the size:</p>
+
+<pre data-file="examples/ch08/hfield_png.xml"><code class="language-xml">&lt;mujoco model="heightfield from a PNG"&gt;
+  &lt;compiler assetdir="assets"/&gt;
+
+  &lt;asset&gt;
+    &lt;!-- size = x half-size, y half-size, max height, base depth (all metres) --&gt;
+    &lt;hfield name="terrain" file="terrain.png" size="5 5 1.0 0.2"/&gt;
+    &lt;texture name="grid" type="2d" builtin="checker" rgb1=".55 .6 .45" rgb2=".5 .55 .4"
+             width="256" height="256"/&gt;
+    &lt;material name="ground" texture="grid" texrepeat="20 20"/&gt;
+    &lt;texture type="skybox" builtin="gradient" rgb1=".6 .8 1" rgb2=".2 .3 .5" width="256" height="256"/&gt;
+  &lt;/asset&gt;
+
+  &lt;worldbody&gt;
+    &lt;light pos="0 0 10" dir="0.3 0.3 -1" type="directional"/&gt;
+    &lt;geom name="ground" type="hfield" hfield="terrain" material="ground"/&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;</code></pre>
+
+<p><code>nrow</code> and <code>ncol</code> are not given: MuJoCo takes them from the image. A colour image would be
+converted to grayscale. Now let's measure the ground with rays (<code>mj_ray</code> returns the distance to the first
+geom hit; we shoot straight down from 10 m):</p>
+
+<pre data-file="examples/ch08/hfield_png.py"><code class="language-python">"""Load the PNG heightfield, measure heights with rays, render it."""
+import shutil
+from pathlib import Path
+
+import mujoco
+import numpy as np
+from snapshot import snapshot, IMG_DIR
+
+HERE = Path(__file__).parent
+model = mujoco.MjModel.from_xml_path(str(HERE / "hfield_png.xml"))
+data = mujoco.MjData(model)
+mujoco.mj_forward(model, data)
+print("nrow x ncol:", model.hfield_nrow[0], "x", model.hfield_ncol[0], " size:", model.hfield_size[0])
+
+
+def ground_height(x, y):
+    """Cast a ray straight down from 10 m and return the height where it hits."""
+    geom_id = np.zeros(1, dtype=np.int32)
+    dist = mujoco.mj_ray(model, data, np.array([x, y, 10.0]), np.array([0, 0, -1.0]),
+                         None, 1, -1, geom_id)
+    return 10.0 - dist
+
+
+for name, (x, y) in {"crater centre": (2, 2), "crater rim": (2, 3.2),
+                     "ridge": (-2.5, -1), "origin": (0, 0)}.items():
+    print(f"{name:14s} x={x:+.1f} y={y:+.1f}  height {ground_height(x, y):.2f} m")
+
+shutil.copy(HERE / "assets" / "terrain.png", IMG_DIR / "ch08" / "terrain_png.png")
+snapshot(model, data, IMG_DIR / "ch08" / "hfield_png.png", lookat=[0, 0, 0.3], distance=13,
+         azimuth=90, elevation=-40)</code></pre>
+<pre class="output">nrow x ncol: 128 x 128  size: [5.  5.  1.  0.2]
+crater centre  x=+2.0 y=+2.0  height 0.09 m
+crater rim     x=+2.0 y=+3.2  height 0.72 m
+ridge          x=-2.5 y=-1.0  height 0.75 m
+origin         x=+0.0 y=+0.0  height 0.26 m</pre>
+
+<div style="display:flex; flex-wrap:wrap; gap:1em; align-items:flex-end">
+<figure><img src="../img/ch08/terrain_png.png" alt="A 128 by 128 grayscale image with a bright ring at the top right and a bright vertical line at the lower left" width="256" style="image-rendering:pixelated">
+<figcaption><code>terrain.png</code> (shown enlarged).</figcaption></figure>
+<figure><img src="../img/ch08/hfield_png.png" alt="The same terrain in 3-D: a crater in the far right and a ridge on the left" width="480">
+<figcaption>The heightfield, seen from the −y side.</figcaption></figure>
+</div>
+
+<p>Compare the two pictures: <strong>the image is a map seen from above</strong>. Its top edge is +y, its right edge is
++x. The crater, painted in the upper right of the image, sits at x = +2, y = +2, and its floor is 0.09 m high while the rim
+reaches 0.72 m. The ridge, painted in the lower left, is at negative x and y. With <code>size="5 5 1.0 0.2"</code> the
+128 pixels span 10 m, so each pixel is about 8 cm of terrain.</p>
+
+<h2>Way 2: numbers in the XML</h2>
+
+<p>For small or generated fields you can write the heights directly with the <code>elevation</code> attribute. Here is a
+3×3 field with one high corner and one half-height corner — a test that answers the question "which corner is which?":</p>
+
+<pre data-file="examples/ch08/hfield_elevation.py"><code class="language-python">"""Which corner is which? A 3 x 3 heightfield written with the XML elevation attribute."""
+import mujoco
+import numpy as np
+
+XML = """
+&lt;mujoco&gt;
+  &lt;asset&gt;
+    &lt;hfield name="tiny" nrow="3" ncol="3" size="1 1 1 0.1"
+            elevation="1 0 0
+                       0 0 0
+                       0 0 0.5"/&gt;
+  &lt;/asset&gt;
+  &lt;worldbody&gt;&lt;geom type="hfield" hfield="tiny"/&gt;&lt;/worldbody&gt;
+&lt;/mujoco&gt;
+"""
+model = mujoco.MjModel.from_xml_string(XML)
+data = mujoco.MjData(model)
+mujoco.mj_forward(model, data)
+
+print("hfield_data as stored:\n", model.hfield_data.reshape(3, 3))
+geom_id = np.zeros(1, dtype=np.int32)
+for x, y in [(-1, 1), (1, 1), (-1, -1), (1, -1)]:
+    start = np.array([0.99 * x, 0.99 * y, 5.0])
+    height = 5.0 - mujoco.mj_ray(model, data, start, np.array([0, 0, -1.0]), None, 1, -1, geom_id)
+    print(f"corner x={x:+d} y={y:+d}: height {height:.2f}")</code></pre>
+<pre class="output">hfield_data as stored:
+ [[0.  0.  0.5]
+ [0.  0.  0. ]
+ [1.  0.  0. ]]
+corner x=-1 y=+1: height 0.98
+corner x=+1 y=+1: height 0.00
+corner x=-1 y=-1: height 0.00
+corner x=+1 y=-1: height 0.49</pre>
+
+<p>The first number we wrote (1) ended up at x = −1, y = +1: the <em>top-left</em>, just like the first pixel of an image.
+So write <code>elevation</code> as you'd draw a map, first line = far (+y) edge. Internally MuJoCo stores the rows the
+other way round — <code>model.hfield_data</code> row 0 is the −y edge — which is why the printed array looks upside
+down.</p>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p>There are two row orders to keep straight. PNG files and the XML <code>elevation</code> attribute are written top row
+= +y (map order). <code>model.hfield_data</code> and MjSpec's <code>add_hfield(userdata=...)</code>
+(<a href="07-05-procedural-worlds.html">lesson 7.5</a>) use storage order, row 0 = −y. If your terrain from NumPy comes out
+mirrored, flip it with <code>np.flipud(heights)</code>.</p></div>
+
+<h2>Way 3: fill it from Python at run time</h2>
+
+<p>If you declare an hfield with only <code>nrow</code>, <code>ncol</code> and <code>size</code> — no file, no elevation —
+MuJoCo creates a flat field and you can write <code>model.hfield_data</code> yourself whenever you like. Collision detection
+reads that array directly, so <strong>new terrain takes effect without recompiling</strong>. That makes terrain
+randomization almost free:</p>
+
+<pre data-file="examples/ch08/hfield_landing.xml"><code class="language-xml">&lt;mujoco model="lander on rough ground"&gt;
+  &lt;asset&gt;
+    &lt;!-- no file, no elevation: an empty 80 x 80 grid that Python fills in at run time --&gt;
+    &lt;hfield name="rough" nrow="80" ncol="80" size="2 2 0.25 0.1"/&gt;
+    &lt;texture name="grid" type="2d" builtin="checker" rgb1=".6 .55 .45" rgb2=".55 .5 .4"
+             width="256" height="256"/&gt;
+    &lt;material name="dirt" texture="grid" texrepeat="10 10"/&gt;
+  &lt;/asset&gt;
+
+  &lt;worldbody&gt;
+    &lt;light pos="0 0 6" dir="0.3 0.3 -1" type="directional"/&gt;
+    &lt;geom type="hfield" hfield="rough" material="dirt"/&gt;
+
+    &lt;body name="lander" pos="0 0 1.0"&gt;
+      &lt;freejoint/&gt;
+      &lt;geom type="box" size="0.15 0.15 0.04" rgba="0.2 0.3 0.8 1" mass="1.0"/&gt;
+      &lt;!-- four legs ending in ball feet --&gt;
+      &lt;geom type="capsule" fromto=" 0.12  0.12 0  0.22  0.22 -0.15" size="0.012" mass="0.02"/&gt;
+      &lt;geom type="capsule" fromto="-0.12  0.12 0 -0.22  0.22 -0.15" size="0.012" mass="0.02"/&gt;
+      &lt;geom type="capsule" fromto=" 0.12 -0.12 0  0.22 -0.22 -0.15" size="0.012" mass="0.02"/&gt;
+      &lt;geom type="capsule" fromto="-0.12 -0.12 0 -0.22 -0.22 -0.15" size="0.012" mass="0.02"/&gt;
+      &lt;geom type="sphere" pos=" 0.22  0.22 -0.15" size="0.025" mass="0.02"/&gt;
+      &lt;geom type="sphere" pos="-0.22  0.22 -0.15" size="0.025" mass="0.02"/&gt;
+      &lt;geom type="sphere" pos=" 0.22 -0.22 -0.15" size="0.025" mass="0.02"/&gt;
+      &lt;geom type="sphere" pos="-0.22 -0.22 -0.15" size="0.025" mass="0.02"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;</code></pre>
+<pre data-file="examples/ch08/hfield_landing.py"><code class="language-python">"""Rough terrain without recompiling: refill hfield_data each episode and drop a lander."""
+from pathlib import Path
+
+import mujoco
+import numpy as np
+from scipy.ndimage import gaussian_filter
+from snapshot import snapshot, IMG_DIR
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "hfield_landing.xml"))
+data = mujoco.MjData(model)
+nrow, ncol = model.hfield_nrow[0], model.hfield_ncol[0]
+up = np.array([0.0, 0.0, 1.0])
+
+for seed in range(4):
+    rng = np.random.default_rng(seed)
+    bumps = gaussian_filter(rng.random((nrow, ncol)), sigma=2.5)        # rough, smoothed noise
+    bumps = (bumps - bumps.min()) / (bumps.max() - bumps.min())         # YOU must keep it in 0..1
+    model.hfield_data[:] = bumps.ravel()                                # physics sees it immediately
+
+    mujoco.mj_resetData(model, data)
+    while data.time &lt; 2.0:
+        mujoco.mj_step(model, data)
+    body_z_axis = data.body("lander").xmat.reshape(3, 3)[:, 2]          # lander's "up" in world frame
+    tilt = np.degrees(np.arccos(np.clip(body_z_axis @ up, -1, 1)))
+    print(f"terrain seed {seed}: lander tilt after landing = {tilt:4.1f} deg, "
+          f"height = {data.body('lander').xpos[2]:.3f} m")
+
+snapshot(model, data, IMG_DIR / "ch08" / "hfield_landing.png", lookat=data.body("lander").xpos,
+         distance=1.6, azimuth=135, elevation=-20)    # a new Renderer uploads the current terrain</code></pre>
+<pre class="output">terrain seed 0: lander tilt after landing =  3.0 deg, height = 0.329 m
+terrain seed 1: lander tilt after landing =  7.9 deg, height = 0.347 m
+terrain seed 2: lander tilt after landing = 14.8 deg, height = 0.283 m
+terrain seed 3: lander tilt after landing =  4.6 deg, height = 0.291 m</pre>
+
+<figure><img src="../img/ch08/hfield_landing.png" alt="A blue box with four thin legs and ball feet standing tilted on brown bumpy ground" width="640">
+<figcaption>The lander after touching down on terrain seed 3.</figcaption></figure>
+
+<ul>
+<li>Each "episode" fills the grid with a new random terrain (seeded, so it's reproducible), resets the data, drops the lander
+from 1 m and measures how much it ends up tilted. Rough terrain tilts it between 3° and 15°.</li>
+<li>When you write <code>hfield_data</code> yourself, <strong>normalising to 0…1 is your job</strong> — the compiler isn't
+involved. Values outside that range scale the terrain beyond <code>elevation_z</code>.</li>
+<li>The tilt is the angle between the lander's own z-axis (third column of its rotation matrix <code>xmat</code>,
+<a href="03-05-global-quantities.html">lesson 3.5</a>) and the world's up direction.</li>
+<li>Pictures need one more step: the renderer copies the terrain to the GPU when it is created. The <code>snapshot</code>
+helper makes a new <code>Renderer</code> each time, so it sees the current terrain. With a long-lived passive viewer, call
+<code>viewer.update_hfield(hfield_id)</code> after changing the data.</li>
+</ul>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>This is a ready-made test bench for landing: replace the lander box with your quadrotor from chapter 11, randomise the
+ground every episode, and measure tilt, bounce and whether a leg slips. Landing-gear design (wider stance, softer feet via
+<code>solref</code>, <a href="06-04-solref-solimp.html">lesson 6.4</a>) shows up directly in the numbers. A rangefinder
+looking down (<a href="11-07-drone-sensors.html">lesson 11.7</a>) will "see" exactly the heights that <code>mj_ray</code>
+measured above.</p></div>
+
+<h2>Practical advice</h2>
+
+<ul>
+<li><strong>Resolution.</strong> Cell size = 2·r<sub>x</sub>/(ncol−1). Make cells clearly smaller than the smallest contact
+feature (a robot foot, a wheel). Very fine grids cost memory and a little collision time, but collisions only test the
+cells under each object, so large fields are fine.</li>
+<li><strong>Steepness.</strong> Neighbouring cells with big height jumps make sharp edges that can catch feet and wheels
+and cause jittery contacts. Smooth your data (as <code>gaussian_filter</code> did) unless you want cliffs.</li>
+<li><strong>Base.</strong> Keep <code>base_z</code> above zero (e.g. 0.1 m) so the field is a solid block; fast objects
+can otherwise tunnel through thin parts.</li>
+<li><strong>One field, many geoms.</strong> Like meshes, one hfield asset can be used by several geoms (e.g. tiles of the
+same terrain).</li>
+</ul>
+
+<div class="callout mj4"><div class="callout-title">MuJoCo 4 note</div>
+<p>The MuJoCo 4 compiler is stricter: according to the 4.0 changelog, invalid heightfields (and
+invalid tendons, pulleys, cameras and skins) now fail to compile. If an older model with a hand-written hfield stops
+loading, check that <code>nrow</code>, <code>ncol</code>, <code>size</code> and the data agree — e.g. elevation data must
+have exactly <code>nrow*ncol</code> values.</p></div>
+
+<div class="callout ros2"><div class="callout-title">Looking ahead to ROS 2</div>
+<p>Gazebo and other ROS simulators also use grayscale images for heightmaps, so terrain PNGs made for them can usually be
+reused here: put the PNG in <code>file=</code> and choose <code>size</code> to match the terrain's real extent and height
+range.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>An hfield has <code>size="10 5 2 0.5"</code>. How big is
+the terrain, how high is its highest point, and what is directly beneath the lowest point?</p>
+<details class="solution"><summary>Show Solution</summary><p>20 m along x by 10 m along y (the first two numbers are
+half-sizes); the highest point is 2 m above the geom's position; under the lowest point there is a 0.5 m thick solid
+base.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>You make a PNG where all pixels have values between 100
+and 120 (a very gentle image). With <code>size="5 5 1 0.1"</code>, is the terrain gentle?</p>
+<details class="solution"><summary>Show Solution</summary><p>No. MuJoCo normalises the data, so 100 becomes 0 and 120
+becomes 1: the terrain spans the full 1 m. If you want gentle terrain, reduce <code>elevation_z</code>, not the pixel
+range.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>You change <code>model.hfield_data</code> during an RL
+episode. Does the robot feel the new terrain? Does the passive viewer show it?</p>
+<details class="solution"><summary>Show Solution</summary><p>The physics uses it immediately (no recompile needed). The
+viewer keeps showing the old shape until you call <code>viewer.update_hfield(hfield_id)</code>.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

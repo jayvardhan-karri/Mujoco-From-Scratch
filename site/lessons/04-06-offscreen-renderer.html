@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="4.6">
+<article class="lesson">
+
+<p>A viewer window is for humans. Programs need <em>pictures as data</em>: a camera image to feed a neural network, a
+frame for a video, a figure for your report, a quick check on a server that has no screen at all. Producing an image
+without opening a window is called <strong>offscreen rendering</strong>, and in MuJoCo's Python bindings it is one class:
+<code>mujoco.Renderer</code>. You have already used it in the last two lessons; now let's understand it properly.</p>
+
+<h2>Your first rendered image</h2>
+
+<pre data-file="examples/ch04/render_first_image.py"><code class="language-python">"""Render one image of the demo scene offscreen and save it as a PNG."""
+from pathlib import Path
+
+import mujoco
+from PIL import Image
+
+HERE = Path(__file__).parent
+OUT = HERE.parents[1] / "site" / "img" / "ch04" / "first_render.png"
+
+model = mujoco.MjModel.from_xml_path(str(HERE / "demo_scene.xml"))
+data = mujoco.MjData(model)
+mujoco.mj_forward(model, data)     # compute positions, including camera poses
+
+renderer = mujoco.Renderer(model, height=480, width=640)   # height first!
+renderer.update_scene(data, camera="overview")
+pixels = renderer.render()
+renderer.close()
+
+print("type :", type(pixels).__name__)
+print("shape:", pixels.shape, " dtype:", pixels.dtype)
+print("min/max:", pixels.min(), pixels.max())
+print("top-left pixel (sky) RGB:", pixels[0, 0])
+
+Image.fromarray(pixels).save(OUT)
+print("saved", OUT.name)</code></pre>
+<pre class="output">type : ndarray
+shape: (480, 640, 3)  dtype: uint8
+min/max: 0 255
+top-left pixel (sky) RGB: [ 88 126 170]
+saved first_render.png</pre>
+
+<figure><img src="../img/ch04/first_render.png" alt="The demo scene at t = 0 rendered through the overview camera: ramp with ball, green cylinder, red box, blue capsule, drone in the sky" width="640">
+<figcaption><code>first_render.png</code>: the initial state through the <code>overview</code> camera, 640 × 480.</figcaption></figure>
+
+<p>Four steps, always the same:</p>
+
+<ol>
+<li><strong>Create</strong> the renderer: <code>mujoco.Renderer(model, height, width)</code>. This sets up an
+OpenGL context and an offscreen image buffer. It's relatively slow, so create it <em>once</em> and reuse it.</li>
+<li><strong>Update the scene</strong>: <code>renderer.update_scene(data, camera=...)</code> collects everything visible
+in the current <code>data</code> (geoms, lights, decorations) into an internal list of things to draw. This is the
+moment the state is "photographed".</li>
+<li><strong>Render</strong>: <code>renderer.render()</code> draws that list and returns the pixels.</li>
+<li><strong>Close</strong>: <code>renderer.close()</code> frees the OpenGL resources.</li>
+</ol>
+
+<h2>The image is a NumPy array</h2>
+
+<p><code>render()</code> returns a regular NumPy array (lesson <a href="01-02-numpy-arrays.html">1.2</a>) of shape
+<strong>(height, width, 3)</strong> and dtype <strong>uint8</strong>: rows first, then columns, then the red, green and
+blue channels, each an integer from 0 to 255. <code>pixels[0, 0]</code> is the top-left pixel: the blue-ish sky colour
+<code>[88 126 170]</code>.</p>
+
+<p>Because it's just an array, everything from chapter 1 works: <code>pixels[:, :, 0]</code> is the red channel,
+<code>pixels[100:200, 300:400]</code> is a crop, <code>pixels.mean()</code> is the average brightness,
+<code>np.hstack([a, b])</code> puts two images side by side (that's how the camera galleries in lessons 4.4 and 4.5 were
+made). Each call to <code>render()</code> returns a <em>new</em> array, so you can safely keep a list of frames.</p>
+
+<h2>Saving images</h2>
+
+<p>Pillow (imported as <code>PIL</code>) converts the array to an image and saves it; the format comes from the file
+extension:</p>
+
+<pre data-label="snippet"><code class="language-python">from PIL import Image
+Image.fromarray(pixels).save("frame.png")     # or .jpg, .bmp ...</code></pre>
+
+<p>mediapy, which we'll use for videos next lesson, has a one-liner too, and can display images inside Jupyter
+notebooks with <code>mediapy.show_image(pixels)</code>:</p>
+
+<pre data-label="snippet"><code class="language-python">import mediapy
+mediapy.write_image("frame.png", pixels)       # always writes PNG unless you pass fmt=...</code></pre>
+
+<p>And Matplotlib's <code>plt.imshow(pixels)</code> (lesson <a href="01-07-plotting.html">1.7</a>) shows it in a plot
+window, which is handy when you want axes and a title.</p>
+
+<div class="callout tip"><div class="callout-title">Tip</div><p>Use PNG for simulation images. It's lossless and
+handles the sharp edges and flat colours of rendered scenes well. JPEG adds blurry artefacts around edges — a bad idea
+if the image goes into a vision algorithm.</p></div>
+
+<h2>Height comes before width</h2>
+
+<p>The signature is <code>Renderer(model, height=240, width=320, max_geom=10000, font_scale=...)</code>. Height first,
+like NumPy's (rows, columns) — but the opposite of how we usually say "640 by 480". Use keyword arguments
+(<code>height=480, width=640</code>) and you'll never get it wrong.</p>
+
+<h2>The offscreen buffer limit</h2>
+
+<p>The renderer draws into a buffer whose size is set in the model, by
+<code>&lt;visual&gt;&lt;global offwidth="..." offheight="..."/&gt;&lt;/visual&gt;</code>. The default is
+<strong>640 × 480</strong>, and asking for a bigger image is an error. Here are three typical mistakes and the exact
+messages they produce, using a minimal model without a <code>&lt;visual&gt;</code> section:</p>
+
+<pre data-file="examples/ch04/renderer_errors.py"><code class="language-python">"""Three Renderer mistakes and the errors they produce."""
+import mujoco
+
+XML = """
+&lt;mujoco&gt;
+  &lt;worldbody&gt;
+    &lt;geom type="plane" size="1 1 .1"/&gt;
+    &lt;camera name="front" pos="0 -2 1" xyaxes="1 0 0 0 .5 1"/&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;
+"""
+model = mujoco.MjModel.from_xml_string(XML)   # no &lt;visual&gt;&lt;global ...&gt;: 640 x 480 limit
+data = mujoco.MjData(model)
+mujoco.mj_forward(model, data)
+print("offscreen buffer:", model.vis.global_.offwidth, "x", model.vis.global_.offheight)
+
+# Mistake 1: a full-HD image without enlarging the offscreen buffer.
+try:
+    mujoco.Renderer(model, height=1080, width=1920)
+except ValueError as err:
+    print("\n1)", err)
+
+# Mistake 2: (width, height) order - 640 is taken as the height.
+try:
+    mujoco.Renderer(model, 640, 480)
+except ValueError as err:
+    print("\n2)", err)
+
+# Mistake 3: a typo in the camera name.
+with mujoco.Renderer(model, 240, 320) as renderer:
+    try:
+        renderer.update_scene(data, camera="frnot")
+    except ValueError as err:
+        print("\n3)", err)</code></pre>
+<pre class="output">offscreen buffer: 640 x 480
+
+1) Image width 1920 &gt; framebuffer width 640. Either reduce the image
+width or specify a larger offscreen framebuffer in the model XML using the
+clause:
+&lt;visual&gt;
+  &lt;global offwidth="my_width"/&gt;
+&lt;/visual&gt;
+
+2) Image height 640 &gt; framebuffer height 480. Either reduce the
+image height or specify a larger offscreen framebuffer in the model XML using
+the clause:
+&lt;visual&gt;
+  &lt;global offheight="my_height"/&gt;
+&lt;/visual&gt;
+
+3) The camera "frnot" does not exist.</pre>
+
+<p>Mistake 2 is the sneaky one: <code>Renderer(model, 640, 480)</code> asks for a 640-pixel-<em>tall</em> image. With
+the default buffer it fails, which is lucky. With a big enough buffer it succeeds silently and you get portrait images
+of shape (640, 480, 3)! The fix for mistake 1 is in the message: enlarge the buffer in the XML. Our demo scene does
+this, which is why we can render it at up to 1280 × 720:</p>
+
+<pre data-label="snippet"><code class="language-xml">&lt;visual&gt;
+  &lt;global offwidth="1280" offheight="720"/&gt;
+&lt;/visual&gt;</code></pre>
+
+<p>You can also change it from Python <em>before</em> creating the renderer:
+<code>model.vis.global_.offwidth = 1920</code> (note the trailing underscore: <code>global</code> is a reserved word
+in Python).</p>
+
+<h2>The blank-image bug</h2>
+
+<p>Here is a mistake almost everyone makes once. Load a model, create data, render immediately:</p>
+
+<pre data-file="examples/ch04/render_forgot_forward.py"><code class="language-python">"""The classic blank-image bug: rendering before any mj_forward/mj_step."""
+from pathlib import Path
+
+import mujoco
+import numpy as np
+from PIL import Image
+
+HERE = Path(__file__).parent
+OUT = HERE.parents[1] / "site" / "img" / "ch04" / "forgot_forward.png"
+
+model = mujoco.MjModel.from_xml_path(str(HERE / "demo_scene.xml"))
+data = mujoco.MjData(model)
+
+with mujoco.Renderer(model, 240, 320) as renderer:
+    renderer.update_scene(data, camera="overview")     # BUG: poses not computed yet
+    before = renderer.render()
+    print("camera position before mj_forward:", data.cam("overview").xpos)
+
+    mujoco.mj_forward(model, data)                     # FIX
+    renderer.update_scene(data, camera="overview")
+    after = renderer.render()
+    print("camera position after  mj_forward:", data.cam("overview").xpos)
+
+print(f"mean brightness: before {before.mean():.0f}, after {after.mean():.0f}")
+Image.fromarray(np.hstack([before, after])).save(OUT)</code></pre>
+<pre class="output">camera position before mj_forward: [0. 0. 0.]
+camera position after  mj_forward: [ 0.  -3.2  1.7]
+mean brightness: before 129, after 134</pre>
+
+<figure><img src="../img/ch04/forgot_forward.png" alt="Left: a picture of only sky. Right: the correct view of the scene" width="640">
+<figcaption>Left: rendered right after <code>MjData(model)</code> — only sky. Right: after <code>mj_forward</code>.</figcaption></figure>
+
+<p>A fresh <code>MjData</code> contains the initial <code>qpos</code>, but none of the <em>derived</em> quantities —
+world positions of bodies, geoms and cameras — have been computed yet (lesson
+<a href="03-06-forward-reset.html">3.6</a>). The camera sits at the origin with an all-zero orientation, and every geom
+is drawn at the origin too. No error, no warning: just a useless picture. Notice that "mean brightness" barely changed:
+a numeric check would not have caught it either.</p>
+
+<div class="callout best-practice"><div class="callout-title">Best practice</div><p>Before rendering a state you set
+by hand (after <code>MjData(model)</code>, <code>mj_resetData</code>, a keyframe, or writing <code>qpos</code>), call
+<code>mujoco.mj_forward(model, data)</code>. After <code>mj_step</code> you don't need it: the step already computed
+the positions.</p></div>
+
+<h2>Choosing the camera</h2>
+
+<p><code>update_scene(data, camera=...)</code> accepts:</p>
+<ul>
+<li>a <strong>name</strong> of an XML camera: <code>camera="overview"</code>;</li>
+<li>an <strong>id</strong>: <code>camera=0</code>, or <code>-1</code> (the default) for the model's default free
+camera, the same view the viewer starts with;</li>
+<li>an <strong><code>MjvCamera</code></strong> you control (lesson <a href="04-05-viewer-camera-code.html">4.5</a>).</li>
+</ul>
+
+<p>It also accepts <code>scene_option=</code>, an <code>MjvOption</code> with visualization switches — lesson
+<a href="04-09-vis-options-markers.html">4.9</a>.</p>
+
+<h2>Closing: use <code>with</code></h2>
+
+<p>A renderer holds an OpenGL context and GPU memory. Python eventually frees it when the object is garbage-collected,
+but it's better to be explicit. Like the viewer, the renderer is a context manager, and most examples in this chapter
+use it that way:</p>
+
+<pre data-label="snippet"><code class="language-python">with mujoco.Renderer(model, height=480, width=640) as renderer:
+    renderer.update_scene(data, camera="overview")
+    pixels = renderer.render()
+# here the renderer is closed; calling renderer.render() now raises
+# RuntimeError: render cannot be called after close.</code></pre>
+
+<div class="callout warning"><div class="callout-title">Warning</div><p>Don't create a new <code>Renderer</code> inside
+your simulation loop. Each one makes a new OpenGL context; doing that hundreds of times is slow and can exhaust GPU
+memory. Create it once before the loop and call <code>update_scene</code>/<code>render</code> inside it.</p></div>
+
+<h2>Rendering without a screen: MUJOCO_GL</h2>
+
+<p>On Windows (and on a Linux desktop) the renderer uses GLFW to create an invisible OpenGL context, and it just works.
+On a Linux machine <em>without</em> a display — a cloud server, a cluster node, a Docker container, often a WSL2 shell —
+there is no window system for GLFW to talk to. Choose a different OpenGL backend with the <code>MUJOCO_GL</code>
+environment variable, set <em>before</em> Python imports <code>mujoco</code>:</p>
+
+<pre><code class="language-bash">MUJOCO_GL=egl python3 examples/ch04/render_first_image.py      # GPU, headless (NVIDIA etc.)
+MUJOCO_GL=osmesa python3 examples/ch04/render_first_image.py   # CPU-only software rendering, slow</code></pre>
+
+<p>EGL needs a working GPU driver; OSMesa needs the OSMesa library (<code>sudo apt install libosmesa6</code> on Ubuntu)
+and is much slower, but works anywhere. On Linux the valid values are <code>glfw</code>, <code>egl</code>,
+<code>osmesa</code> and <code>glx</code>; an invalid value raises <code>RuntimeError: invalid value for environment
+variable MUJOCO_GL</code>. On Windows, leave <code>MUJOCO_GL</code> unset.</p>
+
+<div class="callout ros2"><div class="callout-title">Looking ahead to ROS 2</div><p>A simulated camera in a ROS 2 system
+is exactly this lesson: render with <code>mujoco.Renderer</code> at the camera's rate, then publish the uint8 array as a
+<code>sensor_msgs/Image</code> (encoding <code>rgb8</code>, step = 3 × width). If the simulation runs on a headless
+Ubuntu machine, <code>MUJOCO_GL=egl</code> is the line you'll need.</p></div>
+
+<div class="callout mj4"><div class="callout-title">MuJoCo 4 note</div><p><code>mujoco.Renderer</code> is the same
+classic OpenGL renderer as in MuJoCo 3 (in 4.x its code lives in <code>mujoco/rendering/classic/</code>, and
+<code>mujoco.Renderer</code> still points to it). MuJoCo 4 additionally ships a Filament-based renderer in
+<code>mujoco.rendering.filament</code>, used by Studio. Everything in this chapter uses the classic one, which is what
+Gymnasium and most existing code rely on.</p></div>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div><p>A drone's onboard camera is low-resolution
+and fast — think 160 × 120 at 30&nbsp;Hz for an obstacle-avoidance network. Small images render quickly: render at the
+size your algorithm actually uses, not at 1080p. You'll render the FPV depth image at 120 × 160 in lesson
+<a href="04-08-depth-segmentation.html">4.8</a>.</p></div>
+
+<div class="callout tip"><div class="callout-title">Going deeper</div>
+<p>Lesson <a href="17-03-notebook-style.html">17.3</a> takes window-less rendering further: camera grids, scene options, fly-around cameras, notebooks and headless Linux.</p>
+</div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>What shape and dtype does
+<code>mujoco.Renderer(model, 360, 640).render()</code> return?</p>
+<details class="solution"><summary>Show Solution</summary><p><code>(360, 640, 3)</code>, <code>uint8</code>: 360 rows
+(height), 640 columns (width), 3 colour channels with values 0–255. (It also needs a model whose offscreen buffer is at
+least 640 wide and 360 tall — the default 640 × 480 is fine.)</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>This program saves an image of only sky. Find the
+bug.</p>
+<pre data-label="snippet"><code class="language-python">model = mujoco.MjModel.from_xml_path("demo_scene.xml")
+data = mujoco.MjData(model)
+mujoco.mj_resetDataKeyframe(model, data, 0)
+with mujoco.Renderer(model, 480, 640) as r:
+    r.update_scene(data, "overview")
+    Image.fromarray(r.render()).save("key0.png")</code></pre>
+<details class="solution"><summary>Show Solution</summary><p>After <code>mj_resetDataKeyframe</code> (like after
+creating <code>MjData</code>), positions aren't computed. Add <code>mujoco.mj_forward(model, data)</code> before
+<code>update_scene</code>.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>You need 1920 × 1080 images. What two changes do you
+make?</p>
+<details class="solution"><summary>Show Solution</summary><p>Enlarge the offscreen buffer
+(<code>&lt;visual&gt;&lt;global offwidth="1920" offheight="1080"/&gt;&lt;/visual&gt;</code>, or set
+<code>model.vis.global_.offwidth/offheight</code> before creating the renderer), and create the renderer with
+<code>height=1080, width=1920</code>.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

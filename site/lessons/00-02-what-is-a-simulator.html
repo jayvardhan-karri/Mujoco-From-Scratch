@@ -1,0 +1,338 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="0.2">
+<article class="lesson">
+
+<p>Before installing anything, it helps to know what a physics simulator actually <em>does</em>. The short answer:
+it stores a snapshot of the world, uses the laws of physics to work out how that snapshot changes over a tiny slice of
+time, and repeats — thousands of times per simulated second. Everything MuJoCo does, from a falling box to a walking
+humanoid, is a (very clever) version of that loop. In this lesson you will write the loop yourself, in ten lines of
+plain Python, so that the rest of the course has something concrete to hang on.</p>
+
+<h2>State: a snapshot of the world</h2>
+
+<p>Imagine pausing a video of a ball in flight. To predict what happens next you need to know two things: <strong>where</strong>
+the ball is and <strong>how fast</strong> (and in which direction) it is moving. Its colour or what it looked like a
+second ago don't matter. Those numbers — positions and velocities — are called the <strong>state</strong> of the system.</p>
+
+<p>For a ball that only moves up and down, the state is just two numbers: the height <code>z</code> and the vertical
+velocity <code>v</code>. A robot arm with seven joints has seven joint angles and seven joint velocities. A drone flying
+freely has a 3D position, an orientation, a linear velocity and an angular velocity. Whatever the system, the state is
+"everything you need to know to predict the future".</p>
+
+<p>Some things are <em>not</em> state because they never change while the simulation runs: the mass of the ball, the
+strength of gravity, the length of a robot link. Those are <strong>parameters</strong> of the model. MuJoCo makes the same
+split very visibly: an object called <code>MjModel</code> holds the parameters, and an object called <code>MjData</code>
+holds the state (you'll meet both in <a href="00-07-first-simulation.html">lesson 0.7</a> and properly in
+<a href="03-01-mjmodel-mjdata.html">lesson 3.1</a>).</p>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div>
+<p>A simulator is a machine that turns <em>the state now</em> into <em>the state a moment later</em>. Model
+(parameters, fixed) + state (changing) + a rule for advancing time = a simulation.</p></div>
+
+<h2>Time stepping: physics in small jumps</h2>
+
+<p>Newton's second law tells you how velocity changes: acceleration = force / mass. And velocity, by definition, tells
+you how position changes. In a physics class you would solve these equations exactly with calculus. A computer instead
+takes a small <strong>timestep</strong> <code>dt</code> (say 0.1 s) and pretends that, during that short interval,
+velocity and acceleration stay constant:</p>
+
+<ul>
+<li>new position = old position + velocity × dt</li>
+<li>new velocity = old velocity + acceleration × dt</li>
+</ul>
+
+<p>Applying these two lines over and over is called <strong>numerical integration</strong>, and this particular recipe is
+the <strong>Euler method</strong> (after Leonhard Euler, pronounced "oiler"). Here it is for a ball dropped from 10 m. It
+needs nothing but Python — no MuJoCo, no NumPy:</p>
+
+<pre data-file="examples/ch00/euler_falling_ball.py"><code class="language-python"># A ball falling from 10 m, simulated with Euler integration in plain Python.
+g = -9.81          # gravity, m/s^2 (negative = downwards)
+dt = 0.1           # timestep, s
+z, v = 10.0, 0.0   # the state: height (m) and vertical velocity (m/s)
+t = 0.0            # simulation time, s
+
+for step in range(10):
+    a = g              # 1. forces -&gt; acceleration (here: only gravity)
+    z = z + v * dt     # 2. move the position using the current velocity
+    v = v + a * dt     # 3. change the velocity using the acceleration
+    t = t + dt         # 4. advance the clock
+    exact = 10.0 + 0.5 * g * t**2   # the textbook free-fall formula
+    print(f"t = {t:.1f} s   z = {z:6.3f} m   exact = {exact:6.3f} m")</code></pre>
+
+<p>Run it (you'll set up Python in lessons <a href="00-04-python-312.html">0.4</a> and
+<a href="00-05-venv-and-install.html">0.5</a>; any Python 3 works for this file):</p>
+
+<pre><code class="language-powershell">.venv\Scripts\python.exe examples\ch00\euler_falling_ball.py</code></pre>
+
+<pre class="output">t = 0.1 s   z = 10.000 m   exact =  9.951 m
+t = 0.2 s   z =  9.902 m   exact =  9.804 m
+t = 0.3 s   z =  9.706 m   exact =  9.559 m
+t = 0.4 s   z =  9.411 m   exact =  9.215 m
+t = 0.5 s   z =  9.019 m   exact =  8.774 m
+t = 0.6 s   z =  8.528 m   exact =  8.234 m
+t = 0.7 s   z =  7.940 m   exact =  7.597 m
+t = 0.8 s   z =  7.253 m   exact =  6.861 m
+t = 0.9 s   z =  6.468 m   exact =  6.027 m
+t = 1.0 s   z =  5.585 m   exact =  5.095 m</pre>
+
+<p>Walk through what happened. The state starts as <code>z = 10</code>, <code>v = 0</code>. Each pass through the loop is
+one <strong>step</strong>:</p>
+
+<ol>
+<li><strong>Forces → acceleration.</strong> The only force is gravity, so the acceleration is always −9.81 m/s². In a
+real simulator this is the hard part: summing gravity, motor torques, springs, contact forces and more.</li>
+<li><strong>Update position</strong> with the velocity we had at the <em>start</em> of the step.</li>
+<li><strong>Update velocity</strong> with the acceleration.</li>
+<li><strong>Advance the clock</strong> by <code>dt</code>.</li>
+</ol>
+
+<p>Look at the first line of output: after 0.1 s, the simulated ball has not moved at all (<code>z = 10.000</code>),
+while the real ball would have dropped 4.9 cm. That's because in the first step the velocity was still zero, and Euler
+used it for the whole interval. The simulated ball is always "a step behind", and by <code>t = 1.0 s</code> it is about
+half a metre too high.</p>
+
+<figure><img src="../img/ch00/euler_vs_exact.png" alt="Plot of height against time: the exact parabola, and two Euler approximations with dt 0.1 and 0.2 s that lag above it; the larger timestep lags more" width="640">
+<figcaption>Euler's method with two timesteps against the exact parabola. Each dot is one step. Made by
+<code>examples/ch00/plot_euler_vs_exact.py</code>.</figcaption></figure>
+
+<h3>Smaller steps, smaller errors</h3>
+
+<p>The error comes from pretending things are constant during a step. Make the step shorter and that lie becomes
+smaller. Let's measure it:</p>
+
+<pre data-file="examples/ch00/euler_timestep_error.py"><code class="language-python"># How the error of Euler integration depends on the timestep.
+def simulate(dt, duration=1.0, z0=10.0, g=-9.81):
+    """Euler-integrate a falling ball and return its height after `duration` s."""
+    z, v = z0, 0.0
+    n_steps = round(duration / dt)
+    for _ in range(n_steps):
+        z = z + v * dt
+        v = v + g * dt
+    return z
+
+
+exact = 10.0 + 0.5 * -9.81 * 1.0**2
+print(f"exact height after 1 s: {exact:.5f} m")
+for dt in [0.1, 0.01, 0.001, 0.0001]:
+    z = simulate(dt)
+    print(f"dt = {dt:&lt;7} steps = {round(1 / dt):&gt;5}   z = {z:.5f} m   error = {z - exact:+.5f} m")</code></pre>
+
+<pre class="output">exact height after 1 s: 5.09500 m
+dt = 0.1     steps =    10   z = 5.58550 m   error = +0.49050 m
+dt = 0.01    steps =   100   z = 5.14405 m   error = +0.04905 m
+dt = 0.001   steps =  1000   z = 5.09991 m   error = +0.00491 m
+dt = 0.0001  steps = 10000   z = 5.09549 m   error = +0.00049 m</pre>
+
+<p>Every time the timestep shrinks by 10×, the error shrinks by 10× too (0.49 m → 0.049 m → 0.0049 m). That is what
+mathematicians mean when they say Euler's method is <em>first-order accurate</em>. The price is obvious from the
+<code>steps</code> column: 10× more accurate costs 10× more computation.</p>
+
+<p>Choosing the timestep is therefore a trade-off between accuracy, stability and speed. MuJoCo's default is
+<strong>0.002 s</strong> (500 steps per simulated second), which is a sensible starting point for most robots. You'll set
+it yourself in <a href="02-10-option-compiler.html">lesson 2.10</a> and see what happens when it is too large in
+<a href="06-06-integrators-stability.html">lesson 6.6</a>.</p>
+
+<div class="callout advanced"><div class="callout-title">For advanced readers</div>
+<p>The loop above is <em>explicit</em> Euler: position is updated with the old velocity. Swapping lines 2 and 3 (update
+velocity first, then use the <em>new</em> velocity for position) gives <strong>semi-implicit Euler</strong>, which is
+just as cheap but far better at conserving energy in oscillating systems. MuJoCo's default integrator, called
+<code>Euler</code> in the XML, is semi-implicit, with extra implicit treatment of joint damping. MuJoCo also offers
+<code>RK4</code> (fourth-order Runge–Kutta) and implicit integrators; lesson
+<a href="06-06-integrators-stability.html">6.6</a> compares them. Good references: the MuJoCo
+<a href="https://mujoco.readthedocs.io/en/latest/computation/index.html">Computation chapter</a> and any numerical
+methods textbook chapter on ODE solvers.</p></div>
+
+<h2>Collisions and contacts</h2>
+
+<p>Gravity is easy because it is the same everywhere. The hard part of every physics engine is
+<strong>contact</strong>: things touching, bouncing, sliding and resting on each other. Contact forces appear suddenly
+(nothing, then a huge push), they can only push and never pull, and friction depends on them. Let's add the crudest
+possible floor to our ball: if the ball ends a step below the floor, put it back on the floor and reverse its velocity,
+keeping 70% of the speed.</p>
+
+<pre data-file="examples/ch00/bouncing_ball.py"><code class="language-python"># A ball dropped from 1 m onto a floor, with a very simple contact rule.
+# Prints an ASCII "plot": one row per 0.05 s, the 'o' shows the height.
+g, dt = -9.81, 0.001     # small timestep: contact needs it
+z, v = 1.0, 0.0          # height of the ball's bottom (m), velocity (m/s)
+restitution = 0.7        # fraction of speed kept after a bounce
+
+for step in range(2001):             # 2 seconds
+    if step % 50 == 0:               # print every 50 steps = 0.05 s
+        t = step * dt
+        column = round(z * 40)       # 40 characters per metre
+        print(f"{t:4.2f} s |" + " " * column + "o")
+    v = v + g * dt                   # semi-implicit Euler: velocity first...
+    z = z + v * dt                   # ...then position with the new velocity
+    if z &lt; 0.0:                      # contact! the ball went into the floor
+        z = 0.0                      # push it back out
+        v = -restitution * v         # reverse (and shrink) the velocity</code></pre>
+
+<p>The program prints a sideways "plot": time runs downwards, and the further right the <code>o</code>, the higher the
+ball.</p>
+
+<pre class="output">0.00 s |                                        o
+0.05 s |                                       o
+0.10 s |                                      o
+0.15 s |                                    o
+0.20 s |                                o
+0.25 s |                            o
+0.30 s |                      o
+0.35 s |                o
+0.40 s |         o
+0.45 s |o
+0.50 s |     o
+0.55 s |          o
+0.60 s |              o
+0.65 s |                 o
+0.70 s |                   o
+0.75 s |                    o
+0.80 s |                   o
+0.85 s |                  o
+0.90 s |                o
+0.95 s |             o
+1.00 s |         o
+1.05 s |    o
+1.10 s | o
+1.15 s |     o
+1.20 s |       o
+1.25 s |         o
+1.30 s |          o
+1.35 s |         o
+1.40 s |        o
+1.45 s |     o
+1.50 s |  o
+1.55 s | o
+1.60 s |   o
+1.65 s |    o
+1.70 s |     o
+1.75 s |    o
+1.80 s |  o
+1.85 s | o
+1.90 s |  o
+1.95 s |  o
+2.00 s |  o</pre>
+
+<p>You can see the ball fall, hit the floor at about 0.45 s, bounce back to roughly half its height (0.7² = 0.49), bounce
+again, and gradually come to rest. Not bad for three lines of contact code! But this approach has real problems that a
+proper engine must solve:</p>
+
+<ul>
+<li><strong>Detection.</strong> Our floor is a single number. Real geometry needs a <em>collision detection</em> stage
+that finds which shapes touch, where, and along which direction (the contact normal) — for boxes, capsules, meshes,
+every combination.</li>
+<li><strong>Timing.</strong> The ball actually crossed the floor partway through a step. With a big timestep a fast
+object can even pass straight through a thin wall without ever being "inside" it at the end of a step (called
+<em>tunnelling</em>).</li>
+<li><strong>Resting contact and friction.</strong> A box resting on a table, a gripper squeezing a cup, a foot pushing
+off the ground: the forces must be just large enough to prevent penetration and sliding, for many contacts at once.
+That is an optimisation problem, solved every single step.</li>
+</ul>
+
+<p>MuJoCo's answer is a mathematically careful <strong>soft-contact</strong> model: contacts are treated as stiff but
+slightly springy constraints, solved together by an optimiser. "Soft" means a resting object sinks a tiny amount
+(fractions of a millimetre) into what it rests on — you will literally see this number in
+<a href="00-07-first-simulation.html">lesson 0.7</a>. Chapter 6, starting with
+<a href="06-01-contact-model.html">lesson 6.1</a>, explains it properly.</p>
+
+<h2>Why every simulation is approximate</h2>
+
+<p>We've already seen one source of error: the timestep. There are more, and it is worth knowing them from day one so
+that you trust simulations the right amount:</p>
+
+<table>
+<tr><th>Source of error</th><th>Example</th></tr>
+<tr><td>Numerical integration</td><td>The Euler lag you just measured.</td></tr>
+<tr><td>Model simplifications</td><td>Links are perfectly rigid; a propeller is a force at a point; a cable is a chain of
+small segments.</td></tr>
+<tr><td>Contact model</td><td>Real contact involves deformation, adhesion, surface texture. Simulators use a simplified
+law with a few tunable parameters.</td></tr>
+<tr><td>Wrong parameters</td><td>The mass, inertia, friction or motor strength you typed in are estimates. A 10% error
+in motor strength matters a lot for a drone.</td></tr>
+<tr><td>Missing physics</td><td>Air resistance, cable drag, motor heating, battery sag, sensor noise and delays — unless
+you add them.</td></tr>
+</table>
+
+<p>None of this makes simulation useless — it makes it a <em>model</em>. A good simulation is accurate enough for the
+question you're asking: "does my controller stabilise the drone?" is a great question for a simulator; "how many
+minutes will this battery last?" usually is not.</p>
+
+<h2>The sim-to-real gap</h2>
+
+<p>The difference between how a system behaves in simulation and how the real one behaves is called the
+<strong>sim-to-real gap</strong> (or reality gap). It is the central practical challenge of using simulators in robotics.
+A controller tuned only in simulation may exploit tiny quirks of the simulator — a slightly-too-grippy foot, a motor that
+responds instantly — and then fail on hardware.</p>
+
+<p>Roboticists close the gap from both sides:</p>
+<ul>
+<li><strong>Make the simulation more realistic</strong>: measure masses and inertias, identify motor and friction
+parameters from real data (system identification — MuJoCo 4 ships a <code>mujoco.sysid</code> module for this), add
+sensor noise and delays (<a href="05-05-noise-imu.html">lesson 5.5</a>).</li>
+<li><strong>Make the controller robust</strong>: train or tune it on many randomly varied versions of the simulation
+(<em>domain randomisation</em>) so it cannot rely on any single quirk. You'll meet this idea in chapter 13.</li>
+</ul>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>For a quadrotor, the state is 13 numbers: position (3), orientation as a quaternion (4), linear velocity (3) and
+angular velocity (3). The forces come from four propellers and gravity. Typical sim-to-real gaps for drones are
+propeller thrust and drag curves, motor response delay, battery voltage drop, aerodynamic effects near the ground or
+walls, and IMU noise. MuJoCo models a rotor as a simple thrust force plus a reaction torque — we'll build exactly that in
+<a href="11-01-quadrotor-modelling.html">lesson 11.1</a>.</p></div>
+
+<h2>What MuJoCo adds on top of our ten lines</h2>
+
+<p>Our toy simulator knows one body, one direction and one force. MuJoCo, in the same spirit, handles:</p>
+<ul>
+<li>bodies connected by joints into trees (arms, legs, drones), described in an XML file;</li>
+<li>3D positions <em>and</em> orientations (rotations are the topic of <a href="01-06-rotations.html">lesson 1.6</a>);</li>
+<li>motors, springs, tendons and sensors;</li>
+<li>fast, robust contact with friction between many shapes;</li>
+<li>a choice of integrators and a fast C implementation. On the author's laptop, the two-object scene from
+<a href="00-08-first-viewer.html">lesson 0.8</a> steps about 170,000 times per second from a plain Python loop — over
+300× faster than real time — and GPU versions (MJX, MuJoCo Warp) run thousands of copies in parallel.</li>
+</ul>
+
+<p>But the core is still: <em>state now → compute forces → integrate over <code>dt</code> → state a moment later</em>.
+When you call <code>mujoco.mj_step(model, data)</code> in <a href="00-07-first-simulation.html">lesson 0.7</a>, that is
+exactly what happens.</p>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>Which of these are part of the <em>state</em> of a swinging
+pendulum, and which are <em>parameters</em>: its angle, its length, its mass, its angular velocity, the strength of
+gravity?</p>
+<details class="solution"><summary>Show Solution</summary><p>State: the angle and the angular velocity (they change as
+it swings, and you need both to predict the future). Parameters: length, mass and gravity (fixed while the simulation
+runs). In MuJoCo, state lives in <code>MjData</code>, parameters in <code>MjModel</code>.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>Using the table from <code>euler_timestep_error.py</code>,
+roughly what error would you expect after 1 s with <code>dt = 0.002</code> (MuJoCo's default)?</p>
+<details class="solution"><summary>Show Solution</summary><p>The error is proportional to the timestep: 0.001 s gave
+about 0.0049 m, so 0.002 s gives about twice that, roughly <strong>0.01 m</strong> (1 cm). You'll see a very similar
+number when MuJoCo drops a ball in lesson 0.7 — though MuJoCo's semi-implicit Euler errs in the opposite direction
+(slightly too low instead of too high).</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>In <code>bouncing_ball.py</code>, change
+<code>dt</code> to <code>0.05</code> (and the print condition to <code>step % 1 == 0</code> and the loop to
+<code>range(41)</code> so it still prints every 0.05 s). What do you expect to change, and why?</p>
+<details class="solution"><summary>Show Solution</summary><p>When the author ran it, the first bounce only reached
+about 0.4 m instead of 0.5 m, and the ball stopped bouncing at about 1.5 s instead of still hopping at 2 s. With a
+50 ms step the ball sinks up to several centimetres into the floor before the contact rule notices, and is then
+teleported back to <code>z = 0</code>; together with the coarse integration that throws away energy. The bounce height
+now depends on the <em>timestep</em>, not just on the restitution you chose — a numerical artefact, not physics.
+Contacts are where large timesteps hurt the most, one reason physics engines use small steps (MuJoCo: 2 ms by
+default).</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

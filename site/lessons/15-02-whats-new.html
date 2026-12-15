@@ -1,0 +1,432 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="15.2">
+<article class="lesson">
+
+<p>MuJoCo 4.0 (6 November 2026) and 4.1 (1 December 2026) are the newest releases. For a beginner they look almost
+identical to 3.x — <code>MjModel</code>, <code>MjData</code>, <code>mj_step</code>, the viewer and the renderer work the
+same — but there are real changes underneath: how MuJoCo is packaged and installed, a new viewer, and a handful of new
+physics and rendering features. This lesson tours them, with a small program for each feature that can be demonstrated.
+Every program was run with MuJoCo 4.1.0.</p>
+
+<h2>1. Packaging: one name, several packages</h2>
+<p>In 4.0 the Python distribution was split. <code>mujoco</code> is now a <em>metapackage</em> — a package whose main job
+is to depend on others:</p>
+<ul>
+<li><code>mujoco-core</code>: the C library and the Python bindings, depending only on NumPy. This is what
+<code>import mujoco</code> actually loads.</li>
+<li><code>mujoco-studio</code>: MuJoCo Studio (the new viewer) and the Filament renderer bindings; it pulls in
+<code>mujoco-studio-wasm</code> (the browser client) and <code>websockets</code>.</li>
+<li>plus <code>glfw</code> and <code>pyopengl</code>, needed by the classic <code>mujoco.viewer</code> and
+<code>mujoco.Renderer</code>.</li>
+</ul>
+<pre data-file="examples/ch15/packaging_check.py"><code class="language-python">"""MuJoCo 4 is split into several pip packages. Which ones do I have?"""
+from importlib import metadata
+
+for dist in ["mujoco", "mujoco-core", "mujoco-studio", "mujoco-studio-wasm", "glfw", "PyOpenGL"]:
+    try:
+        print(f"{dist:20s} {metadata.version(dist)}")
+    except metadata.PackageNotFoundError:
+        print(f"{dist:20s} (not installed)")
+
+# What does the 'mujoco' metapackage pull in? (ignore optional 'extra' groups)
+print("mujoco requires:", [r for r in metadata.requires("mujoco") if "extra" not in r])
+
+# Which features are usable right now?
+import mujoco
+try:
+    import mujoco.viewer  # needs glfw
+    print("mujoco.viewer     : available")
+except ImportError as e:
+    print("mujoco.viewer     : missing -&gt;", e)
+try:
+    import mujoco.studio  # comes from the mujoco-studio package
+    print("mujoco.studio     : available")
+except ImportError as e:
+    print("mujoco.studio     : missing -&gt;", e)</code></pre>
+<pre class="output">mujoco               4.1.0
+mujoco-core          4.1.0
+mujoco-studio        4.1.0
+mujoco-studio-wasm   4.1.0
+glfw                 2.11.0
+PyOpenGL             3.1.10
+mujoco requires: ['glfw', 'mujoco-core==4.1.0', 'mujoco-studio==4.1.0', 'numpy', 'pyopengl']
+mujoco.viewer     : available
+mujoco.studio     : available</pre>
+<p>So <code>pip install mujoco</code> still gives you everything, as before. The split matters when you want
+<em>less</em>: on a training server or in a Docker image for RL you can install only what you need:</p>
+<table>
+<tr><th>Command</th><th>You get</th></tr>
+<tr><td><code>pip install mujoco</code></td><td>everything: core, Studio, viewer, renderer</td></tr>
+<tr><td><code>pip install "mujoco-core[rendering]"</code></td><td>core + glfw/pyopengl: <code>mujoco.viewer</code> and <code>mujoco.Renderer</code>, no Studio</td></tr>
+<tr><td><code>pip install mujoco-core</code></td><td>only simulation (NumPy as the single dependency)</td></tr>
+<tr><td><code>pip install "mujoco[sysid]"</code></td><td>adds the system-identification toolbox's dependencies</td></tr>
+</table>
+<p>Python 3.10 support was dropped in 4.0: MuJoCo 4 needs <strong>Python 3.11 or newer</strong> (this course uses
+3.12). Wheels exist for Windows, Linux (x86-64 and ARM64) and Apple-silicon macOS.</p>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p>Upgrading an <em>existing</em> environment from 3.x: the 4.0 changelog says to uninstall first,
+<code>pip uninstall -y mujoco</code> and then <code>pip install mujoco</code>, so that pip does not remove files that
+moved into <code>mujoco-core</code> — otherwise <code>import mujoco</code> can break. In a fresh venv just install.
+Lesson <a href="15-03-porting.html">15.3</a> has the full upgrade procedure.</p></div>
+
+<h2>2. MuJoCo Studio</h2>
+<p>MuJoCo Studio is the new interactive application (built on the Filament renderer), documented from 4.0 on in the
+<a href="https://mujoco.readthedocs.io/en/latest/studio/index.html">Studio section</a> of the docs. It installs a console
+command into your venv:</p>
+<pre><code class="language-powershell">.venv\Scripts\mujoco-studio.exe examples\ch14\two_link_arm.xml     # native window
+.venv\Scripts\mujoco-studio.exe --gfx=web examples\ch14\two_link_arm.xml   # Web Viewer in your browser</code></pre>
+<p><code>mujoco-studio --help</code> lists the options, including <code>--gfx</code> (<code>opengl</code>,
+<code>vulkan</code>, <code>web</code>, ... — "web" launches the Web Viewer, which works on Windows since 4.0.1),
+<code>--port</code>, and <code>--plugins</code> for Python plugins. The classic <code>mujoco.viewer</code> you used in
+chapter <a href="04-01-interactive-viewer.html">4</a> is unchanged and still the simplest choice for scripts.</p>
+
+<h2>3. New in 4.0</h2>
+
+<h3>Speculative contacts</h3>
+<p>Fast, small objects can <em>tunnel</em>: in one timestep they move from one side of a thin wall to the other, and
+collision detection — which only looks at positions at each step — never sees them overlap. The new
+<code>&lt;flag speculative="enable"/&gt;</code> adds contacts <em>before</em> impact for fast-moving convex geoms:</p>
+<pre data-file="examples/ch15/speculative_contacts.py"><code class="language-python">"""MuJoCo 4.0 speculative contacts: stop fast objects tunnelling through thin walls.
+
+A 2 cm ball flies at 40 m/s toward a 4 mm thick wall. With a 2 ms timestep it moves
+8 cm per step, so it can jump from one side of the wall to the other between two steps.
+"""
+import mujoco
+
+XML = """
+&lt;mujoco&gt;
+  &lt;option timestep="0.002" gravity="0 0 0"&gt;
+    &lt;flag speculative="{flag}"/&gt;
+  &lt;/option&gt;
+  &lt;worldbody&gt;
+    &lt;geom name="wall" type="box" pos="1 0 0" size=".002 .5 .5"/&gt;
+    &lt;body name="ball"&gt;&lt;freejoint/&gt;&lt;geom type="sphere" size=".01" mass=".01"/&gt;&lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;
+"""
+
+for flag in ["disable", "enable"]:
+    model = mujoco.MjModel.from_xml_string(XML.format(flag=flag))
+    data = mujoco.MjData(model)
+    data.qvel[0] = 40.0                      # 40 m/s along +x, toward the wall
+    while data.time &lt; 0.1:
+        mujoco.mj_step(model, data)
+    x = data.qpos[0]
+    side = "PASSED THROUGH" if x &gt; 1 else "stopped by"
+    print(f"speculative={flag:8s} ball x = {x:6.3f} m -&gt; {side} the wall at x = 1")</code></pre>
+<pre class="output">speculative=disable  ball x =  4.000 m -&gt; PASSED THROUGH the wall at x = 1
+speculative=enable   ball x =  0.988 m -&gt; stopped by the wall at x = 1</pre>
+<p>Without the flag the ball simply appears on the far side of the wall. With it, the wall stops it. Before 4.0 the
+only fixes were a smaller timestep or thicker walls (lesson <a href="06-06-integrators-stability.html">6.6</a>).</p>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>A drone at 20 m/s with a 10 ms timestep moves 20 cm per step — enough to pass straight through a thin gate post or
+a net in an obstacle course (lesson <a href="11-09-obstacle-course.html">11.9</a>). Speculative contacts are worth
+switching on for fast-flight scenes.</p></div>
+
+<h3>Elasto-plasticity</h3>
+<p>Joint and tendon springs can now <em>yield</em>: with <code>springyield</code>, a spring bent past the threshold
+permanently shifts its rest position, like bending a paper clip. The new state lives in <code>data.plastic</code>
+(flexes got a continuum version with <code>yield</code>):</p>
+<pre data-file="examples/ch15/plastic_hinge.py"><code class="language-python">"""MuJoCo 4.0 elasto-plasticity: a joint spring that 'bends for good' past a yield angle.
+
+Two identical hinges with a spring (stiffness) pulling them back to 0 degrees. We twist both
+to 60 degrees with a motor, then let go. Only the plastic one stays permanently bent.
+"""
+import mujoco
+import numpy as np
+
+XML = """
+&lt;mujoco&gt;
+  &lt;option gravity="0 0 0"/&gt;
+  &lt;worldbody&gt;
+    &lt;body name="elastic"&gt;
+      &lt;joint name="elastic" type="hinge" stiffness="2" damping="0.2"/&gt;
+      &lt;geom type="capsule" fromto="0 0 0 .3 0 0" size=".02" mass=".1"/&gt;
+    &lt;/body&gt;
+    &lt;body name="plastic" pos="0 .2 0"&gt;
+      &lt;joint name="plastic" type="hinge" stiffness="2" damping="0.2" springyield="20"/&gt;
+      &lt;geom type="capsule" fromto="0 0 0 .3 0 0" size=".02" mass=".1"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+  &lt;actuator&gt;
+    &lt;position joint="elastic" kp="20" dampratio="1"/&gt;
+    &lt;position joint="plastic" kp="20" dampratio="1"/&gt;
+  &lt;/actuator&gt;
+&lt;/mujoco&gt;
+"""
+
+model = mujoco.MjModel.from_xml_string(XML)
+data = mujoco.MjData(model)
+print("springyield (rad):", np.round(model.jnt_springyield, 3), " plastic state size:", model.nplastic)
+
+data.ctrl[:] = np.radians(60)            # 1) bend both joints to 60 degrees
+while data.time &lt; 2.0:
+    mujoco.mj_step(model, data)
+print("while held :", np.round(np.degrees(data.qpos), 1), "deg")
+
+model.actuator_gainprm[:, 0] = 0         # 2) switch the motors off (kp = 0) and let go
+model.actuator_biasprm[:, 1:3] = 0
+while data.time &lt; 6.0:
+    mujoco.mj_step(model, data)
+print("released   :", np.round(np.degrees(data.qpos), 1), "deg")
+print("spring rest angle stored in data.plastic:", np.round(np.degrees(data.plastic), 1), "deg")</code></pre>
+<pre class="output">springyield (rad): [0.    0.349]  plastic state size: 1
+while held : [54.5 58. ] deg
+released   : [ 0. 38.] deg
+spring rest angle stored in data.plastic: [38.] deg</pre>
+<p>Both hinges were held near 60° and released. The elastic one springs back to 0°. The plastic one yielded: its rest
+angle moved to the held angle minus the 20° yield threshold (58° − 20° = 38°), so it stays bent.</p>
+
+<h3>Other 4.0 changes worth knowing</h3>
+<ul>
+<li><strong>Removed:</strong> the <code>composite</code> element and the <code>cable</code> plugin; use 1D
+<code>flexcomp</code> (lesson <a href="15-03-porting.html">15.3</a> shows the translation).</li>
+<li><strong>New data fields:</strong> <code>data.xiquat</code>, <code>data.geom_xquat</code> and
+<code>data.site_xquat</code> give world quaternions directly (before, you converted <code>xmat</code>);
+<code>model.tendon_type</code>.</li>
+<li><strong>Contact surface velocity</strong> (<code>surfacevel</code> on geoms) for conveyor belts and tracks.</li>
+<li><strong>Behaviour changes:</strong> RK4 is now truly 4th-order for ball/free joints (results differ from 3.x);
+spatial tendon <code>sidesite</code> semantics changed; including the same file twice is an error; the compiler rejects
+several invalid models it used to accept; <code>visual/headlight active</code> now defaults to <code>auto</code>.</li>
+<li><strong>Docs:</strong> a model-tuning guide and <code>mujoco.sysid</code> documentation.</li>
+</ul>
+
+<h2>4. New in 4.1</h2>
+
+<h3>Faster CPU stepping</h3>
+<p>The headline: SIMD-vectorised kernels and many algorithmic optimisations make CPU stepping about 1.4× faster on
+average across the developers' benchmarks (more on some models, e.g. ALOHA and Shadow Hand). Nothing to change in your
+code — existing programs simply run faster.</p>
+
+<h3>Global contact-mixing options: <code>fricmix</code> and <code>solmix</code></h3>
+<p>When two geoms touch, MuJoCo must combine their friction coefficients. It always took the maximum; now
+<code>&lt;option fricmix="max|geometric|min"&gt;</code> chooses the rule. Here a slippery box sits on a grippy ramp tilted
+20° — it slides only if the combined friction is below tan 20° ≈ 0.36:</p>
+<pre data-file="examples/ch15/friction_mixing.py"><code class="language-python">"""MuJoCo 4.1: global &lt;option fricmix=...&gt; decides how two geoms' frictions combine.
+
+A slippery box (friction 0.1) sits on a grippy 20-degree ramp (friction 1.0).
+tan(20 deg) = 0.36, so the box slides only if the COMBINED friction is below 0.36.
+"""
+import mujoco
+import numpy as np
+
+XML = """
+&lt;mujoco&gt;
+  &lt;option fricmix="{mix}"/&gt;
+  &lt;worldbody&gt;
+    &lt;frame euler="0 20 0"&gt;   &lt;!-- tilt ramp and box together --&gt;
+      &lt;geom name="ramp" type="box" size="2 1 .05" friction="1.0"/&gt;
+      &lt;body name="box" pos="0 0 .15"&gt;&lt;freejoint/&gt;
+        &lt;geom type="box" size=".1 .1 .1" friction="0.1" mass="1"/&gt;
+      &lt;/body&gt;
+    &lt;/frame&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;
+"""
+
+print("tan(20 deg) =", round(np.tan(np.radians(20)), 3))
+for mix in ["max", "geometric", "min"]:
+    model = mujoco.MjModel.from_xml_string(XML.format(mix=mix))
+    data = mujoco.MjData(model)
+    mujoco.mj_forward(model, data)
+    start = data.body("box").xpos.copy()
+    while data.time &lt; 1.0:
+        mujoco.mj_step(model, data)
+    moved = np.linalg.norm(data.body("box").xpos - start)
+    print(f"fricmix={mix:9s} (opt.fricmix={model.opt.fricmix})  box slid {moved:.3f} m in 1 s")</code></pre>
+<pre class="output">tan(20 deg) = 0.364
+fricmix=max       (opt.fricmix=0)  box slid 0.002 m in 1 s
+fricmix=geometric (opt.fricmix=1)  box slid 0.220 m in 1 s
+fricmix=min       (opt.fricmix=2)  box slid 1.214 m in 1 s</pre>
+<p>With <code>max</code> the combined friction is 1.0 and the box stays put. <code>geometric</code> gives √(1.0 × 0.1) ≈
+0.32: the box creeps (0.22 m in a second matches ½·g(sin 20° − 0.32 cos 20°)·t²). <code>min</code> gives 0.1 and it slides
+fast. Similarly, <code>&lt;option solmix="average|series"&gt;</code> chooses how <code>solref</code>/<code>solimp</code> are
+combined; <code>series</code> models two compliant surfaces in series, so the softer one dominates.</p>
+
+<div class="callout mj4"><div class="callout-title">MuJoCo 4 note</div>
+<p>The old <em>per-geom</em> <code>solmix</code> attribute was removed in 4.1 to free the name for this global option.
+3.x models that set <code>solmix</code> on a geom no longer load (lesson <a href="15-03-porting.html">15.3</a> shows the
+error).</p></div>
+
+<h3>The disc geom (for drawing)</h3>
+<p>4.1 added <code>mjGEOM_DISC</code>, a flat double-sided disc or ring with size <code>[outer radius, inner radius, 0]</code>.
+It is a <em>rendering-only</em> type — like the arrows and lines of lesson <a href="04-09-vis-options-markers.html">4.9</a>,
+you add it to a scene, not to the model XML:</p>
+<pre data-file="examples/ch15/disc_marker.py"><code class="language-python">"""MuJoCo 4.1's mjGEOM_DISC: a flat, double-sided disc or ring for DRAWING (not physics).
+
+Here it marks a drone landing pad: rings drawn into the renderer's scene each frame.
+"""
+from pathlib import Path
+
+import mujoco
+import numpy as np
+from PIL import Image
+
+XML = """
+&lt;mujoco&gt;
+  &lt;visual&gt;&lt;headlight ambient=".4 .4 .4"/&gt;&lt;/visual&gt;
+  &lt;worldbody&gt;
+    &lt;light pos="0 0 3" dir="0 0 -1" directional="true"/&gt;
+    &lt;geom type="plane" size="2 2 .1" rgba=".25 .3 .35 1"/&gt;
+    &lt;body name="crate" pos="0.6 0.4 0.1"&gt;&lt;freejoint/&gt;&lt;geom type="box" size=".1 .1 .1" rgba=".8 .5 .2 1"/&gt;&lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;
+"""
+
+# 1) disc is NOT a geom type you can write in XML ...
+try:
+    mujoco.MjModel.from_xml_string('&lt;mujoco&gt;&lt;worldbody&gt;&lt;geom type="disc" size=".5 .2 0"/&gt;&lt;/worldbody&gt;&lt;/mujoco&gt;')
+except ValueError as e:
+    print("XML geom type='disc' -&gt;", str(e).splitlines()[0])
+
+# 2) ... it is a visual-only shape you add to a scene (size = [outer radius, inner radius, 0])
+model = mujoco.MjModel.from_xml_string(XML)
+data = mujoco.MjData(model)
+mujoco.mj_forward(model, data)
+
+rings = [(0.50, 0.42, [1, 1, 1, 1]), (0.30, 0.22, [1, .8, 0, 1]), (0.10, 0.0, [1, .2, .2, 1])]
+cam = mujoco.MjvCamera()
+cam.lookat[:], cam.distance, cam.azimuth, cam.elevation = [0.1, 0.1, 0], 2.2, 120, -40
+
+with mujoco.Renderer(model, height=360, width=480) as renderer:
+    renderer.update_scene(data, camera=cam)
+    for r_out, r_in, rgba in rings:
+        scn = renderer.scene
+        mujoco.mjv_initGeom(scn.geoms[scn.ngeom], type=mujoco.mjtGeom.mjGEOM_DISC,
+                            size=[r_out, r_in, 0], pos=[0, 0, 0.002],
+                            mat=np.eye(3).ravel(), rgba=np.array(rgba, dtype=np.float32))
+        scn.ngeom += 1
+    image = renderer.render()
+
+out = Path(__file__).resolve().parents[2] / "site" / "img" / "ch15" / "disc_landing_pad.png"
+Image.fromarray(image).save(out)
+print("drew", len(rings), "discs; saved", out.name)</code></pre>
+<pre class="output">XML geom type='disc' -&gt; XML Error: invalid keyword: 'disc'
+drew 3 discs; saved disc_landing_pad.png</pre>
+<figure><img src="../img/ch15/disc_landing_pad.png" alt="A grey floor with a white ring, a yellow ring and a red dot forming a landing-pad target, and an orange crate beside it" width="480">
+<figcaption>Three <code>mjGEOM_DISC</code> markers drawn as a landing pad.</figcaption></figure>
+<p>Writing <code>&lt;geom type="disc"&gt;</code> in XML is an error ("invalid keyword"), which the program shows first.
+For a drone, discs make clear targets, landing pads and waypoint markers.</p>
+
+<h3>Fisheye cameras and lens distortion</h3>
+<p>Cameras gained <code>projection="fisheye"</code> (the Kannala–Brandt model used by OpenCV's fisheye module) and a
+<code>distortion</code> attribute with up to 8 coefficients, in the same order as OpenCV, so calibration results can be
+pasted in. The model side works in 4.1; whether you can <em>see</em> it depends on the renderer:</p>
+<pre data-file="examples/ch15/fisheye_camera.py"><code class="language-python">"""MuJoCo 4.1 fisheye cameras: the model side works today; check which renderer draws them."""
+import mujoco
+import numpy as np
+
+XML = """
+&lt;mujoco&gt;
+  &lt;worldbody&gt;
+    &lt;light pos="0 0 4" dir="0 0 -1" directional="true"/&gt;
+    &lt;geom type="plane" size="5 5 .1" rgba=".3 .35 .4 1"/&gt;
+    &lt;geom type="box" pos="1.5 -0.8 .5" size=".15 .15 .5" rgba=".9 .3 .2 1"/&gt;
+    &lt;geom type="box" pos="1.5 0.8 .5" size=".15 .15 .5" rgba=".2 .7 .3 1"/&gt;
+    &lt;!-- same pose, looking along +x like an FPV drone camera --&gt;
+    &lt;camera name="pinhole" pos="0 0 .6" xyaxes="0 -1 0 0 0 1" fovy="90"/&gt;
+    &lt;camera name="fisheye" pos="0 0 .6" xyaxes="0 -1 0 0 0 1" fovy="90"
+            projection="fisheye" distortion="0.02 -0.01 0 0"/&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;
+"""
+
+model = mujoco.MjModel.from_xml_string(XML)
+data = mujoco.MjData(model)
+mujoco.mj_forward(model, data)
+for cam in range(model.ncam):
+    proj = mujoco.mjtProjection(int(model.cam_projection[cam]))
+    print(f"{model.camera(cam).name:8s} {proj.name:18s} distortion={model.cam_distortion[cam][:4]}")
+
+# 1) The classic OpenGL renderer: does it draw the two cameras differently?
+with mujoco.Renderer(model, 240, 320) as r:
+    r.update_scene(data, camera="pinhole")
+    a = r.render().copy()
+    r.update_scene(data, camera="fisheye")
+    b = r.render().copy()
+print("classic renderer: images identical -&gt;", np.array_equal(a, b))
+
+# 2) The MuJoCo Warp batch renderer (needs an NVIDIA GPU + mujoco-warp)
+try:
+    import mujoco_warp as mjw
+    mjw.put_model(model)
+    print("mujoco_warp accepted the fisheye camera")
+except Exception as e:
+    print("mujoco_warp:", type(e).__name__, e)</code></pre>
+<pre class="output">pinhole  mjPROJ_PERSPECTIVE distortion=[0. 0. 0. 0.]
+fisheye  mjPROJ_FISHEYE     distortion=[ 0.02 -0.01  0.    0.  ]
+classic renderer: images identical -&gt; True
+   Devices:
+     "cpu"      : "AMD64 Family 25 Model 80 Stepping 0, AuthenticAMD"
+     "cuda:0"   : "NVIDIA GeForce RTX 3050 Ti Laptop GPU" (4 GiB, sm_86, mempool enabled)
+   Kernel cache:
+     \\?\C:\Users\you\AppData\Local\NVIDIA\warp\Cache\1.20.0
+mujoco_warp: NotImplementedError ['mjPROJ_FISHEYE'] not supported.</pre>
+<p>The XML compiles and the projection and coefficients are stored in <code>model.cam_projection</code> and
+<code>model.cam_distortion</code>. But the classic OpenGL renderer draws the fisheye camera exactly like the pinhole one
+— the XML reference says lens distortion is "currently ignored by the classic OpenGL renderer" — and the released
+<code>mujoco-warp</code> 4.1.0 refuses the model with <code>NotImplementedError</code>. The MuJoCo changelog's
+"upcoming version" section lists fisheye rendering in the MuJoCo Warp batch renderer, with Filament support planned. So
+in 4.1 you can author and save fisheye cameras, but not yet render them with the released packages.</p>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>FPV and many visual-odometry drone cameras are fisheye lenses. Once rendering support lands, you will be able to
+paste your real camera's OpenCV calibration into the MJCF and train vision policies on correctly distorted images.
+Until then, keep the <code>distortion</code> values in your model; they cost nothing.</p></div>
+
+<h3>Other 4.1 changes</h3>
+<ul>
+<li><strong>Tendons:</strong> wrapping chains over several idler cylinders, and spools (<code>turns</code>) — a drum that
+winds a tendon any number of turns. Cables (spatial tendons with <code>springlength="0 L"</code>) now have a pull-only
+spring-damper.</li>
+<li><strong><code>mju_QP</code></strong>: a small dense quadratic-program solver in the utility library.</li>
+<li><strong>ROS paths:</strong> an optional resource-provider plugin, <code>plugin/package_uri</code>, that resolves
+<code>package://</code> URIs (built from source; see lesson <a href="14-04-urdf-mjcf.html">14.4</a>).</li>
+<li><strong>Removed:</strong> <code>mjContact.H</code>; rendering changes in Filament (colours as linear values), and
+orthographic free cameras now zoom with distance.</li>
+</ul>
+
+<h2>Summary</h2>
+<ul>
+<li><code>mujoco</code> = metapackage over <code>mujoco-core</code> + <code>mujoco-studio</code>; lean installs with
+<code>mujoco-core</code> or <code>mujoco-core[rendering]</code>; Python ≥ 3.11.</li>
+<li>MuJoCo Studio: <code>mujoco-studio model.xml</code> (native) or <code>--gfx=web</code> (browser).</li>
+<li>4.0: speculative contacts, elasto-plasticity, <code>xiquat</code>/<code>geom_xquat</code>/<code>site_xquat</code>,
+<code>composite</code> removed.</li>
+<li>4.1: ~1.4× faster CPU, global <code>fricmix</code>/<code>solmix</code>, rendering-only disc geom, fisheye cameras
+(authoring only for now), tendon spools.</li>
+</ul>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>You build a Docker image for headless RL training and need
+neither a window nor offscreen images. Which package do you install?</p>
+<details class="solution"><summary>Show Solution</summary><p><code>pip install mujoco-core</code> — the C library and
+bindings with only NumPy as a dependency. Add <code>[rendering]</code> if you later need <code>mujoco.Renderer</code>.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>Two geoms with friction 0.8 and 0.2 touch. What is the combined
+sliding friction under <code>fricmix</code> = max, geometric and min?</p>
+<details class="solution"><summary>Show Solution</summary><p>0.8, √(0.8 × 0.2) = 0.4, and 0.2.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>Why does this fail, and how do you draw the ring instead?
+<code>&lt;geom type="disc" size=".3 .2 0"/&gt;</code></p>
+<details class="solution"><summary>Show Solution</summary><p><code>disc</code> is a rendering-only geom type, not an MJCF
+geom type, so the parser reports "invalid keyword: 'disc'". Add it to the scene with
+<code>mujoco.mjv_initGeom(scene.geoms[scene.ngeom], type=mujoco.mjtGeom.mjGEOM_DISC, size=[.3, .2, 0], ...)</code> and
+increment <code>scene.ngeom</code>, as in <code>disc_marker.py</code> (or use the viewer's <code>user_scn</code>).</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

@@ -1,0 +1,25 @@
+<!-- Lesson 17.4: the chapter-11 quadrotor in a long corridor of pillars, with fog and haze.
+     fogstart / fogend are multiples of the model extent (model.stat.extent, 20 m here),
+     so fogstart="0.15" fogend="1.25" means fog from 3 m to 25 m in front of the camera. -->
+<mujoco model="fog corridor">
+  <include file="../ch11/quadrotor.xml"/>
+
+  <statistic extent="20" center="15 0 1"/>
+
+  <visual>
+    <map fogstart="0.15" fogend="1.25" haze="0.6"/>
+    <rgba fog="0.72 0.76 0.8 1" haze="0.72 0.76 0.8 1"/>
+  </visual>
+
+  <worldbody>
+    <!-- pillars every 4 m, alternating left and right of the flight line y = 0 -->
+    <geom name="p1" type="cylinder" pos=" 4  1.2 1.5" size="0.25 1.5" rgba="0.85 0.3 0.25 1"/>
+    <geom name="p2" type="cylinder" pos=" 8 -1.2 1.5" size="0.25 1.5" rgba="0.25 0.5 0.85 1"/>
+    <geom name="p3" type="cylinder" pos="12  1.2 1.5" size="0.25 1.5" rgba="0.95 0.75 0.2 1"/>
+    <geom name="p4" type="cylinder" pos="16 -1.2 1.5" size="0.25 1.5" rgba="0.3 0.75 0.4 1"/>
+    <geom name="p5" type="cylinder" pos="20  1.2 1.5" size="0.25 1.5" rgba="0.85 0.3 0.25 1"/>
+    <geom name="p6" type="cylinder" pos="24 -1.2 1.5" size="0.25 1.5" rgba="0.25 0.5 0.85 1"/>
+    <!-- a wall across the corridor: the forward rangefinder's target -->
+    <geom name="wall" type="box" pos="30 0 2" size="0.2 4 2" rgba="0.6 0.55 0.5 1"/>
+  </worldbody>
+</mujoco>

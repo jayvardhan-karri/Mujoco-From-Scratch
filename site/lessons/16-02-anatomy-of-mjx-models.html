@@ -1,0 +1,505 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="16.2">
+<article class="lesson">
+
+<p>In lesson <a href="13-05-gpu-sim.html">13.5</a> the Go2's <code>scene_mjx.xml</code> ran three times faster on the
+GPU than the normal <code>scene.xml</code>, and you were told it has "sphere-only collision geometry, a pyramidal cone and
+fewer solver iterations". That is the summary. In this lesson you open three real Menagerie pairs — the Unitree Go2,
+the Unitree G1 humanoid and the Franka Panda arm — and look at <em>every</em> change, with a script that measures what
+each change does. By the end you should be able to read any <code>*_mjx.xml</code> file and know why each line is
+there, which is exactly what you need in lesson <a href="16-04-gpu-friendly-models.html">16.4</a> to convert your own
+drone.</p>
+
+<p>As in chapter <a href="09-01-menagerie-intro.html">9</a>, the scripts find Menagerie in
+<code>third_party/mujoco_menagerie</code>; if you don't have the clone, <code>pip install mujoco-menagerie</code> gives
+you the same files.</p>
+
+<h2>Where a GPU spends its time on collisions</h2>
+
+<p>Recall from lesson <a href="06-01-contact-model.html">6.1</a> that collision detection has two phases. The
+<strong>broad phase</strong> cheaply rules out pairs of geoms that are obviously far apart; the <strong>narrow
+phase</strong> computes the exact contact points for the pairs that are left. Which pairs are considered at all is
+decided by the rules of lesson <a href="06-02-collision-filtering.html">6.2</a>: geoms on the same body never collide,
+parent and child bodies are filtered, <code>contype</code>/<code>conaffinity</code> bits must match, and
+<code>&lt;exclude&gt;</code> and <code>&lt;pair&gt;</code> elements override the rest. Every pair that survives these
+rules is a <strong>candidate pair</strong>: a pair the engine must look at on every step.</p>
+
+<p>On the CPU, a far-apart candidate pair costs almost nothing. On a GPU three things make the same model much more
+expensive (lesson <a href="16-01-how-gpu-sim-works.html">16.1</a> explains the lockstep execution behind them):</p>
+
+<ol>
+<li><strong>The number of candidate pairs.</strong> MuJoCo Warp checks every candidate pair in every world on every
+step (a quick bounding-volume test, then the narrow phase for the survivors). MJX's JAX implementation goes further:
+JAX needs arrays of fixed size, so it runs the narrow phase on <em>every</em> candidate pair and reserves contact slots
+and solver rows for all of them, touching or not. You will measure this below.</li>
+<li><strong>The kind of collider.</strong> MuJoCo Warp has short analytic <em>primitive</em> functions for easy pairs
+(plane–sphere, sphere–capsule, capsule–box…) and a general <em>convex</em> algorithm (GJK/EPA, an iterative search)
+for the rest: meshes, cylinders against most shapes, boxes against boxes. Convex collisions are slower, take a long
+time to compile, and inside a group of GPU threads the fast pairs wait for the slowest. Meshes with thousands of
+vertices are the worst case.</li>
+<li><strong>The size of the constraint problem.</strong> Every contact adds rows to the solver: 1 for condim 1, 4
+for condim 3 with a pyramidal cone, more for condim 4 and 6. The solver then iterates over all of them, and with
+thousands of worlds in lockstep the batch waits for its slowest world.</li>
+</ol>
+
+<p>Everything Menagerie changes in an <code>_mjx</code> file attacks one of these three costs — or changes the robot
+for reinforcement learning, which is a different story we will separate as we go.</p>
+
+<h2>A tool to compare two models</h2>
+
+<p>The helper module <code>examples/ch16/gpulib.py</code> (used by several chapter-16 scripts) contains
+<code>candidate_pairs(m)</code>, which applies the filtering rules of lesson 6.2 to a compiled model, and two lookup
+functions that read the collision tables of the installed MuJoCo Warp and MJX packages (lesson
+<a href="16-03-feature-support.html">16.3</a> shows where those tables live). On top of it,
+<code>compare_models.py</code> loads a normal scene and its <code>_mjx</code> scene and prints them side by side.
+<code>max_contacts</code> runs 500 steps (1 s at the Go2's timestep) from keyframe 0 and records the largest number of contacts
+(<code>ncon</code>) and constraint rows (<code>nefc</code>) seen; we use those numbers again in lesson 16.4 to size
+MuJoCo Warp's buffers.</p>
+
+<pre data-file="examples/ch16/compare_models.py"><code class="language-python">"""Lesson 16.2: what changes between a Menagerie robot and its GPU-friendly "_mjx" variant?
+
+    python examples/ch16/compare_models.py            # Go2, G1 and Panda, side by side
+    python examples/ch16/compare_models.py --diff go2 # also print the key lines of the XML diff
+
+Loads both scenes (robot + floor), prints a table of everything that matters for GPU speed, and
+optionally the lines of the robot XML diff that touch collisions, solver options or actuators.
+"""
+import argparse
+import difflib
+import re
+from collections import Counter
+from pathlib import Path
+
+import mujoco
+import numpy as np
+
+import gpulib  # examples/ch16/gpulib.py
+
+MENAGERIE = Path(__file__).resolve().parents[2] / "third_party" / "mujoco_menagerie"
+#        name     folder                normal scene   mjx scene         normal robot   mjx robot
+PAIRS = {"go2":   ("unitree_go2",        "scene.xml",   "scene_mjx.xml",  "go2.xml",     "go2_mjx.xml"),
+         "g1":    ("unitree_g1",         "scene.xml",   "scene_mjx.xml",  "g1.xml",      "g1_mjx.xml"),
+         "panda": ("franka_emika_panda", "scene.xml",   "mjx_scene.xml",  "panda.xml",   "mjx_panda.xml")}
+KEYWORDS = re.compile(r"&lt;option|&lt;flag|iterations|cone|contype|conaffinity|condim|&lt;pair|&lt;exclude|"
+                      r"class=\"collision|default class=\"(collision|visual|foot)|&lt;motor|&lt;position|&lt;general|"
+                      r"type=\"(mesh|box|sphere|capsule|cylinder)\"|max_contact")
+
+
+def enum_name(enum, value):
+    return enum(int(value)).name.split("_", 1)[1].lower()
+
+
+def counts(items):
+    """Counter -&gt; 'a x3, b x1' (most common first)."""
+    return ", ".join(f"{k} x{n}" for k, n in Counter(items).most_common())
+
+
+def max_contacts(m, nstep=500):
+    """Most contacts / constraint rows seen in nstep steps from keyframe 0 (helps size nconmax/njmax)."""
+    d = mujoco.MjData(m)
+    mujoco.mj_resetDataKeyframe(m, d, 0)
+    ncon = nefc = 0
+    for _ in range(nstep):
+        mujoco.mj_step(m, d)
+        ncon, nefc = max(ncon, d.ncon), max(nefc, d.nefc)
+    return ncon, nefc
+
+
+def summary(m):
+    col = gpulib.collision_geoms(m)
+    pairs = gpulib.pair_type_counts(m)
+    convex = sum(n for (a, b), n in pairs.items() if gpulib.warp_collider(a, b) != "primitive")
+    no_mjx = sum(n for (a, b), n in pairs.items() if not gpulib.mjx_has_collider(a, b))
+    col_mesh = [int(m.geom_dataid[g]) for g in col if m.geom_type[g] == mujoco.mjtGeom.mjGEOM_MESH]
+    ncon, nefc = max_contacts(m)
+    acts = [f"{enum_name(mujoco.mjtGain, m.actuator_gaintype[i])}/{enum_name(mujoco.mjtBias, m.actuator_biastype[i])}"
+            for i in range(m.nu)]
+    return {
+        "timestep [s]": f"{m.opt.timestep:g}",
+        "integrator": enum_name(mujoco.mjtIntegrator, m.opt.integrator),
+        "cone": enum_name(mujoco.mjtCone, m.opt.cone),
+        "solver": enum_name(mujoco.mjtSolver, m.opt.solver),
+        "iterations / ls_iterations": f"{m.opt.iterations} / {m.opt.ls_iterations}",
+        "eulerdamp": "off" if m.opt.disableflags &amp; mujoco.mjtDisableBit.mjDSBL_EULERDAMP else "on",
+        "geoms (all)": m.ngeom,
+        "collision geoms": len(col),
+        "collision geom types": counts(gpulib.type_name(m.geom_type[g]) for g in col),
+        "contype/conaffinity": counts(f"{m.geom_contype[g]}/{m.geom_conaffinity[g]}" for g in col),
+        "condim (geoms)": counts(int(m.geom_condim[g]) for g in col),
+        "explicit pairs / excludes": f"{m.npair} / {m.nexclude}",
+        "candidate pairs": sum(pairs.values()),
+        "  of which Warp 'convex'": convex,
+        "  of which MJX-JAX can't do": no_mjx,
+        "collision meshes (max verts)": f"{len(col_mesh)} ({max((m.mesh_vertnum[i] for i in col_mesh), default=0)})",
+        "nconmax / njmax in XML": f"{m.nconmax} / {m.njmax}",
+        "max ncon / nefc in 1 s": f"{ncon} / {nefc}" if m.nkey else "(no keyframe)",
+        "actuators (gain/bias)": counts(acts),
+    }
+
+
+def key_diff(name, limit=24):
+    folder, _, _, normal, mjx_file = PAIRS[name]
+    a = (MENAGERIE / folder / normal).read_text().splitlines()
+    b = (MENAGERIE / folder / mjx_file).read_text().splitlines()
+    print(f"\n--- {normal}\n+++ {mjx_file}   (only changed lines about collisions/solver/actuators)")
+    shown = 0
+    for line in difflib.unified_diff(a, b, lineterm="", n=0):
+        if line[:1] in "+-" and not line.startswith(("+++", "---")) and KEYWORDS.search(line):
+            print(line if len(line) &lt; 110 else line[:107] + "...")
+            shown += 1
+            if shown == limit:
+                print("... (truncated)")
+                break
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--diff", choices=list(PAIRS), help="also show the key XML diff of this robot")
+    args = parser.parse_args()
+    for name, (folder, scene, scene_mjx, _, _) in PAIRS.items():
+        left = summary(mujoco.MjModel.from_xml_path(str(MENAGERIE / folder / scene)))
+        right = summary(mujoco.MjModel.from_xml_path(str(MENAGERIE / folder / scene_mjx)))
+        print(f"\n{folder}: {scene}  vs  {scene_mjx}")
+        for key in left:
+            mark = " " if left[key] == right[key] else "*"
+            print(f"{mark} {key:29s} {str(left[key]):38s} | {right[key]}")
+    if args.diff:
+        key_diff(args.diff)</code></pre>
+
+<p>Run it from the project root (it takes about 20 s, most of it importing JAX and MuJoCo Warp to read their
+tables). Lines marked <code>*</code> differ between the two variants:</p>
+
+<pre data-label="run"><code class="language-powershell">.venv\Scripts\python.exe examples\ch16\compare_models.py --diff go2</code></pre>
+
+<pre class="output">unitree_go2: scene.xml  vs  scene_mjx.xml
+  timestep [s]                  0.002                                  | 0.002
+  integrator                    euler                                  | euler
+* cone                          elliptic                               | pyramidal
+  solver                        newton                                 | newton
+* iterations / ls_iterations    100 / 50                               | 1 / 5
+* eulerdamp                     on                                     | off
+  geoms (all)                   57                                     | 57
+  collision geoms               24                                     | 24
+* collision geom types          cylinder x13, box x5, sphere x5, plane x1 | sphere x23, plane x1
+  contype/conaffinity           1/1 x24                                | 1/1 x24
+  condim (geoms)                1 x19, 6 x4, 3 x1                      | 1 x19, 6 x4, 3 x1
+  explicit pairs / excludes     0 / 0                                  | 0 / 0
+  candidate pairs               233                                    | 233
+*   of which Warp 'convex'      128                                    | 0
+*   of which MJX-JAX can't do   48                                     | 0
+  collision meshes (max verts)  0 (0)                                  | 0 (0)
+  nconmax / njmax in XML        -1 / -1                                | -1 / -1
+* max ncon / nefc in 1 s        17 / 75                                | 4 / 40
+* actuators (gain/bias)         fixed/none x12                         | fixed/affine x12
+
+unitree_g1: scene.xml  vs  scene_mjx.xml
+* timestep [s]                  0.002                                  | 0.004
+  integrator                    implicitfast                           | implicitfast
+  cone                          pyramidal                              | pyramidal
+  solver                        newton                                 | newton
+* iterations / ls_iterations    100 / 50                               | 5 / 8
+* eulerdamp                     on                                     | off
+* geoms (all)                   72                                     | 63
+* collision geoms               37                                     | 1
+* collision geom types          mesh x24, sphere x8, cylinder x4, plane x1 | plane x1
+* contype/conaffinity           1/1 x37                                | 1/1 x1
+* condim (geoms)                3 x37                                  | 3 x1
+* explicit pairs / excludes     0 / 0                                  | 49 / 0
+* candidate pairs               615                                    | 49
+*   of which Warp 'convex'      531                                    | 1
+*   of which MJX-JAX can't do   88                                     | 0
+* collision meshes (max verts)  24 (25663)                             | 0 (0)
+  nconmax / njmax in XML        -1 / -1                                | -1 / -1
+* max ncon / nefc in 1 s        8 / 61                                 | 12 / 77
+  actuators (gain/bias)         fixed/affine x29                       | fixed/affine x29
+
+franka_emika_panda: scene.xml  vs  mjx_scene.xml
+* timestep [s]                  0.002                                  | 0.005
+  integrator                    implicitfast                           | implicitfast
+  cone                          pyramidal                              | pyramidal
+  solver                        newton                                 | newton
+* iterations / ls_iterations    100 / 50                               | 5 / 8
+* eulerdamp                     on                                     | off
+* geoms (all)                   82                                     | 81
+* collision geoms               24                                     | 4
+* collision geom types          mesh x13, box x10, plane x1            | box x2, plane x1, capsule x1
+* contype/conaffinity           1/1 x24                                | 0/3 x2, 1/1 x1, 0/1 x1
+* condim (geoms)                3 x24                                  | 3 x4
+  explicit pairs / excludes     0 / 1                                  | 0 / 1
+* candidate pairs               205                                    | 3
+*   of which Warp 'convex'      183                                    | 0
+    of which MJX-JAX can't do   0                                      | 0
+* collision meshes (max verts)  13 (1062)                              | 0 (0)
+  nconmax / njmax in XML        -1 / -1                                | -1 / -1
+* max ncon / nefc in 1 s        0 / 2                                  | (no keyframe)
+  actuators (gain/bias)         fixed/affine x8                        | fixed/affine x8</pre>
+
+<p>Let's go through the robots one at a time.</p>
+
+<h2>Unitree Go2: same pairs, cheaper shapes</h2>
+
+<figure><img src="../img/ch16/collision_go2.png" alt="Go2 normal model with boxes and cylinders as colliders, next to the MJX variant where every collider is a red sphere" width="660"><figcaption>Everything that can collide, coloured by geom type (other geoms are faint ghosts).
+Left: <code>scene.xml</code>. Right: <code>scene_mjx.xml</code> — every collider is a sphere. Made by
+<code>examples/ch16/render_collision_geoms.py</code>.</figcaption></figure>
+
+<p>Surprise number one: the count of collision geoms (24) and of candidate pairs (233) is <em>the same</em> in both
+files. Menagerie did not remove pairs for the Go2; it changed what each pair costs. In the normal model 128 of the 233
+pairs need MuJoCo Warp's convex collider (cylinder–cylinder, cylinder–box, box–box) and 48 (cylinder–box) have no
+MJX-JAX collider at all — that model cannot even be loaded by MJX, as lesson 16.3 will show. In the
+<code>_mjx</code> model every pair is sphere–sphere or plane–sphere, the cheapest contacts there are.</p>
+
+<p>Here is the start of the robot-file diff (<code>go2.xml</code> → <code>go2_mjx.xml</code>), filtered to lines about
+collisions, solver options and actuators:</p>
+
+<pre class="output">--- go2.xml
++++ go2_mjx.xml   (only changed lines about collisions/solver/actuators)
+-  &lt;option cone="elliptic" impratio="100"/&gt;
++  &lt;option cone="pyramidal" impratio="100" iterations="1" ls_iterations="5"&gt;
++    &lt;flag eulerdamp="disable"/&gt;
+-      &lt;motor ctrlrange="-23.7 23.7"/&gt;
++      &lt;general forcerange="-24 24" biastype="affine" gainprm="50 0 0" biasprm="0 -50 -0.5"/&gt;
++        &lt;general ctrlrange="-0.9472 0.9472"/&gt;
++        &lt;general ctrlrange="-1.4 2.5"/&gt;
++        &lt;general ctrlrange="-0.4236 2.5"/&gt;
+-        &lt;motor ctrlrange="-45.43 45.43"/&gt;
++        &lt;general ctrlrange="-2.6227 -0.84776" forcerange="-45.43 45.43"/&gt;
+-          &lt;geom size="0.022" pos="-0.002 0 -0.213" priority="1" solimp="0.015 1 0.022" condim="6"
++          &lt;geom size="0.0175" pos="-0.002 0 -0.213" priority="1" solimp="0.015 1 0.031" condim="6"
+-      &lt;geom size="0.1881 0.04675 0.057" type="box" class="collision"/&gt;
+-      &lt;geom size="0.05 0.045" pos="0.285 0 0.01" type="cylinder" class="collision"/&gt;
++      &lt;geom size="0.057 0.04675 0.057" class="collision"/&gt;
++      &lt;geom size="0.05 0.045" pos="0.285 0 0.01" class="collision"/&gt;
+-        &lt;geom size="0.046 0.02" pos="0 0.08 0" quat="1 1 0 0" type="cylinder" class="collision"/&gt;
+...</pre>
+
+<p>Line by line:</p>
+<ul>
+<li><strong><code>cone="elliptic"</code> → <code>"pyramidal"</code>.</strong> Both are supported on the GPU, but a
+pyramidal cone turns friction into plain linear constraints that the solver handles with fewer, simpler operations
+(lesson <a href="06-03-friction.html">6.3</a>). It is the default cone of MuJoCo and of most GPU models.</li>
+<li><strong><code>iterations="1" ls_iterations="5"</code></strong> instead of the defaults 100 and 50. The Newton solver
+usually gets close in very few iterations, and warm-starting from the previous step's solution does the rest. With one
+iteration, every world costs the same and nothing waits for a slow world. The price is accuracy: MuJoCo Warp prints
+"solver iterations limit reached" for this model (lesson 16.3), and contacts are a little softer and more
+"springy" than in the CPU model.</li>
+<li><strong><code>&lt;flag eulerdamp="disable"/&gt;</code></strong>. With the Euler integrator, MuJoCo normally
+treats joint damping implicitly, which needs an extra factorization per step. Disabling it saves that work; the
+damping is small enough here to stay stable without it.</li>
+<li><strong>Geoms without <code>type=</code>.</strong> Look closely: <code>&lt;geom size="0.057 0.04675 0.057"
+class="collision"/&gt;</code> used to be a box. The default geom type is <code>sphere</code>, so dropping
+<code>type</code> turns it into a sphere of radius 0.057 — the other two numbers are simply ignored. The thighs went
+from a long box to a small sphere at the knee. It is a compact (if sneaky) way to write it; the picture above shows
+the result.</li>
+<li><strong>Smaller feet with a different <code>solimp</code></strong> (radius 0.022 → 0.0175 m). The file doesn't say
+why; most likely the contact was retuned together with the one-iteration solver. When you see a change like this,
+treat it as tuning, not as a rule.</li>
+<li><strong><code>&lt;motor&gt;</code> → position-style <code>&lt;general&gt;</code></strong> (gain 50, bias −50·q − 0.5·q̇,
+torque limited to ±24 N·m) and <code>frictionloss</code> removed from the joints. These are <em>not</em> GPU changes.
+They make the model match how the RL policies of MuJoCo Playground are trained: the policy outputs joint targets
+and a PD controller runs inside the simulator (lesson <a href="12-02-standing.html">12.2</a> did the same by hand).
+Frictionloss adds constraint rows, so removing it does also save solver work.</li>
+</ul>
+
+<p>One more line of the table needs care: "max ncon / nefc in 1 s" is 17/75 for <code>scene.xml</code> and 4/40 for
+<code>scene_mjx.xml</code>. That is not only geometry — the normal Go2 has torque motors with zero control, so it
+collapses onto the floor and its body touches down; the MJX Go2 holds its pose with its position actuators and only
+its four feet touch. Compare models in the same situation before you draw conclusions.</p>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div><p>A GPU-friendly model is mostly about
+<em>which pairs exist</em> and <em>what shape each pair is</em>. The visual meshes can stay as detailed as you like —
+they are never part of a pair.</p></div>
+
+<h2>Unitree G1: from 615 pairs to 49 hand-picked ones</h2>
+
+<figure><img src="../img/ch16/collision_g1.png" alt="G1 normal model colliding with green meshes, next to the MJX variant colliding with orange capsules and two red spheres" width="660"><figcaption>G1 colliders. Left: 24 collision meshes (green) plus spheres and cylinders.
+Right: capsules, two spheres and small foot boxes, used only through 49 explicit pairs.</figcaption></figure>
+
+<p>The humanoid shows the second big pattern. The normal <code>g1.xml</code> collides with 24 meshes, the largest
+with 25,663 vertices, giving 615 candidate pairs of which 531 need the convex collider and 88 (cylinder–mesh) are
+impossible in MJX. The <code>_mjx</code> version does three things:</p>
+
+<ol>
+<li><strong>Every geom has <code>contype="0" conaffinity="0"</code></strong> (set once in the
+<code>g1</code> default class: <code>&lt;geom condim="1" contype="0" conaffinity="0"/&gt;</code>). So no pair is created
+by the bit rules — even the floor's bits find no partner. The table's "collision geoms: 1" is just the floor.</li>
+<li><strong>Collision shapes are capsules</strong> (plus a sphere for the pelvis and head and a box per foot), drawn
+around the limbs in a separate <code>collision</code> class in group 3.</li>
+<li><strong>The contacts that matter are listed explicitly</strong> in <code>scene_mjx.xml</code> with
+<code>&lt;contact&gt;&lt;pair&gt;</code>: three foot capsules per foot against the floor, other body parts against the
+floor (for falls), and a few self-collision pairs that a walking humanoid can really hit (hand–thigh, shin–shin, foot–
+shin…). 49 pairs in total, almost all primitive.</li>
+</ol>
+
+<pre data-label="unitree_g1/scene_mjx.xml (excerpt)"><code class="language-xml">  &lt;contact&gt;
+    &lt;!-- left foot - floor --&gt;
+    &lt;pair name="left_foot1_floor" geom1="left_foot1_collision" geom2="floor" solref="0.008 1" friction="1 1"
+      condim="3"/&gt;
+    ...
+    &lt;pair name="left_hand_left_thigh" geom1="left_hand_collision" geom2="left_thigh_collision" condim="1"/&gt;
+    ...
+    &lt;pair name="left_shin_floor" geom1="left_shin_collision" geom2="floor" condim="3"/&gt;</code></pre>
+
+<p>Explicit pairs give you full control: each pair carries its own <code>condim</code>, <code>friction</code>,
+<code>solref</code> (lesson <a href="06-04-solref-solimp.html">6.4</a>). Self-collisions use <code>condim="1"</code>
+(frictionless: one solver row instead of four), floor contacts use <code>condim="3"</code>. The price is that you must
+think of every contact that can happen; a pair you forget simply doesn't exist, and the hand will pass through the
+torso if you didn't list it.</p>
+
+<p>The options change too: <code>timestep=".004"</code> (twice the default: half as many steps per simulated second),
+<code>iterations="5" ls_iterations="8"</code>, and <code>eulerdamp</code> disabled. The position-actuator gains drop
+from kp = 500 to 75 (and 20 for the ankles) — again an RL choice, softer joints that are easier to learn on and
+transfer to the real robot.</p>
+
+<h2>Franka Panda: only what touches the object</h2>
+
+<figure><img src="../img/ch16/collision_panda.png" alt="Panda normal model with every link colliding as a green mesh, next to the MJX variant where only an orange capsule at the hand and two small boxes at the fingertips collide" width="660"><figcaption>Panda colliders. The MJX arm still has its collision meshes, but they are
+switched off; only the hand capsule and two fingertip pads can collide.</figcaption></figure>
+
+<p>The arm shows the most aggressive pattern: <strong>delete every contact the task doesn't need</strong>.
+<code>mjx_panda.xml</code> keeps the collision meshes in the file, but their default class sets
+<code>contype="0" conaffinity="0"</code>, so they are inert. What remains: a capsule around the hand and two fingertip
+boxes. With the floor that gives 3 candidate pairs instead of 205. <code>mjx_single_cube.xml</code>, the
+pick-up-a-cube scene used by MuJoCo Playground, adds a cube with <code>contype="2" conaffinity="1"</code>. It collides
+with the fingertip pads (their <code>conaffinity="3"</code> shares bit 2 with the cube's contype) and with the floor
+(floor contype 1 &amp; cube conaffinity 1), but not with the hand capsule (contype 0, conaffinity 1) — collision bits
+used as a fine-grained filter.</p>
+
+<p>Two more lines in <code>mjx_scene.xml</code>:</p>
+
+<pre data-label="franka_emika_panda/mjx_scene.xml (excerpt)"><code class="language-xml">  &lt;option timestep="0.005" iterations="5" ls_iterations="8" integrator="implicitfast"&gt;
+    &lt;flag eulerdamp="disable"/&gt;
+  &lt;/option&gt;
+
+  &lt;custom&gt;
+    &lt;numeric data="12" name="max_contact_points"/&gt;
+  &lt;/custom&gt;</code></pre>
+
+<p>The <code>max_contact_points</code> custom number is read only by MJX's JAX implementation: it keeps at most the 12
+deepest contacts, so the solver size stays bounded (a sibling option, <code>max_geom_pairs</code>, keeps only the
+closest pairs of each type). MuJoCo Warp ignores it; there you bound contacts with <code>make_data(nconmax=…,
+njmax=…)</code> instead. Also note that the gripper changed from a tendon-driven actuator to one acting on a finger
+joint, and all actuators became softer <code>&lt;position&gt;</code> actuators — RL choices again.</p>
+
+<h2>Why the pair count matters so much in MJX</h2>
+
+<p>Claim 1 at the top said MJX reserves contact slots for every candidate pair. You can check it in a few lines:
+<code>mjx.make_data</code> has to create all arrays with their final size, before any step has run.</p>
+
+<pre data-file="examples/ch16/mjx_contact_slots.py"><code class="language-python">"""Lesson 16.2: MJX (JAX) reserves a contact slot for every candidate pair, touching or not.
+
+JAX needs fixed array shapes, so mjx.make_data sizes the contact and constraint arrays from the
+model alone, and every step runs the collision function on every candidate pair.
+"""
+from pathlib import Path
+
+import mujoco
+from mujoco import mjx
+
+ROOT = Path(__file__).resolve().parents[2]
+MENAGERIE = ROOT / "third_party" / "mujoco_menagerie"
+MODELS = [ROOT / "examples/ch11/quadrotor.xml", ROOT / "examples/ch16/quadrotor_gpu.xml",
+          MENAGERIE / "unitree_go2/scene_mjx.xml", MENAGERIE / "unitree_g1/scene_mjx.xml",
+          MENAGERIE / "franka_emika_panda/mjx_scene.xml"]
+
+print(f"{'model':32s} {'contact slots':&gt;13s} {'constraint rows':&gt;16s}")
+for path in MODELS:
+    m = mujoco.MjModel.from_xml_path(str(path))
+    d = mjx.make_data(m)                         # JAX implementation (the default on this machine)
+    name = f"{path.parent.name}/{path.name}"
+    print(f"{name:32s} {d._impl.contact.dist.shape[0]:13d} {d._impl.efc_J.shape[0]:16d}")</code></pre>
+
+<pre class="output">model                            contact slots  constraint rows
+ch11/quadrotor.xml                          44              176
+ch16/quadrotor_gpu.xml                       8               32
+unitree_go2/scene_mjx.xml                  233              968
+unitree_g1/scene_mjx.xml                    77              267
+franka_emika_panda/mjx_scene.xml            10               50</pre>
+
+<p>The chapter-11 quadrotor has 16 candidate pairs (all against the floor), and since MJX's box–plane function returns up
+to 4 contacts, cylinder–plane 3 and capsule–plane 2, it reserves 4·4 + 4·3 + 8·2 = 44 contacts and 176 solver rows — for a drone that spends most of
+its life in the air with zero contacts. Its GPU-friendly version from lesson 16.4 needs 8 and 32. The Go2's 233
+sphere pairs still cost 968 rows; that is the price of keeping self-collisions between the legs. (<code>_impl</code>
+is a private attribute — fine for looking, don't build on it.)</p>
+
+<div class="callout note"><div class="callout-title">Note</div><p>MuJoCo Warp works differently: it keeps a shared
+pool of contacts for all worlds, fills it only with real contacts, and its solver skips empty rows. Candidate pairs
+still cost a broad-phase test per world per step, but non-touching pairs don't grow the solver. The MJX documentation
+says the Warp implementation "mitigates" most of MJX's contact-related sharp bits for this reason.</p></div>
+
+<h2>The patterns, in one table</h2>
+
+<table>
+<tr><th>Change you will see in <code>_mjx</code> files</th><th>Cost it attacks</th><th>What you give up</th></tr>
+<tr><td>Meshes / cylinders / boxes → spheres and capsules</td><td>convex collider → primitive; compile time</td><td>shape accuracy (edges, flat feet)</td></tr>
+<tr><td>Visual geoms <code>contype="0" conaffinity="0"</code> (often all geoms)</td><td>number of candidate pairs</td><td>nothing, if done right</td></tr>
+<tr><td>Explicit <code>&lt;pair&gt;</code> list for the contacts that matter</td><td>number of pairs; per-pair condim/friction</td><td>forgotten pairs don't exist</td></tr>
+<tr><td><code>condim="1"</code> for self-collisions</td><td>solver rows (1 instead of 4)</td><td>friction on those contacts</td></tr>
+<tr><td><code>cone="pyramidal"</code></td><td>simpler solver math</td><td>slightly different friction behaviour</td></tr>
+<tr><td><code>iterations</code> 1–5, <code>ls_iterations</code> 5–8</td><td>solver time; slowest world</td><td>accuracy, softer contacts</td></tr>
+<tr><td>Larger <code>timestep</code> (0.004–0.005)</td><td>steps per simulated second</td><td>stability margin (lesson <a href="06-06-integrators-stability.html">6.6</a>)</td></tr>
+<tr><td><code>eulerdamp="disable"</code></td><td>one factorization per step (Euler only)</td><td>stability with large damping</td></tr>
+<tr><td><code>max_contact_points</code> / <code>max_geom_pairs</code></td><td>MJX-JAX contact buffer size</td><td>far or shallow contacts</td></tr>
+<tr><td>Position actuators, lower gains, no frictionloss</td><td>(RL design, not GPU)</td><td>— the robot behaves differently</td></tr>
+</table>
+
+<div class="callout warning"><div class="callout-title">Warning</div><p>An <code>_mjx</code> model is a
+<em>different model</em> of the same robot. Spheres instead of boxes, one solver iteration and softer gains all change
+the physics. That is acceptable for training a policy (domain randomization covers much worse), but measure it: lesson
+<a href="16-06-verify-gpu-vs-cpu.html">16.6</a> shows how to compare a GPU model against the CPU original.</p></div>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div><p>A drone is the easy case: in flight it has
+no contacts at all, so the only cost is the candidate pairs it checks every step. That is why our chapter-11
+quadrotor's 16 floor pairs (44 MJX contact slots) can shrink to 8 cheap sphere pairs without changing how it flies.
+You will do exactly that in lesson 16.4.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>The Go2's normal and MJX scenes both have 233 candidate
+pairs. So why is the MJX variant three times faster on the GPU?</p>
+<details class="solution"><summary>Show Solution</summary><p>Because the cost of a pair depends on its shapes. In
+the normal model 128 pairs need MuJoCo Warp's iterative convex collider (cylinders and boxes); in the MJX model every
+pair is sphere–sphere or plane–sphere, solved by a few lines of analytic code. The MJX model also uses a pyramidal cone
+and one solver iteration, so the constraint solve is cheaper too.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>What shape is this geom, and how big?
+<code>&lt;geom size="0.1 0.2 0.3"/&gt;</code></p>
+<details class="solution"><summary>Show Solution</summary><p>A sphere of radius 0.1 m. The default geom type is
+<code>sphere</code>, which uses only the first size value; the other two are ignored. <code>go2_mjx.xml</code> uses this
+to turn boxes into spheres by deleting <code>type="box"</code>.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>In <code>g1_mjx.xml</code> every geom has
+<code>contype="0" conaffinity="0"</code>. How can the robot stand on the floor at all?</p>
+<details class="solution"><summary>Show Solution</summary><p>Through the explicit <code>&lt;pair&gt;</code> elements
+in <code>scene_mjx.xml</code>. Pairs listed in <code>&lt;contact&gt;</code> are always checked, regardless of
+<code>contype</code>/<code>conaffinity</code> (lesson 6.2). The bits only control the automatically generated
+pairs, and those are switched off completely.</p></details></div>
+
+<div class="question"><p><strong>Question #4</strong></p><p>Which changes in the Go2/G1/Panda <code>_mjx</code> files
+are not about GPU speed at all, and why are they there?</p>
+<details class="solution"><summary>Show Solution</summary><p>Replacing torque motors (or the tendon gripper) by
+position-style actuators, lowering the gains, and removing joint frictionloss. They make the models match how RL
+policies for these robots are trained in MuJoCo Playground: the policy outputs joint targets, and soft PD gains make
+learning and sim-to-real transfer easier. (Removing frictionloss does also remove constraint rows.)</p></details></div>
+
+<div class="question"><p><strong>Question #5</strong></p><p>Run <code>examples/ch16/mjx_contact_slots.py</code> on
+<code>unitree_go2/scene.xml</code> (the normal Go2). What happens, and what does that tell you?</p>
+<details class="solution"><summary>Show Solution</summary><p><code>mjx.make_data</code> fails with
+<code>ValueError: ('Collision function not found for geom types 5,', '6')</code> — geom types 5 and 6 are cylinder and
+box (<code>mujoco.mjtGeom(5)</code>). <code>mjx.put_model</code> reports the same problem more readably, as
+<code>NotImplementedError: (mjtGeom.mjGEOM_CYLINDER, mjtGeom.mjGEOM_BOX) collisions not implemented.</code> (lesson
+16.3). MJX-JAX has no collision function for cylinder–box pairs, so the normal Go2 cannot run in MJX at all — one more
+reason the MJX variant uses spheres.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

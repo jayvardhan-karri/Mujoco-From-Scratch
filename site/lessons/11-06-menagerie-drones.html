@@ -1,0 +1,293 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="11.6">
+<article class="lesson">
+
+<p>MuJoCo Menagerie (chapter <a href="09-01-menagerie-intro.html">9</a>) ships two drones: the <strong>Skydio X2</strong>,
+a 1.3 kg industrial quadrotor, and the <strong>Bitcraze Crazyflie 2</strong>, a 27 g palm-sized research drone. They are
+modelled in two different ways, which makes them a perfect test of what you have learned: one plugs straight into our
+<code>FlightController</code>, the other needs a different output stage, and one of them hides a surprise you would
+only find by testing. Rule number one with any model you did not write: <em>inspect it first</em> (lesson
+<a href="09-02-exploring-a-robot.html">9.2</a>).</p>
+
+<p>Throughout this chapter we load Menagerie from the clone in <code>third_party/mujoco_menagerie</code>. If you
+installed the official package instead (<code>pip install mujoco-menagerie</code>), you can get the same models from
+it; see lesson <a href="09-01-menagerie-intro.html">9.1</a>.</p>
+
+<figure><img src="../img/ch11/menagerie_drones.png" alt="Left: the Skydio X2, a black drone with large white propeller discs and two antennas. Right: the Crazyflie 2, a tiny drone with a green circuit board and four small propellers, shown much closer." width="640">
+<figcaption>Skydio X2 (left, 1.325 kg) and Crazyflie 2 (right, 0.027 kg, camera much closer), both at their
+<code>hover</code> keyframes. Rendered by <code>examples/ch11/render_menagerie_drones.py</code>.</figcaption></figure>
+
+<h2>Inspecting both models</h2>
+
+<pre data-file="examples/ch11/inspect_menagerie_drones.py"><code class="language-python">&quot;&quot;&quot;What is inside the two Menagerie drones? (Always inspect before you control.)&quot;&quot;&quot;
+from pathlib import Path
+
+import mujoco
+
+MENAGERIE = Path(__file__).resolve().parents[2] / &quot;third_party&quot; / &quot;mujoco_menagerie&quot;
+
+for path in [MENAGERIE / &quot;skydio_x2&quot; / &quot;scene.xml&quot;, MENAGERIE / &quot;bitcraze_crazyflie_2&quot; / &quot;scene.xml&quot;]:
+    model = mujoco.MjModel.from_xml_path(str(path))
+    root = model.body(1)                                 # body 0 is the world
+    mass = model.body_subtreemass[root.id]
+    print(f&quot;=== {path.parent.name}: root body &#x27;{root.name}&#x27;, mass {mass:.4f} kg&quot;)
+    print(f&quot;timestep {model.opt.timestep} s, integrator &quot;
+          f&quot;{mujoco.mjtIntegrator(model.opt.integrator).name}, &quot;
+          f&quot;density {model.opt.density}, viscosity {model.opt.viscosity}&quot;)
+    print(f&quot;centre of mass {root.ipos.round(4)}, principal inertia {root.inertia.round(7)}&quot;)
+    for i in range(model.nu):
+        a = model.actuator(i)
+        site = model.site(model.actuator_trnid[i, 0])
+        print(f&quot;  actuator {a.name:11s} site={site.name:9s} at {site.pos.round(3)}  &quot;
+              f&quot;gear={a.gear.round(5)}  ctrlrange={a.ctrlrange}&quot;)
+    print(&quot;  sensors:&quot;, [model.sensor(i).name for i in range(model.nsensor)])
+    print(&quot;  cameras:&quot;, [model.camera(i).name for i in range(model.ncam)])
+    for k in range(model.nkey):
+        key = model.key(k)
+        print(f&quot;  keyframe &#x27;{key.name}&#x27;: z={key.qpos[2]}, ctrl={key.ctrl}&quot;)
+    print(f&quot;  weight m*g = {mass * 9.81:.5f} N\n&quot;)</code></pre>
+<pre class="output">=== skydio_x2: root body &#x27;x2&#x27;, mass 1.3250 kg
+timestep 0.01 s, integrator mjINT_EULER, density 1.225, viscosity 1.8e-05
+centre of mass [0.    0.    0.054], principal inertia [0.0607113 0.0364684 0.0254117]
+  actuator thrust1     site=thrust1   at [-0.14 -0.18  0.05]  gear=[ 0.      0.      1.      0.      0.     -0.0201]  ctrlrange=[ 0. 13.]
+  actuator thrust2     site=thrust2   at [-0.14  0.18  0.05]  gear=[0.     0.     1.     0.     0.     0.0201]  ctrlrange=[ 0. 13.]
+  actuator thrust3     site=thrust3   at [0.14 0.18 0.08]  gear=[ 0.      0.      1.      0.      0.     -0.0201]  ctrlrange=[ 0. 13.]
+  actuator thrust4     site=thrust4   at [ 0.14 -0.18  0.08]  gear=[0.     0.     1.     0.     0.     0.0201]  ctrlrange=[ 0. 13.]
+  sensors: [&#x27;body_gyro&#x27;, &#x27;body_linacc&#x27;, &#x27;body_quat&#x27;]
+  cameras: [&#x27;track&#x27;]
+  keyframe &#x27;hover&#x27;: z=0.3, ctrl=[3.2495625 3.2495625 3.2495625 3.2495625]
+  weight m*g = 12.99825 N
+
+=== bitcraze_crazyflie_2: root body &#x27;cf2&#x27;, mass 0.0270 kg
+timestep 0.002 s, integrator mjINT_RK4, density 1.225, viscosity 1.8e-05
+centre of mass [0. 0. 0.], principal inertia [2.40e-05 2.40e-05 3.23e-05]
+  actuator body_thrust site=actuation at [0. 0. 0.]  gear=[0. 0. 1. 0. 0. 0.]  ctrlrange=[0.   0.35]
+  actuator x_moment    site=actuation at [0. 0. 0.]  gear=[ 0.e+00  0.e+00  0.e+00 -1.e-05  0.e+00  0.e+00]  ctrlrange=[-1.  1.]
+  actuator y_moment    site=actuation at [0. 0. 0.]  gear=[ 0.e+00  0.e+00  0.e+00  0.e+00 -1.e-05  0.e+00]  ctrlrange=[-1.  1.]
+  actuator z_moment    site=actuation at [0. 0. 0.]  gear=[ 0.e+00  0.e+00  0.e+00  0.e+00  0.e+00 -1.e-05]  ctrlrange=[-1.  1.]
+  sensors: [&#x27;body_gyro&#x27;, &#x27;body_linacc&#x27;, &#x27;body_quat&#x27;]
+  cameras: [&#x27;track&#x27;]
+  keyframe &#x27;hover&#x27;: z=0.1, ctrl=[0.26487 0.      0.      0.     ]
+  weight m*g = 0.26487 N</pre>
+
+<p>Here is what the inspection tells us (and you can confirm by opening <code>x2.xml</code> and <code>cf2.xml</code>):</p>
+
+<div class="table-wrap"><table>
+<tr><th></th><th>Skydio X2 (<code>x2.xml</code>)</th><th>Crazyflie 2 (<code>cf2.xml</code>)</th></tr>
+<tr><td>Root body</td><td><code>x2</code>, free joint, mass 1.325 kg</td><td><code>cf2</code>, free joint, mass 0.027 kg (explicit <code>&lt;inertial&gt;</code>)</td></tr>
+<tr><td>Actuators</td><td>4 × <code>motor</code> on sites <code>thrust1..4</code>, <code>gear="0 0 1 0 0 ±0.0201"</code>, 0–13 N</td><td><code>body_thrust</code> (0–0.35 N) + <code>x_moment</code>, <code>y_moment</code>, <code>z_moment</code>, all on one site at the centre</td></tr>
+<tr><td>Same idea as ours?</td><td>Yes: per-rotor thrust with reaction torque, no motor lag</td><td>No: total thrust + three body torques (no mixer needed)</td></tr>
+<tr><td>Physics</td><td>timestep 10 ms, Euler</td><td>timestep 2 ms, RK4</td></tr>
+<tr><td>Air</td><td>density and viscosity set → MuJoCo's inertia-based drag is <em>on</em> (lesson <a href="11-08-wind-drag.html">11.8</a>)</td><td>same</td></tr>
+<tr><td>Sensors</td><td>gyro, accelerometer, framequat (no position sensor)</td><td>same</td></tr>
+<tr><td>Keyframe <code>hover</code></td><td>z = 0.3 m, ctrl = m·g/4 = 3.2496 N each</td><td>z = 0.1 m, ctrl = (m·g, 0, 0, 0)</td></tr>
+</table></div>
+
+<p>Two more details matter for control. The X2's centre of mass is 5.4 cm <em>above</em> its body origin, and its rotors
+sit at two different heights (z = 0.05 and 0.08). Neither matters for our allocation matrix, which measures lever arms
+from the centre of mass and only uses x/y offsets for vertical forces. And the Crazyflie's moment actuators have a
+<em>negative</em> gear (−1e-5): a positive <code>x_moment</code> ctrl produces a negative roll torque. Easy to miss,
+fatal if missed.</p>
+
+<h2>Flying the Skydio X2 with our controller</h2>
+
+<p>Because <code>FlightController</code> reads mass, inertia, rotor geometry and thrust limits from the model, flying
+the X2 takes almost no new code. Two differences: the X2 has no position or velocity sensors, so we read the free joint
+directly, and its physics runs at 100 Hz, so we run the controller every physics step.</p>
+
+<pre data-label="examples/ch11/quadlib.py (excerpt)"><code class="language-python">def state_from_freejoint(data):
+    &quot;&quot;&quot;Ground-truth state straight from qpos/qvel, for models without our sensors.
+
+    Assumes the drone&#x27;s free joint is the model&#x27;s first joint (qpos[0:7]).
+    Note: this is the body *origin*, which need not be the centre of mass.
+    &quot;&quot;&quot;
+    q, v = data.qpos[:7], data.qvel[:6]
+    return {&quot;pos&quot;: q[:3].copy(), &quot;quat&quot;: q[3:7].copy(),
+            &quot;vel&quot;: v[:3].copy(),        # free joint: linear velocity in world frame
+            &quot;omega&quot;: v[3:6].copy()}     # free joint: angular velocity in body frame</code></pre>
+
+<pre data-file="examples/ch11/x2_flight.py"><code class="language-python">&quot;&quot;&quot;Fly the Menagerie Skydio X2 with our own FlightController (mixer built from its XML).&quot;&quot;&quot;
+from pathlib import Path
+
+import mediapy
+import mujoco
+import numpy as np
+
+import plotstyle
+import quadlib as ql
+
+MENAGERIE = Path(__file__).resolve().parents[2] / &quot;third_party&quot; / &quot;mujoco_menagerie&quot;
+model, data = ql.load_quadrotor(MENAGERIE / &quot;skydio_x2&quot; / &quot;scene.xml&quot;, keyframe=&quot;hover&quot;)
+
+np.set_printoptions(precision=4, suppress=True)
+print(&quot;X2 allocation matrix (rows T, tau_x, tau_y, tau_z):&quot;)
+print(ql.allocation_matrix(model, body=&quot;x2&quot;))
+
+# the X2 steps physics at 100 Hz, so we run the controller every step
+ctrl = ql.FlightController(model, body=&quot;x2&quot;, dt=model.opt.timestep)
+route = [(0, 0, 1.0), (1, 0, 1.0), (1, 1, 1.5), (0, 1, 1.5), (0, 0, 1.0)]  # 2 s per point
+
+renderer = mujoco.Renderer(model, height=360, width=640)
+frames, max_err = [], 0.0
+while data.time &lt; 2.0 * len(route) + 1.0:
+    s = ql.state_from_freejoint(data)          # X2 has no position sensor
+    target = np.array(route[min(int(data.time / 2.0), len(route) - 1)])
+    data.ctrl[:] = ctrl.update(s, target)
+    mujoco.mj_step(model, data)
+    if data.time &gt; 1.0 and data.time % 2.0 &gt; 1.5:   # error late in each 2 s window
+        max_err = max(max_err, np.linalg.norm(s[&quot;pos&quot;] - target))
+    if len(frames) &lt; data.time * 30:
+        renderer.update_scene(data, camera=&quot;track&quot;)
+        frames.append(renderer.render())
+
+print(f&quot;final position {data.qpos[:3].round(3)}, max error near each target {max_err*100:.1f} cm&quot;)
+print(f&quot;motor thrusts now {data.ctrl.round(3)} N (keyframe hover: 3.2496 N)&quot;)
+mediapy.write_video(plotstyle.IMG / &quot;x2_flight.mp4&quot;, frames, fps=30)
+mediapy.write_image(plotstyle.IMG / &quot;x2_flight_poster.png&quot;, frames[90])</code></pre>
+<pre class="output">X2 allocation matrix (rows T, tau_x, tau_y, tau_z):
+[[ 1.      1.      1.      1.    ]
+ [-0.18    0.18    0.18   -0.18  ]
+ [ 0.14    0.14   -0.14   -0.14  ]
+ [-0.0201  0.0201 -0.0201  0.0201]]
+final position [0.001 0.    1.006], max error near each target 1.9 cm
+motor thrusts now [3.249 3.249 3.249 3.249] N (keyframe hover: 3.2496 N)</pre>
+
+<figure>
+<video controls muted loop playsinline poster="../img/ch11/x2_flight_poster.png" width="640">
+<source src="../img/ch11/x2_flight.mp4" type="video/mp4">
+Your browser cannot play this video.
+</video>
+<figcaption>The Menagerie Skydio X2 flying a small box pattern with our FlightController, seen through the model's
+own <code>track</code> camera.</figcaption></figure>
+
+<p>Compare the X2's allocation matrix with ours from lesson <a href="11-04-attitude-mixer.html">11.4</a>: the
+pattern of signs is the same, but the numbering is different (X2's rotor 1 is rear-right, rotor 3 front-left), the
+arms are longer sideways (0.18 m) than forwards (0.14 m), and k = 0.0201. None of that needed a single line of special
+code. At the end the motors sit at exactly the keyframe's hover thrust, which is a nice sanity check of our mass
+calculation. The controller holds each target within 2 cm even though the X2 is heavier, has five to eight times our
+drone's inertia, no motor lag and a 10 ms timestep: because our gains are written in acceleration units and multiplied
+by the model's own mass and inertia, they transfer well.</p>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div>
+<p>Write controllers that take their physical parameters from the model (mass via <code>body_subtreemass</code>, inertia
+via <code>body_inertia</code>/<code>body_iquat</code>, rotor layout via actuator sites and gears, limits via
+<code>actuator_ctrlrange</code>) instead of hard-coding them. Then switching airframes is a one-line change, and the
+same code runs on a model you identify from your real drone later.</p></div>
+
+<h2>The Crazyflie 2: thrust and moments directly</h2>
+
+<p>The Crazyflie model has no rotors at all, just a total thrust and three moments at the centre of mass. That is the
+<code>[T, τx, τy, τz]</code> wrench our mixer starts from, so we skip the mixer: thrust goes into <code>ctrl[0]</code>
+in newtons, and each torque is divided by its gear to get the ctrl value (which also takes care of the negative sign).
+Let's ask it to fly 0.5 m forward and 0.4 m up, first exactly as shipped, then with the moment ranges widened:</p>
+
+<pre data-file="examples/ch11/cf2_flight.py"><code class="language-python">&quot;&quot;&quot;Crazyflie 2: actuators are body thrust + 3 body moments, so no mixer is needed.&quot;&quot;&quot;
+from pathlib import Path
+
+import mujoco
+import numpy as np
+
+import quadlib as ql
+
+MENAGERIE = Path(__file__).resolve().parents[2] / &quot;third_party&quot; / &quot;mujoco_menagerie&quot;
+SCENE = MENAGERIE / &quot;bitcraze_crazyflie_2&quot; / &quot;scene.xml&quot;
+
+
+def fly(moment_range, target=(0.5, 0.0, 0.5), seconds=6.0):
+    spec = mujoco.MjSpec.from_file(str(SCENE))
+    for name in [&quot;x_moment&quot;, &quot;y_moment&quot;, &quot;z_moment&quot;]:
+        spec.actuator(name).ctrlrange = [-moment_range, moment_range]
+    model = spec.compile()
+    data = mujoco.MjData(model)
+    mujoco.mj_resetDataKeyframe(model, data, model.key(&quot;hover&quot;).id)
+
+    mass, J = ql.total_mass(model, &quot;cf2&quot;), ql.body_inertia(model, &quot;cf2&quot;)
+    dt = model.opt.timestep
+    position = ql.PositionController()
+    attitude = ql.AttitudeController(J)
+    gear = model.actuator_gear[1:4, 3:6].diagonal()     # [-1e-5, -1e-5, -1e-5] Nm per unit ctrl
+    max_err_late = 0.0
+    while data.time &lt; seconds:
+        s = ql.state_from_freejoint(data)
+        acc = position.acceleration(s[&quot;pos&quot;], s[&quot;vel&quot;], target, dt=dt)
+        thrust, quat_des = ql.thrust_and_attitude(acc, 0.0, mass, s[&quot;quat&quot;])
+        torque = attitude.torque(s[&quot;quat&quot;], s[&quot;omega&quot;], quat_des, dt)
+        data.ctrl[0] = thrust                              # newtons, directly
+        data.ctrl[1:4] = torque / gear                     # moment = gear * ctrl
+        mujoco.mj_step(model, data)                        # (ctrl is clamped to ctrlrange)
+        if data.time &gt; seconds - 2.0:
+            max_err_late = max(max_err_late, np.linalg.norm(s[&quot;pos&quot;] - target))
+    tilt = np.degrees(np.arccos(data.xmat[model.body(&quot;cf2&quot;).id][8]))
+    print(f&quot;moment ctrlrange +-{moment_range:&lt;4}: final pos {data.qpos[:3].round(3)}, &quot;
+          f&quot;error in last 2 s &lt;= {max_err_late*100:.1f} cm, tilt {tilt:.1f} deg&quot;)
+
+
+fly(moment_range=1)      # as shipped in Menagerie: +-1e-5 Nm
+fly(moment_range=100)    # widened by 100x: +-1e-3 Nm</code></pre>
+<pre class="output">moment ctrlrange +-1   : final pos [ 3.955 -0.043  0.018], error in last 2 s &lt;= 561.8 cm, tilt 180.0 deg
+moment ctrlrange +-100 : final pos [0.5 0.  0.5], error in last 2 s &lt;= 0.1 cm, tilt 0.0 deg</pre>
+
+<p>As shipped, the Crazyflie flips over and crashes. The reason is in the numbers: the moment actuators give at most
+1 × 10⁻⁵ Nm, and with an inertia of 2.4 × 10⁻⁵ kg m² that is a maximum angular acceleration of only about
+0.4 rad/s². Starting a 20° tilt and stopping it again takes over a second, by which time the position loop has asked
+for something else. The attitude loop saturates, the drone overshoots, and it falls. Hovering in place works (try
+<code>fly(1, target=(0, 0, 0.1))</code>), but even a 5 cm move flipped it in the author's test. The model's README
+says it plainly: "The <code>ctrlrange</code> limits are currently arbitrary and need to be further tuned." With the
+range widened 100× through MjSpec (lesson <a href="07-03-edit-recompile.html">7.3</a>), the same controller flies it
+perfectly.</p>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p>Menagerie models are carefully made, but "loads and holds its keyframe" is not the same as "ready for your
+controller". Always check actuator ranges and signs against a back-of-the-envelope calculation: maximum torque divided by
+inertia gives the angular acceleration your controller can count on. Fix problems in your own code (MjSpec edits) rather
+than editing the files in <code>third_party</code>, so you can update Menagerie later.</p></div>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>Which model should <em>you</em> use? For controller design and RL, the X2's per-rotor actuators are more honest:
+motor saturation shows up exactly where it would on real hardware. A thrust-plus-moments model like the CF2's is
+simpler and fine for high-level planning, as long as its limits are realistic. Our own <code>quadrotor.xml</code> adds
+the one thing both Menagerie models leave out: motor lag.</p></div>
+
+<div class="callout note"><div class="callout-title">Bridge to RL</div>
+<p>In lesson <a href="13-03-custom-env.html">13.3</a> you will turn the Skydio X2 into a Gymnasium environment: the
+observation is the state you used here (position, velocity, attitude, body rates), the action is the four thrusts in
+<code>ctrl</code>, and the reward favours hovering at a target. The <code>FlightController</code> you just wrote is a
+great <em>baseline</em> to compare a learned policy against, and the quickest way to sanity-check an environment
+(if a hand-written controller can't hover in it, a policy won't learn to either).</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>What is the X2's thrust-to-weight ratio, and the
+largest pitch torque it can produce while keeping total thrust at hover?</p>
+<details class="solution"><summary>Show Solution</summary><p>4 × 13 / 12.998 = 4.0. Pitch torque comes from front/rear
+differences with a 0.14 m lever arm. At hover each rotor makes 3.25 N; the most differential without changing total
+thrust is front pair at 0 N and rear pair at 6.5 N (or vice versa): τ_y = 2 × 0.14 × 3.25 × 2 ≈ 1.82 Nm.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>A classmate flies the Crazyflie with
+<code>data.ctrl[1:4] = torque / 1e-5</code>. What happens and why?</p>
+<details class="solution"><summary>Show Solution</summary><p>The gear is −1e-5, so every torque is applied with the
+wrong sign: when the drone tilts right, the controller's correction tilts it further right. In the author's test,
+starting from a 1° tilt with the stock (weak) moment range, it passed 90° after 1.8 s; with the widened range it
+would flip much faster. Divide by the actual gear (<code>model.actuator_gear[1:4, 3:6].diagonal()</code>), never by a number you
+assumed.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>Why does <code>allocation_matrix()</code> work for the X2
+even though its rotors are at different heights and its centre of mass is not at the body origin?</p>
+<details class="solution"><summary>Show Solution</summary><p>It computes each lever arm from the centre of mass
+(<code>site_pos − body_ipos</code>) and the torque with a full cross product. For a force along body z, the height
+component of the lever arm drops out of the cross product, so the different rotor heights correctly have no effect,
+and the centre-of-mass offset is handled by measuring from <code>body_ipos</code>.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

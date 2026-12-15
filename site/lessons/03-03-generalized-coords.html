@@ -1,0 +1,282 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="3.3">
+<article class="lesson">
+
+<p>How many numbers does it take to say exactly how a robot is posed? For a pendulum, one: its angle. For a robot arm
+with six hinges, six. For a drone flying freely, you need its position and its orientation. MuJoCo stores this
+"pose of everything" in a single NumPy array, <code>data.qpos</code>, and the matching velocities in
+<code>data.qvel</code>. These are called <strong>generalized coordinates</strong>, and they are the state that
+<code>mj_step</code> moves forward. This lesson shows how they are laid out, why <code>qpos</code> and
+<code>qvel</code> can have different lengths, and how to read and write the numbers that belong to one particular
+joint.</p>
+
+<h2>Joints are the only source of numbers</h2>
+
+<p>Recall from <a href="02-06-joints.html">lesson 2.6</a> that a body without a joint is welded to its parent: it can't
+move relative to it, so it needs no numbers at all. Each joint adds a few numbers, describing how its body is
+positioned <em>relative to its parent body</em>. <code>qpos</code> is simply all joints' numbers, one after the other,
+in the order the joints appear in the XML.</p>
+
+<p>For the double pendulum, <code>qpos</code> has two entries: the shoulder angle and the elbow angle. Note that the
+elbow angle is measured relative to the upper link, not relative to the world — if the shoulder swings and the elbow
+stays straight, the elbow angle stays 0.</p>
+
+<figure><img src="../img/ch03/double_pendulum.png" alt="A grey post with two connected rods, blue upper link and orange lower link, both swung to the left" width="480">
+<figcaption>double_pendulum.xml with <code>qpos = [1.0, 0.8]</code>: the shoulder is turned by 1.0 rad, and the elbow by
+a further 0.8 rad <em>relative to the upper link</em>.</figcaption></figure>
+
+<p>Three arrays share this layout idea:</p>
+<ul>
+<li><code>data.qpos</code> — positions (angles in radians, slides in metres, plus quaternions; see below);</li>
+<li><code>data.qvel</code> — velocities (rad/s, m/s);</li>
+<li><code>data.qacc</code> — accelerations, computed by MuJoCo in every step.</li>
+</ul>
+
+<h2>nq vs nv: why rotations break the symmetry</h2>
+
+<p>For hinges and slides, position and velocity are both a single number. But a joint that can rotate freely in 3D (a
+ball joint, or a free joint) is different. As you saw in <a href="01-06-rotations.html">lesson 1.6</a>, MuJoCo stores
+3D orientations as <strong>quaternions</strong>, four numbers <code>[w, x, y, z]</code>, because three angles have
+problems like gimbal lock. But a rotation in 3D has only three degrees of freedom, so its <em>velocity</em> — an angular
+velocity vector — has three numbers.</p>
+
+<p>That's why MuJoCo has two sizes:</p>
+<ul>
+<li><code>model.nq</code> — the length of <code>qpos</code> (number of position <em>coordinates</em>);</li>
+<li><code>model.nv</code> — the length of <code>qvel</code> and <code>qacc</code> (number of <em>degrees of
+freedom</em>, or DoFs).</li>
+</ul>
+
+<table>
+<tr><th>Joint type</th><th>nq</th><th>nv</th><th>qpos numbers</th><th>qvel numbers</th></tr>
+<tr><td>hinge</td><td>1</td><td>1</td><td>angle [rad]</td><td>angular speed [rad/s]</td></tr>
+<tr><td>slide</td><td>1</td><td>1</td><td>displacement [m]</td><td>speed [m/s]</td></tr>
+<tr><td>ball</td><td>4</td><td>3</td><td>quaternion w x y z</td><td>angular velocity ωx ωy ωz (in the body's frame)</td></tr>
+<tr><td>free</td><td>7</td><td>6</td><td>position x y z, then quaternion w x y z</td><td>linear velocity vx vy vz (world
+frame), then angular velocity ωx ωy ωz (body frame)</td></tr>
+</table>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div>
+<p><code>qpos</code> and <code>qvel</code> are <em>not</em> parallel arrays when a model contains ball or free joints:
+<code>qpos[i]</code> and <code>qvel[i]</code> may belong to different joints. Never use a position index to look up a
+velocity. Each joint has two separate start addresses, one for each array.</p></div>
+
+<h2>Finding a joint's numbers: jnt_qposadr and jnt_dofadr</h2>
+
+<p>To see this in action, here is a small "zoo" with one joint of each type:</p>
+
+<pre data-file="examples/ch03/joint_zoo.xml"><code class="language-xml">&lt;mujoco model="joint_zoo"&gt;
+  &lt;!-- One body per joint type, so we can see how each joint adds to qpos and qvel. --&gt;
+  &lt;worldbody&gt;
+    &lt;body name="door" pos="0 0 1"&gt;
+      &lt;joint name="hinge_j" type="hinge" axis="0 0 1"/&gt;
+      &lt;geom type="box" size="0.05 0.2 0.3"/&gt;
+    &lt;/body&gt;
+    &lt;body name="drawer" pos="1 0 1"&gt;
+      &lt;joint name="slide_j" type="slide" axis="1 0 0"/&gt;
+      &lt;geom type="box" size="0.2 0.2 0.1"/&gt;
+    &lt;/body&gt;
+    &lt;body name="shoulder" pos="2 0 1"&gt;
+      &lt;joint name="ball_j" type="ball"/&gt;
+      &lt;geom type="capsule" fromto="0 0 0 0 0 -0.4" size="0.05"/&gt;
+    &lt;/body&gt;
+    &lt;body name="drone" pos="3 0 1"&gt;
+      &lt;freejoint name="free_j"/&gt;
+      &lt;geom type="box" size="0.2 0.2 0.05"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;</code></pre>
+
+<p>The model stores, for every joint, where its numbers start: <code>model.jnt_qposadr[j]</code> in <code>qpos</code>,
+and <code>model.jnt_dofadr[j]</code> in <code>qvel</code>. Let's print them:</p>
+
+<pre data-file="examples/ch03/joint_addresses.py"><code class="language-python">from pathlib import Path
+
+import mujoco
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "joint_zoo.xml"))
+data = mujoco.MjData(model)
+
+print(f"nq = {model.nq}, nv = {model.nv}")
+print("qpos at start:", data.qpos)
+print()
+print("joint      type                 qposadr  dofadr")
+for j in range(model.njnt):
+    name = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_JOINT, j)
+    jtype = mujoco.mjtJoint(model.jnt_type[j])      # turn the integer into a readable enum
+    print(f"{name:10s} {jtype.name:20s} {model.jnt_qposadr[j]:7d} {model.jnt_dofadr[j]:7d}")</code></pre>
+<pre class="output">nq = 13, nv = 11
+qpos at start: [0. 0. 1. 0. 0. 0. 3. 0. 1. 1. 0. 0. 0.]
+
+joint      type                 qposadr  dofadr
+hinge_j    mjJNT_HINGE                0       0
+slide_j    mjJNT_SLIDE                1       1
+ball_j     mjJNT_BALL                 2       2
+free_j     mjJNT_FREE                 6       5</pre>
+
+<p>(<code>mujoco.mjtJoint(...)</code> converts the stored integer type into a readable name; <code>mj_id2name</code>
+gets a joint's name from its id. Lesson <a href="03-04-named-access.html">3.4</a> covers names properly.)</p>
+
+<p>Let's decode the start values of <code>qpos</code> using the addresses:</p>
+
+<table>
+<tr><th>Joint</th><th>qpos slice</th><th>values at start</th><th>qvel slice</th></tr>
+<tr><td>hinge_j</td><td><code>[0:1]</code></td><td>0</td><td><code>[0:1]</code></td></tr>
+<tr><td>slide_j</td><td><code>[1:2]</code></td><td>0</td><td><code>[1:2]</code></td></tr>
+<tr><td>ball_j</td><td><code>[2:6]</code></td><td>1 0 0 0 (identity quaternion: no rotation)</td><td><code>[2:5]</code></td></tr>
+<tr><td>free_j</td><td><code>[6:13]</code></td><td>3 0 1, 1 0 0 0 (the body's position from the XML, no rotation)</td>
+<td><code>[5:11]</code></td></tr>
+</table>
+
+<p>Two details worth noticing. First, from the ball joint onwards the two addresses drift apart, because the ball joint
+used 4 slots in <code>qpos</code> but only 3 in <code>qvel</code>. Second, the starting values are not all zero. The
+default pose, stored in <code>model.qpos0</code>, has unit quaternions for rotations (all zeros would not be a valid
+quaternion) and, for a free joint, the body's <code>pos</code> and <code>quat</code> from the XML. That's why the
+falling box of the previous lesson started at height 1.</p>
+
+<h2>Reading and writing one joint's slice</h2>
+
+<p>Slicing <code>data.qpos</code> gives you a <strong>view</strong> into MuJoCo's memory (remember
+<a href="01-03-views-vs-copies.html">lesson 1.3</a>), so you can keep a short name for a joint's numbers and write
+through it:</p>
+
+<pre data-file="examples/ch03/joint_slices.py"><code class="language-python">from pathlib import Path
+
+import mujoco
+import numpy as np
+
+np.set_printoptions(precision=3, suppress=True)
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "joint_zoo.xml"))
+data = mujoco.MjData(model)
+model.opt.gravity[:] = 0                    # no gravity: easier to see what happens
+
+j = 3                                        # the free joint (4th joint, id 3)
+qadr = model.jnt_qposadr[j]                  # where its numbers start in qpos -&gt; 6
+vadr = model.jnt_dofadr[j]                   # where its numbers start in qvel -&gt; 5
+
+pose = data.qpos[qadr:qadr + 7]              # VIEW: x y z qw qx qy qz
+twist = data.qvel[vadr:vadr + 6]             # VIEW: vx vy vz wx wy wz
+
+pose[0:3] = [3.0, 0.0, 2.0]                  # writes straight into data.qpos
+pose[3:7] = [np.cos(np.pi / 8), 0, 0, np.sin(np.pi / 8)]   # yaw 45 degrees
+twist[:] = [0.5, 0, 0, 0, 0, 1.0]            # move +x at 0.5 m/s, spin 1 rad/s about z
+
+# The ball joint: 4 numbers in qpos (a quaternion), 3 in qvel
+ball_q = data.qpos[model.jnt_qposadr[2]:model.jnt_qposadr[2] + 4]
+ball_q[:] = [np.cos(np.pi / 12), np.sin(np.pi / 12), 0, 0]  # tilt 30 degrees about x
+
+print("all of qpos:", data.qpos.size, "numbers; all of qvel:", data.qvel.size, "numbers")
+print("free joint pose before:", pose)
+mujoco.mj_step(model, data, 1000)            # 1000 steps of 0.002 s = 2 s
+print("free joint pose after: ", pose)        # the view shows the new values
+print("ball joint quaternion: ", ball_q)
+print("free joint quaternion length:", np.linalg.norm(pose[3:7]).round(6))</code></pre>
+<pre class="output">all of qpos: 13 numbers; all of qvel: 11 numbers
+free joint pose before: [3.    0.    2.    0.924 0.    0.    0.383]
+free joint pose after:  [4.    0.    2.    0.177 0.    0.    0.984]
+ball joint quaternion:  [0.966 0.259 0.    0.   ]
+free joint quaternion length: 1.0</pre>
+
+<p>Walking through it:</p>
+<ul>
+<li><code>pose</code> and <code>twist</code> are views. Writing <code>pose[0:3] = ...</code> changes
+<code>data.qpos[6:9]</code> directly — there's no "copy back" step.</li>
+<li>The quaternion <code>[cos(π/8), 0, 0, sin(π/8)]</code> is a rotation of π/4 = 45° about z (a quaternion uses
+<em>half</em> the angle, as in lesson 1.6).</li>
+<li>The twist sets a linear velocity of 0.5 m/s along world x and an angular velocity of 1 rad/s about the box's own z
+axis.</li>
+<li>After 2 s with no gravity, the box moved 1 m along x (from 3 to 4) and turned by a further 2 rad (45° + 114.6° =
+159.6°, and indeed cos(159.6°/2) = 0.177). Because <code>pose</code> is a view, printing it again shows the new values
+without re-slicing.</li>
+<li>The ball joint's 4 numbers were set to a 30° tilt the same way. Nothing moves it (no velocity, no gravity), so it
+stays.</li>
+</ul>
+
+<h3>The classic mistake: using the qpos address for qvel</h3>
+
+<pre data-file="examples/ch03/wrong_address.py"><code class="language-python">from pathlib import Path
+
+import mujoco
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "joint_zoo.xml"))
+data = mujoco.MjData(model)
+data.qvel[5:11] = [0.5, 0, 0, 0, 0, 1.0]     # the free joint's 6 velocities
+
+j = 3                                         # the free joint
+qadr = model.jnt_qposadr[j]                   # 6
+vadr = model.jnt_dofadr[j]                    # 5
+
+print("WRONG qvel[qadr:qadr+6]:", data.qvel[qadr:qadr + 6])   # off by one, and too short
+print("RIGHT qvel[vadr:vadr+6]:", data.qvel[vadr:vadr + 6])</code></pre>
+<pre class="output">WRONG qvel[qadr:qadr+6]: [0. 0. 0. 0. 1.]
+RIGHT qvel[vadr:vadr+6]: [0.5 0.  0.  0.  0.  1. ]</pre>
+
+<p>The wrong version reads the wrong numbers (it skipped the first velocity entry) and is even one number short,
+because <code>qvel</code> only has 11 entries and NumPy silently cuts off a slice that runs past the end. There's no
+error message — just wrong data. In a controller, this kind of bug makes a robot behave strangely while every line of
+code looks fine.</p>
+
+<div class="callout best-practice"><div class="callout-title">Best practice</div>
+<p>Index <code>qpos</code> with <code>jnt_qposadr</code>, and <code>qvel</code>, <code>qacc</code> and the other
+per-DoF arrays (such as <code>qfrc_applied</code>) with <code>jnt_dofadr</code>. Even better, use the named accessors from the next lesson,
+<code>data.joint("free_j").qpos</code> and <code>data.joint("free_j").qvel</code>, which always pick the right slice for
+you.</p></div>
+
+<h2>Writing quaternions</h2>
+
+<p>MuJoCo expects quaternions in <code>qpos</code> to have length 1. If you write one that doesn't — for example
+<code>[1, 0, 0, 1]</code> — MuJoCo normalises it internally when it computes positions, and <code>mj_step</code> writes
+the normalised version back into <code>qpos</code> (here <code>[0.707, 0, 0, 0.707]</code>). So a sloppy quaternion
+won't crash anything, but it's clearer to write unit quaternions yourself (or call
+<code>mujoco.mju_axisAngle2Quat</code> / <code>mju_euler2Quat</code> from lesson 1.6). A quaternion of all zeros has no
+direction at all; don't write that.</p>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>A drone is one body with a free joint, so its whole pose is <code>qpos[0:7]</code>: position <code>x, y, z</code>
+(world frame) and orientation quaternion <code>w, x, y, z</code>. Its velocity is <code>qvel[0:6]</code>: linear velocity
+in the world frame, then angular velocity <em>in the drone's own body frame</em> — exactly what a gyroscope on the
+drone would measure, which is convenient for attitude control. Menagerie's Skydio X2 has <code>nq = 7</code> and
+<code>nv = 6</code>. If you add something with joints to the drone (a gimbal, a gripper), its numbers come after these,
+at the addresses given by <code>jnt_qposadr</code>/<code>jnt_dofadr</code>.</p></div>
+
+<div class="callout advanced"><div class="callout-title">For advanced readers</div>
+<p>Because <code>nq ≠ nv</code>, you can't integrate positions with <code>qpos + qvel * dt</code> when ball or free
+joints are present. MuJoCo provides <code>mujoco.mj_integratePos(model, qpos, qvel, dt)</code> (adds a velocity to a
+position correctly, in place) and <code>mujoco.mj_differentiatePos(model, qvel, dt, qpos1, qpos2)</code> (the velocity
+that takes you from <code>qpos1</code> to <code>qpos2</code>). They are useful for planners and for finite-difference
+derivatives.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>A quadruped has a free-floating base (free joint) and three
+hinges per leg on four legs. What are <code>nq</code> and <code>nv</code>?</p>
+<details class="solution"><summary>Show Solution</summary><p>nq = 7 + 12 × 1 = 19 and nv = 6 + 12 × 1 = 18. These are
+exactly the numbers for Menagerie's Unitree Go2 (its <code>home</code> keyframe has 19 qpos values).</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>A model's joints, in XML order, are: a ball joint, a hinge, a
+free joint, a slide. Give <code>jnt_qposadr</code> and <code>jnt_dofadr</code> for each, and <code>nq</code>,
+<code>nv</code>.</p>
+<details class="solution"><summary>Show Solution</summary><p>qposadr: ball 0, hinge 4, free 5, slide 12 → nq = 13.
+dofadr: ball 0, hinge 3, free 4, slide 10 → nv = 11.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>For the box in <code>falling_box.xml</code>, a student writes
+<code>height = data.qpos[2]</code> and <code>spin_z = data.qpos[6]</code>, expecting the second to be the rotation speed
+about z. What does <code>qpos[6]</code> actually contain, and where is the spin rate?</p>
+<details class="solution"><summary>Show Solution</summary><p><code>qpos[6]</code> is the z component of the orientation
+quaternion (<code>qpos[3:7]</code> is w, x, y, z) — an orientation, not a speed. The spin rate about the box's own z axis
+is <code>data.qvel[5]</code> (angular velocity <code>qvel[3:6]</code>, in the body frame).</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

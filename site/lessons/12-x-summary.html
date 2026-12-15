@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="12.x">
+<article class="lesson">
+
+<p>This chapter was a first look at legged robots: what a quadruped model looks like, how to make one stand with
+the PD controller you already knew, and why walking pushes most people towards learned controllers.</p>
+
+<h2>Chapter review</h2>
+
+<ul>
+<li><a href="12-01-unitree-go2.html">Lesson 12.1</a> loaded the <strong>Unitree Go2</strong> from Menagerie. Its trunk
+has a <strong>free joint</strong> (a <em>floating base</em>: 7 numbers in <code>qpos</code>, 6 in <code>qvel</code>),
+followed by 12 leg hinges in the order FL, FR, RL, RR × (hip abduction, thigh, knee). That gives
+<code>nq = 19</code>, <code>nv = 18</code>, but only <code>nu = 12</code> actuators: the robot is
+<strong>underactuated</strong>. The actuators are torque <code>&lt;motor&gt;</code>s (±23.7 N·m, knees ±45.43 N·m).
+The feet are small sphere geoms with soft, high-friction contacts.</li>
+<li><a href="12-02-standing.html">Lesson 12.2</a> showed that the <code>home</code> keyframe alone makes the robot
+collapse (its <code>ctrl</code> values are angles fed to torque motors), then wrote a 12-joint PD controller in one
+NumPy line, <code>KP*(q_target - qpos[7:]) - KD*qvel[6:]</code>. Higher gains sag less. The robot lay down, stood up
+along a smoothstep-interpolated trajectory, held its stance with the four foot forces summing to its 149 N weight,
+recovered from a 100 N × 0.1 s push and fell over after a 200 N push, because a joint-space PD controller does not
+balance.</li>
+<li><a href="12-03-why-walking-is-hard.html">Lesson 12.3</a> tried an <strong>open-loop trot</strong> (sine-wave joint
+targets). It moved forward on flat ground but drifted, could not steer, stalled at a 4 cm step and fell after a hard
+push. Walking is hard because of underactuation, one-sided friction-limited contacts, switching (hybrid) dynamics and
+dynamic balance. Classical answers are ZMP, Raibert heuristics, convex MPC and CPGs; the modern answer is
+<strong>RL policies trained in massively parallel simulation</strong> that output joint targets for a PD loop.</li>
+</ul>
+
+<h2>Glossary</h2>
+<table>
+<tr><th>Term</th><th>Meaning</th></tr>
+<tr><td>Floating base</td><td>A robot whose main body is not attached to the world; modelled with a free joint.</td></tr>
+<tr><td>Underactuated</td><td>Fewer actuators than degrees of freedom; some motions can only be produced indirectly.</td></tr>
+<tr><td>Hip abduction / thigh / knee</td><td>The three joints of a Go2 leg: sideways swing (x axis), forward/back swing (y), knee bend (y).</td></tr>
+<tr><td>Steady-state error (sag)</td><td>The remaining joint error of a PD controller holding a load; smaller with higher K<sub>p</sub>.</td></tr>
+<tr><td>Smoothstep</td><td>The blend <code>s²(3 − 2s)</code>, used to interpolate targets with zero velocity at both ends.</td></tr>
+<tr><td><code>xfrc_applied</code></td><td><code>MjData</code> array of external forces/torques (world frame) applied to each body's centre of mass.</td></tr>
+<tr><td>Gait / trot</td><td>A pattern of leg movements; in a trot, diagonal leg pairs move together.</td></tr>
+<tr><td>Open-loop control</td><td>Commands computed from time only, without using measurements.</td></tr>
+<tr><td>Support polygon</td><td>The area enclosed by the feet touching the ground.</td></tr>
+<tr><td>Static / dynamic stability</td><td>Balanced because the centre of mass is above the support polygon / balanced only because of continued motion and well-placed steps.</td></tr>
+<tr><td>Hybrid dynamics</td><td>Dynamics that switch between different sets of equations (here: as feet make and break contact).</td></tr>
+<tr><td>ZMP, MPC, CPG</td><td>Zero-moment point, model-predictive control, central pattern generator: classical locomotion approaches.</td></tr>
+</table>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+
+<div class="question"><p><strong>Question #1</strong></p><p>A friend writes a controller for the Go2 and the robot
+behaves strangely. Their code is:</p>
+<pre data-label="snippet"><code class="language-python">q, qd = data.qpos[-12:], data.qvel[-12:]
+data.ctrl[:] = KP * (q_target - q) + KD * qd</code></pre>
+<p>What is wrong?</p>
+<details class="solution"><summary>Show Solution</summary><p>The slices are actually fine (<code>[-12:]</code> takes the
+last 12 entries, i.e. the leg joints, of both arrays). The bug is the <strong>sign of the damping term</strong>:
+<code>+ KD * qd</code> pushes the joint in the direction it is already moving, adding energy instead of removing it. It
+must be <code>- KD * qd</code>. In lesson 12.2 a negative damping gain made the robot shake itself to the floor.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>What does this print for the Go2 scene, and why?</p>
+<pre data-label="snippet"><code class="language-python">print(model.nq - model.nv, model.nv - model.nu)</code></pre>
+<details class="solution"><summary>Show Solution</summary><p><code>1 6</code>. <code>nq − nv = 1</code> because the
+free joint's orientation uses a 4-number quaternion in <code>qpos</code> but a 3-number angular velocity in
+<code>qvel</code>. <code>nv − nu = 6</code> because the 6 degrees of freedom of the trunk have no actuators.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>Your teammate wants to make the robot walk by loading
+the <code>home</code> keyframe and then adding <code>0.3 * sin(...)</code> to <code>data.ctrl</code> of every thigh.
+Explain in two sentences why this will not work for the Go2, but might "work" for a robot from Menagerie with
+<code>&lt;position&gt;</code> actuators.</p>
+<details class="solution"><summary>Show Solution</summary><p>The Go2's ctrl values are torques, so the keyframe's ctrl
+(0.9 / −1.8) and a 0.3 N·m sine are far too weak: the robot collapses. With position actuators, ctrl is a target angle
+and the actuator itself acts as a PD controller, so adding a sine to the targets gives an open-loop gait like the one in
+lesson 12.3.</p></details></div>
+
+<div class="question"><p><strong>Question #4</strong></p><p>List the four reasons from lesson 12.3 why legged
+locomotion is harder than hovering a drone.</p>
+<details class="solution"><summary>Show Solution</summary><p>(1) The trunk is underactuated and can only be moved
+through foot contacts; (2) contacts can only push and are limited by friction (friction cones); (3) contacts switch on
+and off every step, so the dynamics are hybrid with impacts; (4) in dynamic gaits like the trot the robot is not
+statically stable and must keep placing its feet to avoid falling. A drone is underactuated too, but its rotors act
+continuously and smoothly.</p></details></div>
+
+<div class="question"><p><strong>Question #5</strong></p><p>In lesson 12.2 the standing Go2 survived a 100 N push and
+fell after a 200 N push (both 0.1 s long). Write a program that finds the largest push, in 10 N steps, that it
+survives. Start from <code>home</code>, use the PD gains 80/4, push in +y at t = 1 s, and judge the result at
+t = 4 s.</p>
+<details class="solution"><summary>Show Solution</summary>
+<pre data-file="examples/ch12/go2_push_sweep.py"><code class="language-python">"""Chapter 12 quiz: find the largest 0.1 s sideways push the standing Go2 survives."""
+from pathlib import Path
+
+import mujoco
+
+MENAGERIE = Path(__file__).resolve().parents[2] / "third_party" / "mujoco_menagerie"
+model = mujoco.MjModel.from_xml_path(str(MENAGERIE / "unitree_go2" / "scene.xml"))
+data = mujoco.MjData(model)
+KP, KD = 80.0, 4.0
+q_target = model.key("home").qpos[7:].copy()
+base = model.body("base").id
+
+
+def survives(force):
+    mujoco.mj_resetDataKeyframe(model, data, model.key("home").id)
+    while data.time &lt; 4.0:
+        data.ctrl[:] = KP * (q_target - data.qpos[7:]) - KD * data.qvel[6:]
+        data.xfrc_applied[base, 1] = force if 1.0 &lt;= data.time &lt; 1.1 else 0.0
+        mujoco.mj_step(model, data)
+    w, x, y, z = data.qpos[3:7]
+    return 1 - 2 * (x * x + y * y) &gt; 0.9          # trunk z-axis within ~25 deg of vertical
+
+
+for force in range(100, 260, 10):
+    ok = survives(force)
+    print(f"{force:4d} N -&gt; {'stands' if ok else 'falls'}")
+    if not ok:
+        break</code></pre>
+<pre class="output"> 100 N -&gt; stands
+ 110 N -&gt; stands
+ 120 N -&gt; stands
+ 130 N -&gt; stands
+ 140 N -&gt; stands
+ 150 N -&gt; stands
+ 160 N -&gt; stands
+ 170 N -&gt; stands
+ 180 N -&gt; falls</pre>
+<p>About 170 N. The quantity that really matters is the impulse, force × duration = 17 N·s, which gives the 15.2 kg robot
+a sideways velocity of about 1.1 m/s. The upright test <code>1 - 2(x² + y²)</code> is the z-component of the trunk's
+z-axis in world coordinates (the cosine of the tilt angle), computed straight from the quaternion.</p></details></div>
+
+<div class="question"><p><strong>Question #6</strong></p><p>A <em>gait diagram</em> shows, over time, which feet
+touch the ground. Write a program that runs the open-loop trot of lesson 12.3 and, for the second second of trotting,
+prints one row per foot with <code>#</code> for "in contact" and <code>.</code> for "in the air", sampled at
+50 Hz. Do the diagonal pairs really move together?</p>
+<details class="solution"><summary>Show Solution</summary>
+<pre data-file="examples/ch12/go2_gait_diagram.py"><code class="language-python">"""Chapter 12 quiz: print a gait diagram (which feet touch the ground) for the open-loop trot."""
+from pathlib import Path
+
+import mujoco
+import numpy as np
+
+MENAGERIE = Path(__file__).resolve().parents[2] / "third_party" / "mujoco_menagerie"
+model = mujoco.MjModel.from_xml_path(str(MENAGERIE / "unitree_go2" / "scene.xml"))
+data = mujoco.MjData(model)
+KP, KD = 80.0, 4.0
+q_stand = model.key("home").qpos[7:].copy()
+LEG_PHASE = [0.0, np.pi, np.pi, 0.0]                  # FL, FR, RL, RR
+FEET = ["FL", "FR", "RL", "RR"]
+foot_ids = [model.geom(name).id for name in FEET]
+
+
+def trot_targets(t, freq=2.0, thigh_amp=0.3, knee_lift=0.5):
+    q = q_stand.copy()
+    for leg in range(4):
+        phase = 2 * np.pi * freq * t + LEG_PHASE[leg]
+        q[3 * leg + 1] += -thigh_amp * np.sin(phase)
+        q[3 * leg + 2] += -knee_lift * max(0.0, np.cos(phase))
+    return q
+
+
+rows = {name: "" for name in FEET}
+mujoco.mj_resetDataKeyframe(model, data, model.key("home").id)
+step = 0
+while data.time &lt; 3.0:
+    q_target = q_stand if data.time &lt; 1.0 else trot_targets(data.time - 1.0)
+    data.ctrl[:] = KP * (q_target - data.qpos[7:]) - KD * data.qvel[6:]
+    mujoco.mj_step(model, data)
+    step += 1
+    if data.time &gt; 2.0 and step % 10 == 0:          # sample the last second at 50 Hz
+        touching = {data.contact[i].geom1 for i in range(data.ncon)} | \
+                   {data.contact[i].geom2 for i in range(data.ncon)}
+        for name, gid in zip(FEET, foot_ids):
+            rows[name] += "#" if gid in touching else "."
+
+for name in FEET:
+    print(name, rows[name])</code></pre>
+<pre class="output">FL .........#################........#################
+FR #############........#################........#####
+RL ###########........#################........#######
+RR ......#################........#################...</pre>
+<p>The pattern repeats every 25 samples (0.5 s, the 2 Hz gait). Each foot is in the air for about 8 samples
+(0.16 s) per cycle. FL and RR are mostly down together, and so are FR and RL, so it is a trot — but not a perfect one:
+the rear foot of each diagonal pair touches down about 0.1 s after the front foot, even though they receive identical
+commands. The front and rear legs are mounted differently and carry different loads, so the same joint motion produces
+different foot timing. An open-loop gait cannot notice this; a feedback controller (or a learned policy) can.</p></details></div>
+
+<div class="question"><p><strong>Question #7</strong></p><p>An RL locomotion policy typically outputs joint
+<em>position targets</em> at 50 Hz instead of torques at 500 Hz. Give two reasons this is a good idea.</p>
+<details class="solution"><summary>Show Solution</summary><p>(1) The PD loop underneath provides fast, stable,
+low-level stiffness and damping, so the network only has to learn the slower "what pose next" decisions — the learning
+problem becomes much easier. (2) It matches the hardware: real robots run joint PD loops on their motor drivers at high
+rate and accept position targets from a higher-level computer. A lower policy rate also means fewer decisions per
+second of simulated time, so fewer network evaluations per episode.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

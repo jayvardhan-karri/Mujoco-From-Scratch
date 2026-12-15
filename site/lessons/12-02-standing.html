@@ -1,0 +1,353 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="12.2">
+<article class="lesson">
+
+<p>Before a legged robot can walk, it has to stand. In this lesson you will make the Go2 lie down, get up smoothly,
+hold its stance, and then get shoved sideways — once gently, once hard. Along the way you will read the contact force
+under each foot and see why "holding a pose" is not the same thing as "keeping your balance".</p>
+
+<p>All of it uses one tool you already know: the <strong>PD controller</strong> from
+<a href="05-03-pd-controller.html">lesson 5.3</a>, applied to all 12 joints at once.</p>
+
+<h2>First attempt: just load the keyframe</h2>
+
+<p>The Go2 comes with a <code>home</code> keyframe that looks like a standing pose. Loading it and stepping seems the
+obvious way to make it stand. The program below tries that, and then tries again with a PD controller holding the
+keyframe's joint angles:</p>
+
+<pre data-file="examples/ch12/go2_home_collapse.py"><code class="language-python">"""Lesson 12.2: the 'home' keyframe alone does NOT make the Go2 stand.
+
+The Go2 actuators are torque motors, so the keyframe's ctrl values
+(0, 0.9, -1.8, ...) are applied as torques in N*m, not as joint angles.
+"""
+from pathlib import Path
+
+import mujoco
+import numpy as np
+
+MENAGERIE = Path(__file__).resolve().parents[2] / "third_party" / "mujoco_menagerie"
+model = mujoco.MjModel.from_xml_path(str(MENAGERIE / "unitree_go2" / "scene.xml"))
+data = mujoco.MjData(model)
+
+# Attempt 1: load the keyframe and just step.
+mujoco.mj_resetDataKeyframe(model, data, model.key("home").id)
+while data.time &lt; 2.0:
+    mujoco.mj_step(model, data)
+print(f"keyframe only : base height after 2 s = {data.qpos[2]:.3f} m")
+
+# Attempt 2: load the keyframe and hold it with a PD controller on every joint.
+KP, KD = 60.0, 5.0
+q_target = model.key("home").qpos[7:].copy()
+mujoco.mj_resetDataKeyframe(model, data, model.key("home").id)
+while data.time &lt; 2.0:
+    q, qd = data.qpos[7:], data.qvel[6:]
+    data.ctrl[:] = KP * (q_target - q) - KD * qd   # torques, clipped to ctrlrange
+    mujoco.mj_step(model, data)
+print(f"keyframe + PD : base height after 2 s = {data.qpos[2]:.3f} m")
+print("max joint error: %.3f rad" % np.abs(q_target - data.qpos[7:]).max())</code></pre>
+<pre class="output">keyframe only : base height after 2 s = 0.077 m
+keyframe + PD : base height after 2 s = 0.256 m
+max joint error: 0.117 rad</pre>
+
+<p>With the keyframe alone, the trunk ends up 7.7 cm above the floor: the robot collapsed onto its belly. As you saw in
+<a href="12-01-unitree-go2.html">lesson 12.1</a>, the Go2's actuators are <strong>torque motors</strong>, and the
+keyframe's <code>ctrl</code> values (<code>0, 0.9, -1.8, …</code>) are joint <em>angles</em> that someone copied into the
+ctrl field. Applied as torques they are a feeble 0.9 N·m and −1.8 N·m.</p>
+
+<div class="callout warning"><div class="callout-title">Warning</div><p>Always check what an actuator's <code>ctrl</code>
+means before trusting a keyframe's <code>ctrl</code> values: an angle for <code>&lt;position&gt;</code> actuators, a
+velocity for <code>&lt;velocity&gt;</code>, a force or torque for <code>&lt;motor&gt;</code>. A keyframe written for
+one actuator type silently does something else with another. Many Menagerie robots use position actuators, where a
+keyframe's ctrl really is a pose; the Go2 does not.</p></div>
+
+<h2>A PD controller for 12 joints</h2>
+
+<p>The second attempt computes, every physics step, a torque for each joint:</p>
+
+<p style="text-align:center"><code>τ = K<sub>p</sub> (q<sub>target</sub> − q) − K<sub>d</sub> q̇</code></p>
+
+<p>With NumPy (<a href="01-04-vectors-matrices.html">lesson 1.4</a>) this is one line for all 12 joints, because
+<code>data.qpos[7:]</code>, <code>data.qvel[6:]</code> and <code>q_target</code> are all arrays of 12 numbers in the same
+leg order. Note the different start indices: the free joint uses 7 entries of <code>qpos</code> but only 6 of
+<code>qvel</code>. The computed torques may exceed the motor limits; MuJoCo clamps <code>ctrl</code> to
+<code>ctrlrange</code> for you (the model uses <code>autolimits</code>, so <code>ctrllimited</code> is on).</p>
+
+<div class="callout warning"><div class="callout-title">Warning</div><p>The classic floating-base bug is an off-by-one
+in those slices. This line runs without any error:</p>
+<pre data-label="snippet"><code class="language-python">data.ctrl[:] = KP * (q_target - data.qpos[6:18]) - KD * data.qvel[6:]   # WRONG: qpos[6] is the quaternion's z</code></pre>
+<p>It is still 12 numbers, so NumPy is happy — but every joint is now controlled using its neighbour's angle. When the
+author ran it, the Go2 crumpled to a trunk height of 0.16 m with joints 2.6 rad away from their targets. Use
+<code>qpos[7:]</code> and <code>qvel[6:]</code>, or better, look the addresses up with
+<code>model.jnt_qposadr</code> / <code>model.jnt_dofadr</code>.</p></div>
+
+<p>With the PD loop the robot stands, at 0.256 m. But the joints are still 0.117 rad (about 7°) away from their targets.
+That is the <strong>steady-state error</strong> of a proportional controller under load: the knees carry the robot's
+weight, and a spring only pushes back once it has been compressed. The error times <code>KP</code> is roughly the torque
+needed to hold the weight. How much it sags depends on the stiffness:</p>
+
+<pre data-file="examples/ch12/go2_gain_sweep.py"><code class="language-python">"""Lesson 12.2: how stiff must the PD controller be? Hold 'home' for 3 s with different gains."""
+from pathlib import Path
+
+import mujoco
+import numpy as np
+
+MENAGERIE = Path(__file__).resolve().parents[2] / "third_party" / "mujoco_menagerie"
+model = mujoco.MjModel.from_xml_path(str(MENAGERIE / "unitree_go2" / "scene.xml"))
+data = mujoco.MjData(model)
+q_target = model.key("home").qpos[7:].copy()
+
+print(" kp    kd   base z [m]   worst joint error [rad]")
+for kp, kd in [(10, 1), (20, 1), (40, 2), (80, 4), (300, 5), (1000, 10), (80, -4)]:
+    mujoco.mj_resetDataKeyframe(model, data, model.key("home").id)
+    while data.time &lt; 3.0:
+        data.ctrl[:] = kp * (q_target - data.qpos[7:]) - kd * data.qvel[6:]
+        mujoco.mj_step(model, data)
+    err = np.abs(q_target - data.qpos[7:]).max()
+    print(f"{kp:4d}  {kd:4d}     {data.qpos[2]:.3f}        {err:.3f}")</code></pre>
+<pre class="output"> kp    kd   base z [m]   worst joint error [rad]
+  10     1     0.158        0.580
+  20     1     0.196        0.442
+  40     2     0.243        0.198
+  80     4     0.261        0.084
+ 300     5     0.272        0.020
+1000    10     0.274        0.006
+  80    -4     0.062        0.850</pre>
+
+<p>Higher gains mean less sag. The last row shows the classic sign mistake: a <em>negative</em> damping gain pumps
+energy in instead of removing it, and the robot shakes itself to the floor.</p>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div><p>Stiffer is not automatically better.
+On a real robot, high gains amplify sensor noise and delays, make the motors buzz, and turn every bump into a hard
+impact. Learned locomotion policies usually run with fairly soft gains (tens of N·m/rad), and the policy learns to aim
+its targets a little "past" where it wants the joints to be, to make up for the sag. In simulation you can get away
+with almost anything — one more reason to be suspicious of controllers that only work in simulation.</p></div>
+
+<h2>Standing up from lying down</h2>
+
+<p>Now a complete little behaviour:</p>
+<ol>
+<li><strong>0–1 s:</strong> lie on the floor with the legs folded (<code>Q_LIE</code>).</li>
+<li><strong>1–2.5 s:</strong> blend the joint targets from <code>Q_LIE</code> to the <code>home</code> pose.</li>
+<li><strong>2.5–8 s:</strong> hold the stance. At t = 4 s, push the trunk sideways with 100 N for 0.1 s; at t = 6 s,
+push with 200 N for 0.1 s.</li>
+</ol>
+
+<p>The push uses <code>data.xfrc_applied</code>, the "external force on a body" array: one row of 6 numbers (force,
+then torque, in world coordinates) per body, applied at the body's centre of mass. The viewer's mouse perturbation writes
+into this same array. Contact forces are read with <code>mj_contactForce</code>, exactly as in
+<a href="06-05-reading-contacts.html">lesson 6.5</a>.</p>
+
+<pre data-file="examples/ch12/go2_stand_up.py"><code class="language-python">"""Lesson 12.2: lie down -&gt; stand up -&gt; hold -&gt; get pushed, with a joint PD controller.
+
+Saves a plot (base height, roll + push force, per-foot contact forces) and a short video.
+"""
+from pathlib import Path
+
+import imageio.v2 as imageio
+import matplotlib.pyplot as plt
+import mujoco
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[2]
+MENAGERIE = ROOT / "third_party" / "mujoco_menagerie"
+OUT = ROOT / "site" / "img" / "ch12"
+
+model = mujoco.MjModel.from_xml_path(str(MENAGERIE / "unitree_go2" / "scene.xml"))
+data = mujoco.MjData(model)
+
+KP, KD = 80.0, 4.0
+Q_LIE = np.tile([0.0, 1.25, -2.70], 4)               # legs folded under the body
+Q_STAND = model.key("home").qpos[7:].copy()          # 0, 0.9, -1.8 per leg
+T_LIE, T_RISE = 1.0, 1.5                             # seconds lying, seconds rising
+PUSHES = [(4.0, 0.1, 100.0), (6.0, 0.1, 200.0)]      # (start [s], duration [s], force in +y [N])
+FEET = ["FL", "FR", "RL", "RR"]
+foot_ids = [model.geom(name).id for name in FEET]
+base_id = model.body("base").id
+
+
+def target_angles(t):
+    """Joint targets: lie still, then blend smoothly from Q_LIE to Q_STAND."""
+    s = np.clip((t - T_LIE) / T_RISE, 0.0, 1.0)
+    s = s * s * (3 - 2 * s)                          # smoothstep: zero speed at both ends
+    return (1 - s) * Q_LIE + s * Q_STAND
+
+
+def push_force(t):
+    for start, duration, force in PUSHES:
+        if start &lt;= t &lt; start + duration:
+            return force
+    return 0.0
+
+
+def foot_forces():
+    """Normal contact force (N) on each foot geom."""
+    forces, f6 = np.zeros(4), np.zeros(6)
+    for i in range(data.ncon):
+        con = data.contact[i]
+        for k, gid in enumerate(foot_ids):
+            if gid in (con.geom1, con.geom2):
+                mujoco.mj_contactForce(model, data, i, f6)
+                forces[k] += f6[0]                   # f6[0] = normal component
+    return forces
+
+
+# Start lying on the floor with the legs folded.
+mujoco.mj_resetData(model, data)
+data.qpos[2] = 0.12
+data.qpos[7:] = Q_LIE
+
+renderer = mujoco.Renderer(model, height=352, width=480)
+cam = mujoco.MjvCamera()
+cam.distance, cam.azimuth, cam.elevation = 1.4, 160, -15
+frames, log = [], {"t": [], "z": [], "push": [], "feet": [], "roll": []}
+step = 0
+while data.time &lt; 8.0:
+    q, qd = data.qpos[7:], data.qvel[6:]
+    data.ctrl[:] = KP * (target_angles(data.time) - q) - KD * qd   # PD -&gt; joint torques
+    data.xfrc_applied[base_id, :3] = [0.0, push_force(data.time), 0.0]
+    mujoco.mj_step(model, data)
+    step += 1
+    if step % 10 == 0:                               # log at 50 Hz
+        w, x, y, z = data.qpos[3:7]
+        log["roll"].append(np.arctan2(2 * (w * x + y * z), 1 - 2 * (x * x + y * y)))
+        log["t"].append(data.time); log["z"].append(data.qpos[2])
+        log["push"].append(push_force(data.time)); log["feet"].append(foot_forces())
+    if step % 20 == 0:                               # 500 Hz / 20 = 25 fps video
+        cam.lookat[:] = [data.qpos[0], data.qpos[1], 0.15]
+        renderer.update_scene(data, camera=cam)
+        frames.append(renderer.render())
+renderer.close()
+
+t, z, feet = np.array(log["t"]), np.array(log["z"]), np.array(log["feet"])
+roll = np.degrees(np.unwrap(log["roll"]))           # unwrap: no jumps at +-180 deg
+for when in (0.9, 2.6, 3.9, 4.3, 5.5, 6.3, 7.9):
+    k = np.argmin(abs(t - when))
+    print(f"t={t[k]:.1f}s  z={z[k]:.3f} m  roll={roll[k]:+7.1f} deg  "
+          f"feet [N] = {np.round(feet[k]).astype(int)}  sum={feet[k].sum():.0f}")
+print(f"robot weight = {model.body_subtreemass[base_id] * 9.81:.0f} N")
+
+fig, ax = plt.subplots(3, 1, figsize=(7, 6.5), sharex=True)
+ax[0].plot(t, z); ax[0].set_ylabel("base height [m]")
+ax[1].plot(t, roll, color="tab:purple"); ax[1].set_ylabel("roll [deg]", color="tab:purple")
+ax1b = ax[1].twinx()
+ax1b.fill_between(t, log["push"], color="tab:red", alpha=0.25)
+ax1b.set_ylabel("push [N]", color="tab:red")
+for k, name in enumerate(FEET):
+    ax[2].plot(t, feet[:, k], label=name, lw=1)
+ax[2].set_ylabel("foot normal force [N]"); ax[2].set_xlabel("time [s]")
+ax[2].legend(ncol=4, fontsize=8)
+for a in ax:
+    a.grid(alpha=0.3)
+fig.tight_layout()
+fig.savefig(OUT / "go2_stand_push.png", dpi=110)
+imageio.mimsave(OUT / "go2_stand_push.mp4", frames, fps=25, quality=6)
+print(f"saved go2_stand_push.png and go2_stand_push.mp4 ({len(frames)} frames)")</code></pre>
+<pre class="output">t=0.9s  z=0.100 m  roll=   +0.0 deg  feet [N] = [ 6  6 46 46]  sum=103
+t=2.6s  z=0.259 m  roll=   -0.0 deg  feet [N] = [33 33 41 41]  sum=148
+t=3.9s  z=0.260 m  roll=   -0.0 deg  feet [N] = [34 34 40 40]  sum=149
+t=4.3s  z=0.262 m  roll=   -2.3 deg  feet [N] = [35 37 42 42]  sum=156
+t=5.5s  z=0.262 m  roll=   -0.6 deg  feet [N] = [33 35 43 38]  sum=149
+t=6.3s  z=0.287 m  roll=  -32.4 deg  feet [N] = [58  0 79  0]  sum=137
+t=7.9s  z=0.058 m  roll= -180.0 deg  feet [N] = [0 0 0 0]  sum=0
+robot weight = 149 N
+saved go2_stand_push.png and go2_stand_push.mp4 (200 frames)</pre>
+
+<p>The program is longer than usual, so let's walk through the parts that are new.</p>
+
+<h3>Interpolating the targets</h3>
+
+<p><code>target_angles(t)</code> computes a blend factor <code>s</code> that goes from 0 to 1 during the 1.5 s rise,
+then shapes it with the <strong>smoothstep</strong> polynomial <code>s²(3 − 2s)</code>, whose slope is zero at both ends.
+The targets therefore start and stop moving gently. Why not just jump the targets to the standing pose? Try it (set
+<code>T_RISE = 0.001</code>): the PD controller sees a huge error, every motor saturates at once, and the robot
+"pops" up — when the author tried it, the trunk overshot to 0.285 m and the robot shuffled 3 cm backwards before
+settling. It survives in simulation, but on hardware that kind of jolt is hard on gearboxes and easily trips a
+robot that is standing on anything less friendly than a flat floor. Smooth reference trajectories are standard practice for any robot, arms
+included.</p>
+
+<h3>The pose to lie in</h3>
+
+<p><code>Q_LIE</code> folds each leg tightly (thigh 1.25 rad, knee −2.70 rad, just inside the knee's −2.72 rad limit).
+The trunk is dropped from 12 cm and settles at 10 cm. At t = 0.9 s the feet carry only 103 N of the robot's 149 N
+weight — the rest rests on the trunk and legs touching the floor.</p>
+
+<h3>Reading the results</h3>
+
+<figure><img src="../img/ch12/go2_stand_push.png" alt="Three stacked plots over 8 seconds: base height rising from 0.10 to 0.26 m then dropping to 0.06 after the second push; roll angle staying near zero after the first push and going to minus 180 degrees after the second; foot normal forces for the four feet" width="640">
+<figcaption>Top: trunk height. Middle: roll angle (purple) and the two pushes (red). Bottom: normal force on each foot.</figcaption></figure>
+
+<p>While standing (t = 2.6–4 s), the four foot forces add up to 149 N: exactly the robot's weight, as Newton says they
+must when nothing accelerates. They are not equal, though: the rear feet carry about 40 N each and the front feet 34 N,
+because the centre of mass is not exactly midway between the front and rear feet.</p>
+
+<p><strong>The 100 N push</strong> gives the 15.2 kg robot a sideways impulse of 10 N·s, about 0.66 m/s. The trunk
+rolls 2.3°, the feet on one side take more load and the other side almost unloads (see the dips in the bottom plot
+just after t = 4 s), and then the joint PD springs everything back. The robot recovers: its feet slid about 1 cm and it ends up tilted by
+half a degree, with slightly uneven foot forces.</p>
+
+<p><strong>The 200 N push</strong> doubles the impulse. The two right feet (<code>FR</code>, <code>RR</code>) lift off —
+their forces drop to zero — so the robot is balancing on its two left feet. Nothing in the controller reacts to that,
+and it rolls past the point of no return and lands on its back (roll −180°).</p>
+
+<video controls width="480" style="max-width:100%" src="../img/ch12/go2_stand_push.mp4"></video>
+<p><em>Video: lie down, stand up, survive the first push, topple after the second (8 s, rendered with the script above).</em></p>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div><p>The PD controller keeps the
+<em>joint angles</em> where you asked. It knows nothing about the <em>trunk</em> tipping over, where the centre of mass is,
+or whether a foot has left the ground. A person pushed that hard would take a step sideways to put a foot back under
+their centre of mass. Deciding <em>when</em> and <em>where</em> to step is the balance problem — and it is the heart of
+the next lesson.</p></div>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div><p><code>xfrc_applied</code> is also the
+easiest way to test your drone controllers from chapter 11 against disturbances: apply a short sideways force (a gust)
+or a torque (a bump on one rotor) to the drone body and plot how the attitude and position loops recover. It is
+exactly what we will do with domain randomization when we train a hover policy in
+<a href="13-03-custom-env.html">lesson 13.3</a>. For steady wind, <a href="11-08-wind-drag.html">lesson 11.8</a>'s
+<code>&lt;option wind&gt;</code> is the physically better tool.</p></div>
+
+<div class="callout tip"><div class="callout-title">Tip</div><p>The control loop here runs at the physics rate, 500 Hz,
+because it is one line of NumPy. Real quadrupeds run their joint PD loops on the motor drivers at several kHz, and the
+"brain" above them (a walking controller or a neural network policy) sends new targets at a lower rate, often
+50–100 Hz. We meet this split again as <em>control decimation</em> in <a href="13-01-rl-in-one-page.html">lesson 13.1</a>.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>In the standing phase, the four foot forces add up to 149 N.
+Where does that number come from, and when would the sum be larger?</p>
+<details class="solution"><summary>Show Solution</summary><p>It is the robot's weight, 15.21 kg × 9.81 m/s². When the
+robot stands still, the ground must push up with exactly its weight. The sum is larger when the trunk accelerates
+upward (for example just after the push, when the sum briefly reached 156 N, or while landing from a jump) and smaller
+when it accelerates downward.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>Why does the controller use <code>data.qvel[6:]</code>
+but <code>data.qpos[7:]</code>?</p>
+<details class="solution"><summary>Show Solution</summary><p>The free joint of the trunk takes 7 entries in
+<code>qpos</code> (position + quaternion) but 6 in <code>qvel</code> (linear + angular velocity). The 12 leg joints come
+after those.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>Modify <code>go2_stand_up.py</code> so the robot stands up
+<em>and then sits down again</em> between t = 5 and 6.5 s (and remove the pushes). Which function do you change?</p>
+<details class="solution"><summary>Show Solution</summary><p>Only <code>target_angles</code> (and set
+<code>PUSHES = []</code>). For example:</p>
+<pre data-label="snippet"><code class="language-python">def target_angles(t):
+    up = np.clip((t - T_LIE) / T_RISE, 0.0, 1.0)
+    down = np.clip((t - 5.0) / 1.5, 0.0, 1.0)
+    s = up - down                     # rises 0 -&gt; 1, later falls 1 -&gt; 0
+    s = s * s * (3 - 2 * s)
+    return (1 - s) * Q_LIE + s * Q_STAND</code></pre>
+<p>Since <code>up</code> is already 1 when <code>down</code> starts growing, <code>s</code> goes back from 1 to 0 and the
+robot folds its legs and lies down.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

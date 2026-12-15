@@ -1,0 +1,509 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="11.7">
+<article class="lesson">
+
+<p>Every controller so far has cheated. It read the drone's exact position, velocity, attitude and rotation rate from
+noise-free sensors that real drones don't have. A real drone knows its state only through imperfect sensors: a cheap
+IMU that is noisy and biased, a GPS or barometer that is slow and noisy, a rangefinder that only sees what is directly
+below, and cameras. This lesson simulates those sensors, builds two small estimators that turn them back into a state,
+and then flies the drone on the <em>estimated</em> state. That last step is the single most important realism upgrade
+in this chapter.</p>
+
+<h2>A realistic IMU at 1 kHz</h2>
+
+<p>In lesson <a href="05-05-noise-imu.html">5.5</a> you added noise to sensors in Python. We do the same here, because
+MuJoCo's sensor <code>noise</code> attribute is only stored in the model (<code>model.sensor_noise</code>); stepping the
+simulation does not add noise to <code>sensordata</code> (the author checked: a free-falling accelerometer with
+<code>noise="1"</code> read exactly zero). Our IMU model adds two kinds of error:</p>
+<ul>
+<li><strong>White noise</strong>, different every sample (standard deviation 0.01 rad/s for the gyro, 0.3 m/s² for the
+accelerometer per 1 kHz sample).</li>
+<li><strong>Bias</strong>, a constant offset (here 0.03, −0.02, 0.01 rad/s on the gyro, i.e. up to 1.7°/s). Bias is
+the real enemy: noise averages out, bias integrates into drift.</li>
+</ul>
+<p>We also raise the physics rate to 1 kHz (<code>model.opt.timestep = 0.001</code>), the typical IMU rate of a flight
+controller, while the controller stays at 250 Hz.</p>
+
+<pre data-label="examples/ch11/estimators.py (excerpt)"><code class="language-python">class ImuModel:
+    &quot;&quot;&quot;Adds white noise and a constant bias, like a cheap MEMS IMU.&quot;&quot;&quot;
+
+    def __init__(self, gyro_noise=0.01, gyro_bias=(0.03, -0.02, 0.01),
+                 accel_noise=0.3, accel_bias=(0.05, -0.05, 0.1), seed=0):
+        self.rng = np.random.default_rng(seed)          # fixed seed = repeatable runs
+        self.gyro_noise, self.accel_noise = gyro_noise, accel_noise   # std. dev. per sample
+        self.gyro_bias = np.array(gyro_bias)      # [rad/s]  (0.03 rad/s = 1.7 deg/s)
+        self.accel_bias = np.array(accel_bias)    # [m/s^2]
+
+    def read(self, data):
+        gyro = data.sensor(&quot;gyro&quot;).data + self.gyro_bias + self.rng.normal(0, self.gyro_noise, 3)
+        accel = data.sensor(&quot;accel&quot;).data + self.accel_bias + self.rng.normal(0, self.accel_noise, 3)
+        return gyro, accel</code></pre>
+
+<h2>Attitude from gyro and accelerometer: a complementary filter</h2>
+
+<p>The two IMU sensors have complementary strengths:</p>
+<ul>
+<li>Integrating the <strong>gyro</strong> gives a smooth attitude that reacts instantly, but any bias makes it drift
+without limit.</li>
+<li>The <strong>accelerometer</strong> at rest measures the reaction to gravity, i.e. it points "up". That gives roll
+and pitch with no drift, but it is noisy and also sees every acceleration of the drone.</li>
+</ul>
+<p>A <em>complementary filter</em> combines them: integrate the gyro, and continuously nudge the estimate a little
+towards the accelerometer's "up". Our version, after Mahony, Hamel and Pflimlin's <em>explicit complementary
+filter</em> (<a href="https://doi.org/10.1109/TAC.2008.923738">IEEE TAC 2008</a>), works directly with quaternions:
+the cross product between the measured and the estimated "up" directions is a small rotation that pulls them together
+(gain kp), and the same correction, integrated slowly (gain ki), learns the gyro bias.</p>
+
+<pre data-label="examples/ch11/estimators.py (excerpt)"><code class="language-python">class ComplementaryFilter:
+    &quot;&quot;&quot;Integrate the gyro (fast, but drifts); nudge towards the accelerometer&#x27;s
+    idea of &#x27;down&#x27; (noisy, but does not drift). kp sets how hard we nudge,
+    ki slowly learns the gyro bias. Mahony et al. call this the explicit
+    complementary filter.&quot;&quot;&quot;
+
+    def __init__(self, kp=0.5, ki=0.05, quat0=(1, 0, 0, 0)):
+        self.kp, self.ki = kp, ki
+        self.quat = np.array(quat0, dtype=float)
+        self.bias = np.zeros(3)
+
+    def update(self, gyro, accel, dt):
+        # where the filter thinks &#x27;up&#x27; is, expressed in the body frame
+        up_est = np.zeros(3)
+        q_inv = self.quat * [1, -1, -1, -1]                # conjugate = inverse
+        mujoco.mju_rotVecQuat(up_est, [0.0, 0.0, 1.0], q_inv)
+        # at rest (or hovering) the accelerometer measures +g along world &#x27;up&#x27;
+        up_meas = accel / max(np.linalg.norm(accel), 1e-6)
+        correction = np.cross(up_meas, up_est)             # small rotation between them
+        self.bias -= self.ki * correction * dt
+        omega = gyro - self.bias + self.kp * correction
+        mujoco.mju_quatIntegrate(self.quat, omega, dt)     # q &lt;- q * exp(omega dt)
+        self.quat /= np.linalg.norm(self.quat)
+        return self.quat.copy()</code></pre>
+
+<p>Two MuJoCo helpers do the quaternion work: <code>mju_rotVecQuat</code> rotates a vector by a quaternion (here by
+the inverse, to express world "up" in the body frame), and <code>mju_quatIntegrate(q, ω, dt)</code> advances a
+quaternion by a body-frame angular velocity, exactly what MuJoCo itself does for free joints. Let's run the filter
+alongside a flight (the controller still uses ground truth here; we only watch the estimate):</p>
+
+<pre data-file="examples/ch11/imu_attitude_estimate.py"><code class="language-python">&quot;&quot;&quot;Estimating attitude from a noisy, biased 1 kHz IMU: gyro-only vs complementary filter.&quot;&quot;&quot;
+import matplotlib.pyplot as plt
+import mujoco
+import numpy as np
+
+import plotstyle
+import quadlib as ql
+from estimators import ComplementaryFilter, ImuModel
+
+model, data = ql.load_quadrotor()
+model.opt.timestep = 0.001                    # physics (and IMU) at 1 kHz
+ctrl = ql.FlightController(model, dt=0.004)   # controller at 250 Hz, uses ground truth
+imu = ImuModel()
+gyro_only = ComplementaryFilter(kp=0.0, ki=0.0)   # kp = 0: pure gyro integration
+comp = ComplementaryFilter(kp=0.5, ki=0.05)
+route = [(2, 0, 1.0), (2, 2, 1.5), (0, 2, 1.0), (0, 0, 1.0)] * 2   # 2.5 s per point
+
+log = []
+step = 0
+while data.time &lt; 20.0:
+    gyro, accel = imu.read(data)              # every physics step = 1 kHz
+    q_gyro = gyro_only.update(gyro, accel, model.opt.timestep)
+    q_comp = comp.update(gyro, accel, model.opt.timestep)
+    if step % 4 == 0:                         # 250 Hz control
+        target = route[min(int(data.time / 2.5), len(route) - 1)]
+        data.ctrl[:] = ctrl.update(ql.read_state(data), target)
+    true_rpy = ql.euler_from_quat(data.sensor(&quot;quat&quot;).data)
+    log.append([data.time, *np.degrees(true_rpy), *np.degrees(ql.euler_from_quat(q_gyro)),
+                *np.degrees(ql.euler_from_quat(q_comp))])
+    mujoco.mj_step(model, data)
+    step += 1
+
+log = np.array(log)
+print(&quot;gyro bias (true)     :&quot;, imu.gyro_bias.round(4), &quot;rad/s&quot;)
+print(&quot;gyro bias (estimated):&quot;, comp.bias.round(4), &quot;rad/s&quot;)
+for name, cols in [(&quot;gyro only&quot;, slice(4, 6)), (&quot;complementary&quot;, slice(7, 9))]:
+    err = np.abs(log[:, cols] - log[:, 1:3])
+    print(f&quot;{name:14s}: roll/pitch error  max {err.max():5.2f} deg, &quot;
+          f&quot;mean {err.mean():5.2f} deg, at t=20 s {err[-1].round(2)} deg&quot;)
+
+plotstyle.use()
+fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(8, 5.2), sharex=True)
+for ax, i, name in [(ax1, 1, &quot;roll&quot;), (ax2, 2, &quot;pitch&quot;)]:
+    ax.plot(log[:, 0], log[:, i], color=plotstyle.REF, lw=2.5, label=&quot;ground truth&quot;)
+    ax.plot(log[:, 0], log[:, i + 3], label=&quot;gyro only (drifts)&quot;)
+    ax.plot(log[:, 0], log[:, i + 6], lw=1.2, label=&quot;complementary filter&quot;)
+    ax.set_ylabel(f&quot;{name} [deg]&quot;)
+ax1.legend(ncol=3, loc=&quot;lower center&quot;, bbox_to_anchor=(0.5, 1.0))
+ax2.set_xlabel(&quot;time [s]&quot;)
+fig.savefig(plotstyle.IMG / &quot;imu_attitude_estimate.png&quot;)</code></pre>
+<pre class="output">gyro bias (true)     : [ 0.03 -0.02  0.01] rad/s
+gyro bias (estimated): [ 0.0242 -0.0172 -0.0003] rad/s
+gyro only     : roll/pitch error  max 37.97 deg, mean 14.41 deg, at t=20 s [33.25 24.4 ] deg
+complementary : roll/pitch error  max  8.14 deg, mean  1.85 deg, at t=20 s [1.25 0.97] deg</pre>
+
+<figure><img src="../img/ch11/imu_attitude_estimate.png" alt="Roll and pitch versus time over a 20 second flight. Ground truth in grey, gyro-only estimate in blue drifting up to 30 degrees away, complementary filter in orange staying close to the truth with short deviations during accelerations." width="640">
+<figcaption>Gyro-only integration (blue) drifts by more than 30° in 20 s. The complementary filter (orange) stays
+within a few degrees and even learns the roll/pitch gyro bias.</figcaption></figure>
+
+<p>The gyro-only estimate is useless after a few seconds. The complementary filter is good on average (mean error
+1.85°) and estimates the roll and pitch bias to within about 20 %. But look at its largest error, 8°, and where it
+happens: during the hard accelerations at the start of each leg. And the yaw bias estimate is almost zero although the
+true yaw bias is 0.01 rad/s.</p>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div>
+<p>On a multirotor, the accelerometer is a poor tilt sensor in flight. It measures thrust divided by mass, which always
+points along the body z axis, whatever the drone's attitude. So while the drone accelerates sideways, the accelerometer
+says "level", and the filter is pulled away from the truth. In a steady hover it is fine, and rotor drag makes it less
+bad in reality (see Martin &amp; Salaün, "The true role of accelerometer feedback in quadrotor control", ICRA 2010).
+Gravity also says nothing about yaw: that needs a magnetometer, GPS heading or vision. Real autopilots (e.g. PX4's EKF2)
+fuse GPS velocity and position into the attitude estimate for these reasons.</p></div>
+
+<h2>Rangefinder: height above the ground</h2>
+
+<p>Our drone has a <code>rangefinder</code> sensor on the downward-pointing <code>range</code> site. Its semantics,
+which the author verified in MuJoCo 4.1:</p>
+<ul>
+<li>It returns the distance along the site's +z axis to the nearest geom surface, or <strong>−1</strong> if the ray hits
+nothing (e.g. pointing at the sky, or beyond a <code>cutoff</code> if you set one).</li>
+<li>It ignores geoms of the body the site is attached to (the drone doesn't see itself), but it does see geoms with
+<code>contype="0"</code>: our 1 mm thick landing pad shortened the reading from 0.950 to 0.949 m.</li>
+<li>When the drone tilts by θ, the ray is slanted and the reading grows by 1/cos θ; multiply by cos θ
+(<code>R[2, 2]</code>) to get the vertical height.</li>
+</ul>
+
+<p>Using it for <em>terrain following</em> is a nice trick: instead of a fixed altitude setpoint, we set
+z_cmd = z + (h_ref − h_measured) every step, so the position controller climbs or descends to keep 1 m of clearance.
+The terrain is built with MjSpec: three blocks and a ramp, and a fourth block that is a deliberate trap.</p>
+
+<pre data-file="examples/ch11/rangefinder_terrain.py"><code class="language-python">&quot;&quot;&quot;Terrain following: hold 1 m above the ground using the downward rangefinder.&quot;&quot;&quot;
+import matplotlib.pyplot as plt
+import mujoco
+import numpy as np
+
+import plotstyle
+import quadlib as ql
+
+# --- the world: our quadrotor plus a few blocks and a ramp on the floor (MjSpec, ch. 7)
+spec = mujoco.MjSpec.from_file(str(ql.HERE / &quot;quadrotor.xml&quot;))
+blocks = [  # (x centre, half length, height, pitch angle in degrees)
+    (3.0, 1.0, 0.3, 0), (5.5, 0.75, 0.8, 0), (8.5, 1.5, 0.5, -15), (11.0, 0.5, 1.2, 0)]
+for i, (x, half, h, angle) in enumerate(blocks):
+    spec.worldbody.add_geom(name=f&quot;block{i}&quot;, type=mujoco.mjtGeom.mjGEOM_BOX, pos=[x, 0, h / 2],
+                            size=[half, 1.0, h / 2], rgba=[0.55, 0.45, 0.35, 1],
+                            quat=ql.quat_from_euler(0, np.radians(angle), 0))
+model = spec.compile()
+data = mujoco.MjData(model)
+mujoco.mj_resetDataKeyframe(model, data, model.key(&quot;hover&quot;).id)
+mujoco.mj_forward(model, data)
+
+ctrl = ql.FlightController(model, dt=0.004)
+quad_id = model.body(&quot;quad&quot;).id
+H_REF = 1.0                         # desired height above whatever is below us
+OFFSET = 0.05                       # the range site sits 5 cm below the body origin
+z_cmd, log, first_touch = 1.0, [], None
+while data.time &lt; 14.0:
+    s = ql.read_state(data)
+    rng = data.sensor(&quot;range&quot;).data[0]          # distance along the site&#x27;s +z (pointing down)
+    R = data.xmat[quad_id].reshape(3, 3)
+    if rng &gt;= 0:                                 # -1 means: the ray hit nothing
+        height = rng * R[2, 2] + OFFSET          # tilted ray is longer: use the vertical part
+        z_cmd = s[&quot;pos&quot;][2] + (H_REF - height)   # climb/descend by the height error
+    x_ref = min(1.0 * data.time, 12.5)           # fly along +x at 1 m/s
+    data.ctrl[:] = ctrl.update(s, [x_ref, 0.0, z_cmd])
+    mujoco.mj_step(model, data, 2)
+    if data.ncon &gt; 0 and first_touch is None:     # did we hit anything?
+        c = data.contact[0]
+        first_touch = (f&quot;t={data.time:.2f} s, x={s[&#x27;pos&#x27;][0]:.2f} m: &quot;
+                       f&quot;{model.geom(c.geom[0]).name} touches {model.geom(c.geom[1]).name}&quot;)
+    log.append([data.time, s[&quot;pos&quot;][0], s[&quot;pos&quot;][2], rng])
+
+log = np.array(log)
+# ground profile under the flight path, measured with mj_ray straight down
+xs = np.linspace(-0.5, 13, 400)
+ground = []
+for x in xs:
+    geomid = np.zeros(1, dtype=np.int32)
+    dist = mujoco.mj_ray(model, data, np.array([x, 0, 5.0]), np.array([0, 0, -1.0]),
+                         None, 1, quad_id, geomid)
+    ground.append(5.0 - dist)
+ground = np.array(ground)
+clearance = log[:, 2] - np.interp(log[:, 1], xs, ground)
+print(&quot;first contact:&quot;, first_touch)
+print(f&quot;height of body above ground: min {clearance.min():.2f} m, max {clearance.max():.2f} m&quot;)
+
+plotstyle.use()
+fig, ax = plt.subplots(figsize=(9, 3.6))
+ax.fill_between(xs, 0, ground, color=&quot;#c8b59a&quot;, label=&quot;terrain&quot;)
+ax.plot(log[:, 1], log[:, 2], label=&quot;drone height z&quot;)
+ax.plot(log[:, 1], log[:, 2] - OFFSET - log[:, 3], &quot;:&quot;, lw=1.4, label=&quot;ground seen by the rangefinder&quot;)
+ax.set_xlabel(&quot;x [m]&quot;)
+ax.set_ylabel(&quot;z [m]&quot;)
+ax.legend(ncol=3, loc=&quot;lower center&quot;, bbox_to_anchor=(0.5, 1.0))
+fig.savefig(plotstyle.IMG / &quot;rangefinder_terrain.png&quot;)</code></pre>
+<pre class="output">first contact: t=11.26 s, x=10.59 m: leg_fl touches block3
+height of body above ground: min 0.07 m, max 2.15 m</pre>
+
+<figure><img src="../img/ch11/rangefinder_terrain.png" alt="Side view: brown terrain with blocks of 0.3, 0.8 and 1.2 m and a ramp; the drone's height curve rises and falls over each obstacle, and the dotted line of ground seen by the rangefinder matches the terrain." width="640">
+<figcaption>Terrain following with the downward rangefinder. The dotted line (z minus range) reproduces the terrain
+profile, built here with <code>mj_ray</code>, almost exactly.</figcaption></figure>
+
+<p>The drone follows the first three obstacles nicely, but it <strong>hits the last block</strong>. Look at x ≈ 10.5 m:
+coming off the ramp the drone is descending, and the 1.2 m block appears under the sensor only when the drone is already
+above its edge. The front leg clips the corner before the climb takes effect. A downward rangefinder cannot see a wall
+ahead. For that you need a forward-looking sensor, and that is what cameras and depth images are for.</p>
+
+<div class="callout tip"><div class="callout-title">Tip</div>
+<p><code>mj_ray(model, data, point, direction, geomgroup, flg_static, bodyexclude, geomid)</code> is the function behind
+the rangefinder, and you can call it yourself: we used it to draw the terrain profile, excluding the drone's own body.
+It returns −1 on a miss, just like the sensor.</p></div>
+
+<h2>Cameras on the drone: FPV, depth and downward</h2>
+
+<p>Rendering from a camera attached to the drone is exactly lesson <a href="04-06-offscreen-renderer.html">4.6</a> and
+<a href="04-08-depth-segmentation.html">4.8</a> with a camera name. We place a few pillars and a gate in front of the
+drone and render all three views:</p>
+
+<pre data-file="examples/ch11/drone_cameras.py"><code class="language-python">&quot;&quot;&quot;Cameras on the drone: FPV colour, FPV depth (for obstacles) and the downward camera.&quot;&quot;&quot;
+import matplotlib.pyplot as plt
+import mujoco
+import numpy as np
+
+import plotstyle
+import quadlib as ql
+
+# a few pillars and a gate in front of the drone (MjSpec, chapter 7)
+spec = mujoco.MjSpec.from_file(str(ql.HERE / &quot;quadrotor.xml&quot;))
+world = spec.worldbody
+colors = [[0.85, 0.3, 0.25, 1], [0.25, 0.5, 0.85, 1], [0.95, 0.75, 0.2, 1]]
+for i, (x, y) in enumerate([(2.5, 0.8), (4.0, -1.2), (6.0, 0.3)]):
+    world.add_geom(type=mujoco.mjtGeom.mjGEOM_CYLINDER, pos=[x, y, 1.5], size=[0.2, 1.5, 0],
+                   rgba=colors[i])
+for y in (-0.6, 0.6):                                  # gate: two posts and a top bar
+    world.add_geom(type=mujoco.mjtGeom.mjGEOM_BOX, pos=[8, y, 1], size=[0.05, 0.05, 1],
+                   rgba=[0.2, 0.8, 0.3, 1])
+world.add_geom(type=mujoco.mjtGeom.mjGEOM_BOX, pos=[8, 0, 2], size=[0.05, 0.65, 0.05],
+               rgba=[0.2, 0.8, 0.3, 1])
+model = spec.compile()
+data = mujoco.MjData(model)
+mujoco.mj_resetDataKeyframe(model, data, model.key(&quot;hover&quot;).id)
+mujoco.mj_forward(model, data)
+
+no_props = mujoco.MjvOption()
+no_props.geomgroup[1] = False                   # our propellers are in geom group 1
+
+with mujoco.Renderer(model, height=240, width=320) as renderer:
+    renderer.update_scene(data, camera=&quot;fpv&quot;)
+    fpv_rgb = renderer.render()
+    renderer.enable_depth_rendering()           # now render() returns metres, not colours
+    renderer.update_scene(data, camera=&quot;fpv&quot;, scene_option=no_props)
+    fpv_depth = renderer.render()
+    renderer.disable_depth_rendering()
+    renderer.update_scene(data, camera=&quot;down&quot;)
+    down_rgb = renderer.render()
+
+print(&quot;depth image:&quot;, fpv_depth.shape, fpv_depth.dtype)
+# The camera is tilted 15 deg down, so rows above the horizon (row ~88 of 240)
+# see only obstacles or sky, never the floor. Look for the nearest thing there.
+upper = fpv_depth[:85]
+row, col = np.unravel_index(np.argmin(upper), upper.shape)
+side = &quot;left&quot; if col &lt; 160 else &quot;right&quot;
+print(f&quot;nearest obstacle above the horizon: depth {upper.min():.2f} m &quot;
+      f&quot;at pixel (row {row}, column {col}), {side} of centre&quot;)
+print(f&quot;farthest value (sky): {fpv_depth.max():.1f} m&quot;)
+
+plotstyle.use()
+fig, axes = plt.subplots(1, 3, figsize=(11, 3.0))
+for ax, img, title in [(axes[0], fpv_rgb, &quot;FPV camera&quot;), (axes[2], down_rgb, &quot;downward camera&quot;)]:
+    ax.imshow(img)
+    ax.set_title(title)
+im = axes[1].imshow(np.clip(fpv_depth, 0, 12), cmap=&quot;Blues_r&quot;)
+axes[1].set_title(&quot;FPV depth [m]&quot;)
+fig.colorbar(im, ax=axes[1], fraction=0.035)
+for ax in axes:
+    ax.axis(&quot;off&quot;)
+fig.savefig(plotstyle.IMG / &quot;drone_cameras.png&quot;)</code></pre>
+<pre class="output">depth image: (240, 320) float32
+nearest obstacle above the horizon: depth 1.82 m at pixel (row 0, column 107), left of centre
+farthest value (sky): 465.1 m</pre>
+
+<figure><img src="../img/ch11/drone_cameras.png" alt="Three images: the FPV colour view with red, yellow and blue pillars and a green gate; the FPV depth image where near pillars are dark blue and the sky is white; the downward camera showing the orange landing pad with the drone's shadow." width="640">
+<figcaption>FPV colour, FPV depth (propellers hidden) and the downward camera, all rendered from <code>quadrotor.xml</code>'s
+cameras.</figcaption></figure>
+
+<p>A few practical points for drone vision:</p>
+<ul>
+<li>In depth mode, <code>render()</code> returns a float32 array of distances in metres. They are distances along the
+camera's viewing axis (z-depth), not straight-line distances, so a point off to the side has a smaller depth than its
+true distance. Empty sky reports a very large value (here 465 m, the far clipping plane).</li>
+<li>Your own propellers are in the FPV picture, just like on a real drone. For the depth image they would be "obstacles"
+9 cm away, so we hid geom group 1 (where we put the propellers in lesson <a href="11-02-build-quadrotor.html">11.2</a>)
+with an <code>MjvOption</code>. On a real drone you would mask those pixels instead.</li>
+<li>Because the camera is tilted 15° down, the image rows above the horizon (row ≈ 88 of 240) only see obstacles or sky.
+Searching only there gives a crude but effective "nearest obstacle ahead" detector: 1.82 m, left of centre (the red
+pillar).</li>
+<li>The downward camera is what optical-flow sensors and visual landing systems use: here it sees the landing pad and
+the drone's own shadow.</li>
+</ul>
+
+<h2>Flying on estimated state</h2>
+
+<p>Now the real test. We give the controller only what a real drone would have:</p>
+<ul>
+<li>attitude from the complementary filter and body rates from the gyro minus the estimated bias;</li>
+<li>a GPS-like horizontal position fix at 20 Hz with 3 cm noise (good RTK GPS or a motion-capture system; plain GPS
+is closer to a metre);</li>
+<li>a barometer-like height at 50 Hz with 8 cm noise;</li>
+<li>a small position/velocity filter that predicts with the accelerometer at 1 kHz and corrects with those slow fixes:</li>
+</ul>
+
+<pre data-label="examples/ch11/estimators.py (excerpt)"><code class="language-python">class PositionFilter:
+    &quot;&quot;&quot;Per-axis predictor/corrector (an &#x27;alpha-beta&#x27; filter with accelerometer input).
+
+    predict(): integrate the world-frame acceleration at the IMU rate.
+    correct(): when a (slow, noisy) position measurement arrives, pull the
+    estimate towards it. A Kalman filter does the same with optimal gains.
+    &quot;&quot;&quot;
+
+    def __init__(self, pos0, alpha=0.3, beta=0.1):
+        self.pos, self.vel = np.array(pos0, float), np.zeros(3)
+        self.alpha, self.beta = alpha, beta
+
+    def predict(self, accel_body, quat, dt):
+        acc_world = np.zeros(3)
+        mujoco.mju_rotVecQuat(acc_world, accel_body, quat)  # body -&gt; world
+        acc_world[2] -= G                                    # remove gravity
+        self.pos += self.vel * dt + 0.5 * acc_world * dt**2
+        self.vel += acc_world * dt
+
+    def correct(self, measured_pos, dt_since_last, axes=slice(0, 3)):
+        residual = measured_pos - self.pos[axes]
+        self.pos[axes] += self.alpha * residual
+        self.vel[axes] += self.beta * residual / dt_since_last</code></pre>
+
+<p><code>predict()</code> rotates the measured specific force into the world frame with the estimated attitude, removes
+gravity and integrates; <code>correct()</code> pulls position (gain alpha) and velocity (gain beta) towards each new fix.
+A Kalman filter does the same with gains computed from the noise levels, and an EKF (like PX4's EKF2) also estimates
+attitude, biases and more in the same framework. Let's fly the same route twice, once on ground truth and once on
+estimates:</p>
+
+<pre data-file="examples/ch11/fly_on_estimates.py"><code class="language-python">&quot;&quot;&quot;Close the loop on *estimated* state: noisy IMU + slow noisy position fixes.
+
+Physics and IMU run at 1 kHz, the controller at 250 Hz, a GPS-like xy fix
+arrives at 20 Hz and a barometer-like z reading at 50 Hz.
+&quot;&quot;&quot;
+import matplotlib.pyplot as plt
+import mujoco
+import numpy as np
+
+import plotstyle
+import quadlib as ql
+from estimators import ComplementaryFilter, ImuModel, PositionFilter
+
+ROUTE = [(2, 0, 1.0), (2, 2, 2.0), (0, 2, 1.0), (0, 0, 1.0)]   # 3 s per point
+
+
+def fly(use_estimates, seconds=14.0):
+    model, data = ql.load_quadrotor()
+    model.opt.timestep = 0.001
+    ctrl = ql.FlightController(model, dt=0.004)
+    imu, att = ImuModel(seed=1), ComplementaryFilter()
+    pos_filter = PositionFilter(data.sensor(&quot;pos&quot;).data)
+    rng = np.random.default_rng(2)
+    log, step = [], 0
+    while data.time &lt; seconds:
+        gyro, accel = imu.read(data)                           # 1 kHz
+        quat_est = att.update(gyro, accel, 0.001)
+        pos_filter.predict(accel, quat_est, 0.001)
+        true_pos = data.sensor(&quot;pos&quot;).data
+        if step % 50 == 0:                                     # 20 Hz xy fix, 3 cm noise
+            pos_filter.correct(true_pos[:2] + rng.normal(0, 0.03, 2), 0.05, slice(0, 2))
+        if step % 20 == 0:                                     # 50 Hz baro, 8 cm noise
+            pos_filter.correct(true_pos[2] + rng.normal(0, 0.08), 0.02, slice(2, 3))
+        if step % 4 == 0:                                      # 250 Hz control
+            if use_estimates:
+                state = {&quot;pos&quot;: pos_filter.pos.copy(), &quot;vel&quot;: pos_filter.vel.copy(),
+                         &quot;quat&quot;: quat_est, &quot;omega&quot;: gyro - att.bias}
+            else:
+                state = ql.read_state(data)                    # perfect knowledge
+            target = ROUTE[min(int(data.time / 3.0), len(ROUTE) - 1)]
+            data.ctrl[:] = ctrl.update(state, target)
+            log.append([data.time, *true_pos, *pos_filter.pos, *target])
+        mujoco.mj_step(model, data)
+        step += 1
+    return np.array(log)
+
+
+plotstyle.use()
+fig, axes = plt.subplots(3, 1, figsize=(8, 6.5), sharex=True)
+for use_est, label in [(False, &quot;ground-truth state&quot;), (True, &quot;estimated state&quot;)]:
+    log = fly(use_est)
+    settled = log[:, 0] % 3.0 &gt; 2.0                    # last second at each waypoint
+    err = np.linalg.norm(log[settled, 1:4] - log[settled, 7:10], axis=1)
+    est_err = np.linalg.norm(log[:, 1:4] - log[:, 4:7], axis=1)
+    print(f&quot;{label:19s}: hover error RMS {np.sqrt(np.mean(err**2))*100:4.1f} cm, &quot;
+          f&quot;max {err.max()*100:4.1f} cm | estimate error RMS {np.sqrt(np.mean(est_err**2))*100:4.1f} cm&quot;)
+    for i, ax in enumerate(axes):
+        ax.plot(log[:, 0], log[:, 1 + i], lw=1.4, label=label)
+for i, ax in enumerate(axes):
+    ax.plot(log[:, 0], log[:, 7 + i], &quot;--&quot;, color=plotstyle.REF, lw=1.2, label=&quot;target&quot;)
+    ax.set_ylabel(f&quot;{&#x27;xyz&#x27;[i]} [m]&quot;)
+axes[0].legend(ncol=3, loc=&quot;lower center&quot;, bbox_to_anchor=(0.5, 1.0))
+axes[-1].set_xlabel(&quot;time [s]&quot;)
+fig.savefig(plotstyle.IMG / &quot;fly_on_estimates.png&quot;)</code></pre>
+<pre class="output">ground-truth state : hover error RMS  2.6 cm, max  4.8 cm | estimate error RMS  5.4 cm
+estimated state    : hover error RMS 10.8 cm, max 20.3 cm | estimate error RMS  5.5 cm</pre>
+
+<figure><img src="../img/ch11/fly_on_estimates.png" alt="x, y and z positions versus time for a flight on ground truth (smooth, settling on each target) and on estimated state (similar shape but with overshoots of 20 to 50 cm and small wobbles)." width="640">
+<figcaption>Same controller, same route. On estimated state (orange) the drone still flies the route, but with larger
+overshoots and a constant small wobble.</figcaption></figure>
+
+<p>The flight on estimates still works, which is a good sign for the controller's robustness, but the hover error grows
+four-fold, from 2.6 cm to 10.8 cm RMS, with peaks of 20 cm. The estimate itself is only about 5.5 cm off on average;
+the extra error comes from how estimation errors and delays interact with the feedback loops. In a quick experiment
+(not shown), using estimated attitude but true position gave about 5 cm RMS, and true attitude with estimated
+position about 7 cm: both halves contribute.</p>
+
+<div class="callout best-practice"><div class="callout-title">Best practice</div>
+<p>Develop a controller on ground truth (to separate control bugs from estimation bugs), then always validate it on
+estimated state with realistic noise, bias, rates and delays before you trust it, and before you train an RL policy
+on it. A controller (or policy) tuned only on perfect state is tuned for a drone that doesn't exist.</p></div>
+
+<div class="callout ros2"><div class="callout-title">Looking ahead to ROS 2</div>
+<p>On a PX4 drone the estimation is done by PX4's EKF2 on the flight controller, and ROS 2 nodes receive its output
+(e.g. a vehicle odometry topic via PX4's uXRCE-DDS bridge, or <code>/mavros/local_position/pose</code> with MAVROS).
+Camera and depth images arrive as <code>sensor_msgs/Image</code> from a companion computer. Rendering those images
+from MuJoCo and publishing them is a small step from <code>drone_cameras.py</code>; chapter
+<a href="14-01-big-picture.html">14</a> shows the bridge pattern.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>The drone hovers 1.5 m above flat ground, tilted 20°.
+What does the downward rangefinder read, and how do you get the height?</p>
+<details class="solution"><summary>Show Solution</summary><p>The slanted ray travels 1.5 / cos 20° ≈ 1.60 m (minus the
+site's own offset). Height = reading × cos θ, with cos θ = <code>R[2, 2]</code> from the drone's rotation matrix.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>Why can't the complementary filter learn the gyro's yaw
+bias?</p>
+<details class="solution"><summary>Show Solution</summary><p>Its correction comes from comparing the measured and
+estimated direction of gravity. Rotating about the vertical axis doesn't change the direction of gravity in the body
+frame, so a yaw error produces no correction signal at all. Yaw needs another reference: a magnetometer, GPS velocity
+while moving, or vision.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>Your depth-image obstacle detector keeps reporting an
+obstacle at 0.09 m. What is the most likely cause, and two ways to fix it?</p>
+<details class="solution"><summary>Show Solution</summary><p>The camera sees the drone's own propellers (or another
+part of the drone). Fix it by hiding those geoms in the render (put them in their own geom group and switch that group
+off with <code>MjvOption.geomgroup</code>), or by masking the affected pixels / ignoring depths below a minimum
+range.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

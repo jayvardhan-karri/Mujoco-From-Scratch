@@ -1,0 +1,50 @@
+<mujoco model="simple_arm">
+  <!-- Cleaned-up version of ../../simple_arm_generated.xml (made by urdf_to_mjcf.py).
+       Kept to features that MuJoCo 3.12 (used by mujoco_ros2_control) also understands. -->
+  <compiler angle="radian" meshdir="../meshes"/>
+
+  <default>
+    <default class="visual">
+      <geom contype="0" conaffinity="0" group="1" density="0" rgba="0.8 0.5 0.2 1"/>
+    </default>
+    <default class="collision">
+      <geom group="3"/>
+    </default>
+  </default>
+
+  <asset>
+    <mesh name="upper_arm" file="upper_arm.obj"/>
+  </asset>
+
+  <worldbody>
+    <body name="base_link">
+      <inertial pos="0 0 0.25" mass="2" diaginertia="0.04 0.04 0.0025"/>
+      <geom class="visual" type="cylinder" size="0.05 0.25" pos="0 0 0.25" rgba="0.4 0.4 0.4 1"/>
+      <body name="upper_arm" pos="0 0 0.55">
+        <inertial pos="0.15 0 0" quat="0.5 0.5 0.5 0.5" mass="1" diaginertia="0.0075 0.0075 0.0005"/>
+        <joint name="shoulder" axis="0 1 0" range="-2.96 2.96" actuatorfrcrange="-30 30" damping="0.5"/>
+        <geom class="visual" type="mesh" mesh="upper_arm"/>
+        <geom class="collision" type="cylinder" size="0.03 0.15" pos="0.15 0 0" quat="0.707107 0 0.707107 0"/>
+        <body name="forearm" pos="0.3 0 0">
+          <inertial pos="0.125 0 0" quat="0.5 0.5 0.5 0.5" mass="0.6" diaginertia="0.0031 0.0031 0.0003"/>
+          <joint name="elbow" axis="0 1 0" range="-2.96 2.96" actuatorfrcrange="-15 15" damping="0.5"/>
+          <geom class="visual" type="cylinder" size="0.03 0.125" pos="0.125 0 0" quat="0.707107 0 0.707107 0"/>
+          <geom class="collision" type="cylinder" size="0.03 0.125" pos="0.125 0 0" quat="0.707107 0 0.707107 0"/>
+          <body name="tool0" pos="0.25 0 0">
+            <site name="tool" size="0.015" rgba="0.2 0.8 0.2 1"/>
+          </body>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+
+  <!-- Actuator names = joint names, so the ros2_control <joint> entries find them. -->
+  <actuator>
+    <position name="shoulder" joint="shoulder" kp="40" dampratio="1" ctrlrange="-2.96 2.96"/>
+    <position name="elbow" joint="elbow" kp="40" dampratio="1" ctrlrange="-2.96 2.96"/>
+  </actuator>
+
+  <sensor>
+    <framepos name="tool_pos" objtype="site" objname="tool"/>
+  </sensor>
+</mujoco>

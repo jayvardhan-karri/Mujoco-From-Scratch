@@ -1,0 +1,409 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="5.5">
+<article class="lesson">
+
+<p>MuJoCo's sensors are perfect. A simulated gyro reports the exact angular velocity to 16 digits, every timestep,
+with no delay. Real sensors are not like that: they are noisy, they have offsets (<em>bias</em>) that slowly change
+with temperature, they saturate, and their readings arrive late. A controller tuned on perfect data can fall apart on
+real hardware — and a drone's attitude estimator is precisely the piece of software that exists to cope with imperfect
+IMU data. In this lesson you add realistic imperfections to simulated sensors, build a small IMU, and write the
+classic filter that turns its readings into a tilt estimate.</p>
+
+<h2>What does the noise attribute do?</h2>
+
+<p>Every sensor element accepts a <code>noise</code> attribute, and many tutorials assume that writing
+<code>noise="0.01"</code> makes MuJoCo add random noise. Let's test it rather than assume. The test rig for this
+lesson is a drone-sized plate on a pitch gimbal, with an IMU 6 cm above the pivot (like a flight controller mounted on
+a stack):</p>
+
+<pre data-file="examples/ch05/imu_rig.xml"><code class="language-xml">&lt;mujoco model="imu_rig"&gt;
+  &lt;!-- A drone-sized box on a pitch gimbal: a test stand for an IMU. --&gt;
+  &lt;option timestep="0.002"/&gt;
+  &lt;worldbody&gt;
+    &lt;light pos="0 -1 2" dir="0 0.5 -1"/&gt;
+    &lt;geom type="plane" size="1 1 0.1" rgba="0.85 0.85 0.85 1"/&gt;
+    &lt;geom type="cylinder" fromto="0 0.25 0 0 0.25 0.5" size="0.015" rgba="0.5 0.5 0.5 1" contype="0" conaffinity="0"/&gt;
+    &lt;body name="frame" pos="0 0 0.5"&gt;
+      &lt;joint name="pitch" type="hinge" axis="0 1 0" damping="0.05"/&gt;
+      &lt;geom type="box" size="0.15 0.15 0.02" mass="0.8" rgba="0.2 0.5 0.9 1"/&gt;
+      &lt;geom type="cylinder" fromto="0 0 0 0 0.25 0" size="0.01" rgba="0.5 0.5 0.5 1" mass="0.01"/&gt;
+      &lt;!-- the IMU sits 6 cm above the pivot, like a flight controller on a stack --&gt;
+      &lt;site name="imu" pos="0 0 0.06" size="0.015" rgba="1 0.3 0.3 1"/&gt;
+      &lt;geom type="box" pos="0 0 0.05" size="0.03 0.03 0.01" mass="0.05" rgba="0.1 0.1 0.1 1"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+  &lt;actuator&gt;
+    &lt;position name="gimbal" joint="pitch" kp="20" dampratio="1"/&gt;
+  &lt;/actuator&gt;
+  &lt;sensor&gt;
+    &lt;gyro          name="gyro"  site="imu" noise="0.05"/&gt;
+    &lt;accelerometer name="accel" site="imu" noise="0.5"/&gt;
+    &lt;framequat     name="quat"  objtype="site" objname="imu"/&gt;
+  &lt;/sensor&gt;
+&lt;/mujoco&gt;</code></pre>
+
+<p>Its gyro has <code>noise="0.05"</code> and its accelerometer <code>noise="0.5"</code>. Now compute the sensors
+three times for the same state:</p>
+
+<pre data-file="examples/ch05/noise_attribute.py"><code class="language-python">"""What does the sensor 'noise' attribute actually do? Let's test it."""
+from pathlib import Path
+
+import mujoco
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "imu_rig.xml"))
+data = mujoco.MjData(model)
+
+print("model.sensor_noise:", model.sensor_noise)       # the values from the XML are stored...
+for trial in range(3):
+    mujoco.mj_forward(model, data)                     # same state, computed three times
+    print("gyro:", data.sensor("gyro").data, " accel:", data.sensor("accel").data)</code></pre>
+<pre class="output">model.sensor_noise: [0.05 0.5  0.  ]
+gyro: [0. 0. 0.]  accel: [0.   0.   9.81]
+gyro: [0. 0. 0.]  accel: [0.   0.   9.81]
+gyro: [0. 0. 0.]  accel: [0.   0.   9.81]</pre>
+
+<p>The values are stored in <code>model.sensor_noise</code>, but the readings are identical, noise-free numbers. The
+MuJoCo documentation is explicit about this: the noise attribute "does not affect the simulation"; it is a convenient
+place to <em>store</em> the standard deviation of each sensor for your own code to use. The engine never adds
+noise.</p>
+
+<div class="callout mj4"><div class="callout-title">MuJoCo 4 note</div>
+<p>This is the behaviour in MuJoCo 4.1 (we just verified it). Some very old MuJoCo releases had an optional
+<code>sensornoise</code> flag that made the engine apply this noise, which is probably where the folklore comes from;
+that flag no longer exists (4.1 rejects <code>&lt;flag sensornoise="enable"/&gt;</code> as an unknown attribute). If
+a modern tutorial relies on <code>noise="..."</code> to make a sensor noisy, its sensors were in fact perfect.</p></div>
+
+<h2>Adding noise and bias yourself</h2>
+
+<p>The simplest realistic sensor model is</p>
+
+<p style="text-align:center"><strong>measured = true + bias + white noise</strong></p>
+
+<p>where the <em>white noise</em> is a fresh random number from a Gaussian (normal) distribution every sample, and
+the <em>bias</em> is a constant (or very slowly changing) offset. NumPy's random generator gives you the Gaussian
+part: <code>rng.normal(0.0, std, 3)</code> returns three random numbers with mean 0 and standard deviation
+<code>std</code>. We create the generator with a fixed <em>seed</em> so that every run produces the same "random"
+numbers — essential when you want to reproduce a result.</p>
+
+<pre data-file="examples/ch05/imu_noise.py"><code class="language-python">"""Turn perfect simulated IMU readings into realistic ones: noise + bias."""
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import mujoco
+import numpy as np
+
+HERE = Path(__file__).parent
+model = mujoco.MjModel.from_xml_path(str(HERE / "imu_rig.xml"))
+data = mujoco.MjData(model)
+rng = np.random.default_rng(seed=0)          # seeded: same "random" noise every run
+
+# Use the XML noise attribute as our standard deviations (MuJoCo only stores them).
+GYRO_STD = model.sensor("gyro").noise[0]     # rad/s
+ACCEL_STD = model.sensor("accel").noise[0]   # m/s^2
+GYRO_BIAS = np.array([0.0, 0.1, 0.0])       # a constant offset, rad/s
+
+
+def read_imu(data):
+    gyro = data.sensor("gyro").data + GYRO_BIAS + rng.normal(0.0, GYRO_STD, 3)
+    accel = data.sensor("accel").data + rng.normal(0.0, ACCEL_STD, 3)
+    return gyro, accel
+
+
+log = []
+while data.time &lt; 2.0:
+    data.ctrl[0] = 0.4 * np.sin(2 * np.pi * 0.5 * data.time)     # rock the gimbal +-0.4 rad
+    mujoco.mj_step(model, data)
+    gyro, accel = read_imu(data)
+    log.append((data.time, data.sensor("gyro").data[1], gyro[1],
+                data.sensor("accel").data[0], accel[0]))
+log = np.array(log)
+print(f"gyro y : true mean {log[:, 1].mean():+.4f}, noisy mean {log[:, 2].mean():+.4f} rad/s")
+print(f"accel x: noise std measured {np.std(log[:, 4] - log[:, 3]):.3f} m/s^2")
+
+fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(6.4, 5.4), sharex=True)
+ax1.plot(log[:, 0], log[:, 2], color="#84b9f3", lw=1, label="noisy + bias")
+ax1.plot(log[:, 0], log[:, 1], color="#1757ac", lw=2, label="simulated (perfect)")
+ax1.set_ylabel("gyro y [rad/s]")
+ax2.plot(log[:, 0], log[:, 4], color="#f4a582", lw=1, label="noisy")
+ax2.plot(log[:, 0], log[:, 3], color="#c4501b", lw=2, label="simulated (perfect)")
+ax2.set_ylabel("accel x [m/s²]")
+ax2.set_xlabel("time [s]")
+for ax in (ax1, ax2):
+    ax.grid(color="#e7e7e7")
+    ax.legend(loc="lower right", bbox_to_anchor=(1.0, 1.0), ncol=2, fontsize=8, frameon=False)
+fig.tight_layout()
+fig.savefig(HERE.parents[1] / "site" / "img" / "ch05" / "imu_noise.png", dpi=110)</code></pre>
+<pre class="output">gyro y : true mean -0.0249, noisy mean +0.0776 rad/s
+accel x: noise std measured 0.505 m/s^2</pre>
+
+<figure><img src="../img/ch05/imu_noise.png" alt="Top: gyro y signal, a sine wave; the noisy version is a fuzzy band offset upwards by the bias. Bottom: accelerometer x, a sine wave with noise of about 0.5 m/s squared." width="640">
+<figcaption>Perfect simulated readings (dark) vs the same readings after our noise model (light). The gyro's
+constant bias shifts the whole curve up by 0.1 rad/s.</figcaption></figure>
+
+<p>Notice how the code uses <code>model.sensor("gyro").noise[0]</code> as the standard deviation — that is the
+intended use of the <code>noise</code> attribute: the XML documents the sensor's specification, and your noise model
+reads it. The measured noise (0.505) matches the requested 0.5. The bias is the more dangerous imperfection: the mean
+of the true gyro signal over the run is about zero, but the measured mean is about 0.08 rad/s off.</p>
+
+<div class="callout best-practice"><div class="callout-title">Best practice</div>
+<p>Never write noise back into <code>data.sensordata</code>. Keep the true values in MuJoCo and build the noisy
+measurement in your own variables. MuJoCo overwrites <code>sensordata</code> every step anyway, and you'll want the
+ground truth for plotting and for measuring how good your estimator is.</p></div>
+
+<h2>An IMU and a complementary filter</h2>
+
+<p>An IMU (<em>inertial measurement unit</em>) combines a gyroscope and an accelerometer. Neither one alone tells you
+reliably how the body is tilted:</p>
+
+<ul>
+<li>The <strong>gyro</strong> measures the rotation <em>rate</em>. Integrating it (angle += rate · dt) gives the angle,
+smoothly and without lag — but every bit of bias is integrated too, so the estimate <strong>drifts</strong> further
+and further away.</li>
+<li>The <strong>accelerometer</strong> at rest measures gravity (lesson 5.4: +9.81 "up"). The direction of that vector
+in the body frame tells you the tilt: for a pitch angle θ, the reading is about (−g·sin θ, 0, g·cos θ), so
+θ = atan2(−a<sub>x</sub>, a<sub>z</sub>). It never drifts — but it is <strong>noisy</strong>, and when the body
+accelerates, the reading includes that acceleration and the tilt estimate is wrong.</li>
+</ul>
+
+<p>Their weaknesses are opposite: the gyro is good over short times, the accelerometer over long times. A
+<strong>complementary filter</strong> blends them:</p>
+
+<p style="text-align:center"><strong>θ̂ ← α · (θ̂ + ω<sub>gyro</sub> · dt) + (1 − α) · θ<sub>accel</sub></strong></p>
+
+<p>Each step, mostly trust the gyro-propagated estimate (α close to 1), and nudge it slightly towards the
+accelerometer's opinion. With α = τ / (τ + dt), the time constant τ says roughly "after τ seconds, the accelerometer
+has corrected the gyro". Below, τ = 0.5 s. The program also does what every flight controller does at power-up: it
+keeps still for one second and averages the gyro to estimate its bias. To make life realistic, the bias then keeps
+drifting slowly, as it does when a real IMU warms up.</p>
+
+<pre data-file="examples/ch05/complementary_filter.py"><code class="language-python">"""Estimate pitch from a noisy, biased IMU with a complementary filter."""
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import mujoco
+import numpy as np
+
+HERE = Path(__file__).parent
+model = mujoco.MjModel.from_xml_path(str(HERE / "imu_rig.xml"))
+data = mujoco.MjData(model)
+rng = np.random.default_rng(seed=0)
+dt = model.opt.timestep
+GYRO_STD, ACCEL_STD = model.sensor("gyro").noise[0], model.sensor("accel").noise[0]
+GYRO_BIAS0, BIAS_DRIFT = 0.1, 0.003               # bias 0.1 rad/s, warming up by 0.003 rad/s per s
+TAU = 0.5                                         # filter time constant [s]
+alpha = TAU / (TAU + dt)                          # ~0.996: trust the gyro short-term
+
+
+
+def read_gyro_y():
+    bias = GYRO_BIAS0 + BIAS_DRIFT * data.time            # the bias slowly changes
+    return data.sensor("gyro").data[1] + bias + rng.normal(0, GYRO_STD)
+
+
+# Phase 1: keep still for 1 s and average the gyro to estimate its bias.
+samples = []
+while data.time &lt; 1.0:
+    mujoco.mj_step(model, data)
+    samples.append(read_gyro_y())
+bias_estimate = np.mean(samples)
+print(f"estimated gyro bias {bias_estimate:.4f} rad/s (true value at t = 0.5 s: {GYRO_BIAS0 + BIAS_DRIFT * 0.5})")
+
+# Phase 2: rock the rig and run three estimators.
+gyro_only = comp = 0.0                            # both estimators start at 0 rad
+log = []
+while data.time &lt; 11.0:
+    data.ctrl[0] = 0.4 * np.sin(2 * np.pi * 0.5 * (data.time - 1.0))
+    mujoco.mj_step(model, data)
+    # --- the sensors a real flight controller would get -------------------
+    gyro_y = read_gyro_y() - bias_estimate
+    ax, _, az = data.sensor("accel").data + rng.normal(0, ACCEL_STD, 3)
+    # --- three estimators -------------------------------------------------
+    gyro_only += gyro_y * dt                      # integrate the rate: drifts
+    accel_pitch = np.arctan2(-ax, az)             # gravity direction: noisy
+    comp = alpha * (comp + gyro_y * dt) + (1 - alpha) * accel_pitch
+    # --- ground truth from the framequat sensor (pure rotation about y) ---
+    qw, _, qy, _ = data.sensor("quat").data
+    truth = 2 * np.arctan2(qy, qw)
+    log.append((data.time, truth, gyro_only, accel_pitch, comp))
+
+log = np.array(log)
+for col, name in [(2, "gyro only"), (3, "accel only"), (4, "complementary")]:
+    rms = np.sqrt(np.mean((log[:, col] - log[:, 1]) ** 2))
+    print(f"{name:14s} RMS error {np.degrees(rms):6.2f} deg, final error "
+          f"{np.degrees(log[-1, col] - log[-1, 1]):+6.2f} deg")
+
+fig, ax = plt.subplots(figsize=(6.4, 3.9))
+ax.plot(log[:, 0], log[:, 3], color="#b6d5f8", lw=1, label="accel only")
+ax.plot(log[:, 0], log[:, 2], color="#ec4647", lw=2, label="gyro only")
+ax.plot(log[:, 0], log[:, 4], color="#257de0", lw=2, label="complementary")
+ax.plot(log[:, 0], log[:, 1], color="#191919", lw=1.2, ls="--", label="truth")
+ax.set_xlabel("time [s]")
+ax.set_ylabel("pitch [rad]")
+ax.grid(color="#e7e7e7")
+ax.legend(loc="lower right", bbox_to_anchor=(1.0, 1.0), ncol=4, fontsize=8, frameon=False)
+fig.tight_layout()
+fig.savefig(HERE.parents[1] / "site" / "img" / "ch05" / "complementary_filter.png", dpi=110)</code></pre>
+<pre class="output">estimated gyro bias 0.1002 rad/s (true value at t = 0.5 s: 0.1015)
+gyro only      RMS error   5.10 deg, final error +10.75 deg
+accel only     RMS error   3.14 deg, final error  -4.18 deg
+complementary  RMS error   0.74 deg, final error  +0.18 deg</pre>
+
+<figure><img src="../img/ch05/complementary_filter.png" alt="Pitch estimates vs truth over 10 seconds: accel-only is a noisy band around the truth, gyro-only drifts upward by about 0.15 rad by the end, the complementary filter overlays the truth." width="640">
+<figcaption>Gyro only (red) drifts; accelerometer only (light blue) is noisy; the complementary filter (blue) follows
+the truth (dashed) closely.</figcaption></figure>
+
+<p>The numbers tell the story. The start-up calibration estimated the bias well (0.1002 vs 0.1015), but the bias kept
+changing, so integrating the gyro alone accumulated an 11° error in 10 seconds — and it would keep growing. The
+accelerometer alone has no drift but a 3° RMS error from noise and from the gimbal's own motion (the IMU sits 6 cm
+above the pivot, so it feels the rocking). The complementary filter is better than both: 0.74° RMS, and no drift.</p>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>This is the core of drone attitude estimation. Small flight controllers use complementary-style filters (for
+example the Mahony filter, which is a complementary filter on quaternions); PX4 uses an extended Kalman filter (EKF)
+that also estimates the gyro bias online. All of them solve the problem you just saw: gyro drifts, accelerometer is
+noisy and fooled by acceleration. Testing your estimator against MuJoCo's ground truth (<code>framequat</code>) is
+far easier than on a real drone, where you never know the true attitude. Lesson
+<a href="11-07-drone-sensors.html">11.7</a> puts this IMU on a flying quadrotor.</p></div>
+
+<h2>Latency: when measurements arrive late</h2>
+
+<p>Real measurements are also <em>late</em>: sampling, filtering, transmission over a bus and processing each add
+delay. Delay is poison for feedback control, because the controller reacts to where the robot <em>was</em>. You can
+simulate it with a first-in-first-out buffer. Python's <code>collections.deque</code> with a <code>maxlen</code> is
+perfect for that: append the newest measurement at one end, and the oldest one falls out of the other end.</p>
+
+<pre data-file="examples/ch05/sensor_delay.py"><code class="language-python">"""Simulating sensor latency with a FIFO buffer (collections.deque)."""
+from collections import deque
+from pathlib import Path
+
+import mujoco
+import numpy as np
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "pendulum.xml"))
+KP, KD, TARGET = 40.0, 6.4, 1.0
+
+
+def run(delay_steps, duration=3.0):
+    data = mujoco.MjData(model)
+    # The buffer holds the last delay_steps+1 measurements; [0] is the oldest.
+    buffer = deque([(0.0, 0.0)] * (delay_steps + 1), maxlen=delay_steps + 1)
+    peak, late_error = 0.0, 0.0
+    while data.time &lt; duration:
+        buffer.append((data.qpos[0], data.qvel[0]))     # newest measurement in...
+        q_meas, qdot_meas = buffer[0]                    # ...but we act on the oldest
+        # (gravity compensation uses the true state here, to isolate the PD part)
+        data.ctrl[0] = KP * (TARGET - q_meas) - KD * qdot_meas + data.qfrc_bias[0]
+        mujoco.mj_step(model, data)
+        peak = max(peak, data.qpos[0])
+        if data.time &gt; duration - 1.0:                   # how calm is the last second?
+            late_error = max(late_error, abs(TARGET - data.qpos[0]))
+    return peak, late_error
+
+
+for delay_ms in [0, 10, 20, 40, 60, 80]:
+    steps = round(delay_ms / 1000 / model.opt.timestep)
+    peak, late_error = run(steps)
+    print(f"delay {delay_ms:3d} ms ({steps:2d} steps): peak {peak:6.3f} rad,"
+          f" worst error in last second {late_error:.3f} rad")</code></pre>
+<pre class="output">delay   0 ms ( 0 steps): peak  1.000 rad, worst error in last second 0.000 rad
+delay  10 ms ( 5 steps): peak  1.000 rad, worst error in last second 0.000 rad
+delay  20 ms (10 steps): peak  1.000 rad, worst error in last second 0.000 rad
+delay  40 ms (20 steps): peak  1.002 rad, worst error in last second 0.000 rad
+delay  60 ms (30 steps): peak  1.092 rad, worst error in last second 0.210 rad
+delay  80 ms (40 steps): peak  1.371 rad, worst error in last second 0.597 rad</pre>
+
+<p>The controller is the critically damped PD + gravity compensation from <a href="05-03-pd-controller.html">lesson
+5.3</a>. With up to 40 ms of delay it still works. At 60 ms it overshoots and is still oscillating after three
+seconds; at 80 ms it oscillates violently. The gains that were perfect with fresh data are now far too aggressive.
+That's why you should simulate your real system's latency <em>before</em> tuning gains.</p>
+
+<div class="callout advanced"><div class="callout-title">For advanced readers</div>
+<p>MuJoCo 4.1 can also delay signals inside the engine. Sensors and actuators accept <code>nsample</code> (the size of
+a time-stamped ring buffer of past values), <code>delay</code> (in seconds) and <code>interp</code> (zoh, linear or
+cubic interpolation between samples); sensors additionally accept <code>interval</code> to update only every so often.
+With a delay, the value in <code>data.sensordata</code> (or the control the actuator uses) is the one from
+<em>delay</em> seconds ago. The buffers live in <code>data.history</code> and are part of the simulation state. This
+feature is newer than most tutorials, and it is documented in the
+<a href="https://mujoco.readthedocs.io/en/latest/XMLreference.html#actuator">actuator</a> and
+<a href="https://mujoco.readthedocs.io/en/latest/XMLreference.html#sensor">sensor</a> references.</p>
+<pre data-file="examples/ch05/builtin_delay.py"><code class="language-python">"""MuJoCo 4.1's built-in delays: nsample + delay on sensors and actuators."""
+import mujoco
+import numpy as np
+
+XML = """
+&lt;mujoco&gt;
+  &lt;worldbody&gt;
+    &lt;body&gt;
+      &lt;joint name="slider" type="slide" axis="1 0 0"/&gt;
+      &lt;geom type="box" size="0.1 0.1 0.1" mass="1"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+  &lt;actuator&gt;
+    &lt;!-- a 10-slot history of ctrl; the force uses ctrl from 0.01 s ago --&gt;
+    &lt;motor name="push" joint="slider" nsample="10" delay="0.01"/&gt;
+  &lt;/actuator&gt;
+  &lt;sensor&gt;
+    &lt;jointpos name="x_now"  joint="slider"/&gt;
+    &lt;jointpos name="x_late" joint="slider" nsample="20" delay="0.02"/&gt;
+  &lt;/sensor&gt;
+&lt;/mujoco&gt;
+"""
+model = mujoco.MjModel.from_xml_string(XML)
+data = mujoco.MjData(model)
+print("history buffer size (nhistory):", model.nhistory)
+
+data.qvel[0] = 1.0                               # slide at 1 m/s
+x_now = []
+for step in range(40):
+    data.ctrl[0] = 5.0 if step &gt;= 10 else 0.0    # command a push at step 10 (t = 0.02 s)
+    mujoco.mj_step(model, data)
+    x_now.append(data.sensor("x_now").data[0])
+    if step in (10, 14, 15, 39):
+        print(f"step {step:2d}: ctrl {data.ctrl[0]}, applied force {data.actuator_force[0]}")
+
+x_late = data.sensor("x_late").data[0]
+print(f"x_late now = {x_late:.4f};  x_now 10 steps ago = {x_now[-11]:.4f}")</code></pre>
+<pre class="output">history buffer size (nhistory): 64
+step 10: ctrl 5.0, applied force 0.0
+step 14: ctrl 5.0, applied force 0.0
+step 15: ctrl 5.0, applied force 5.0
+step 39: ctrl 5.0, applied force 5.0
+x_late now = 0.0601;  x_now 10 steps ago = 0.0601</pre>
+<p>The push commanded at step 10 is applied from step 15 on (5 steps = 0.01 s), and the delayed position sensor
+reports exactly what the undelayed one said 10 steps (0.02 s) earlier. The Python deque is still worth knowing: it
+works for delays that change, for whole observation vectors in RL, and with any MuJoCo version.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>Your colleague adds <code>noise="0.1"</code> to every
+sensor and says the RL policy trained on this model is "robust to sensor noise". Is it?</p>
+<details class="solution"><summary>Show Solution</summary><p>No. MuJoCo stores the noise value but never applies it,
+so the policy was trained on perfect sensors. To make it robust, add noise in the environment code (for example
+<code>obs + rng.normal(0, model.sensor_noise[i], dim)</code> per sensor).</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>Why can't you estimate a drone's <em>yaw</em> (heading)
+with the accelerometer-based trick from this lesson?</p>
+<details class="solution"><summary>Show Solution</summary><p>Gravity is vertical, and rotating about the vertical
+axis doesn't change the gravity direction in the body frame. The accelerometer reveals roll and pitch only. Yaw needs
+another reference: a magnetometer (compass), GPS motion or vision.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>In the complementary filter, what happens if you set
+τ very large (α → 1)? Very small (α → 0)?</p>
+<details class="solution"><summary>Show Solution</summary><p>α → 1 trusts only the gyro: smooth but drifting, like
+the red curve. α → 0 trusts only the accelerometer: no drift but noisy and disturbed by motion. τ trades the two off;
+with a gyro bias b, the filter's steady error is roughly b·τ, which is why bias calibration still helps.</p>
+</details></div>
+</div>
+
+</article>
+</body>
+</html>

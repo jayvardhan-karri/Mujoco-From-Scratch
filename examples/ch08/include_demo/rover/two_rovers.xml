@@ -1,0 +1,8 @@
+<mujoco model="two rovers? (wrong way)">
+  <include file="rover.xml"/>
+  <include file="./rover.xml"/>       <!-- the same file again, spelled differently -->
+  <include file="../common/materials.xml"/>
+  <worldbody>
+    <geom name="floor" type="plane" size="3 3 0.1" material="floor"/>
+  </worldbody>
+</mujoco>

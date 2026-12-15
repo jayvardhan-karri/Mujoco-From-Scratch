@@ -1,0 +1,335 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="2.11">
+<article class="lesson">
+
+<p>Real robot models repeat themselves. Every joint of an arm has the same damping and armature; every link has the
+same colour; every finger is a copy of the other. Writing <code>damping="0.5" armature="0.01"</code> six times is
+tedious, and worse, when you want to change it you have to find all six. Programmers call the cure DRY: "Don't Repeat
+Yourself". MJCF's version of DRY is the <code>&lt;default&gt;</code> section: named <strong>classes</strong> of default
+values that elements inherit. Every Menagerie model uses them, so you need to read them fluently.</p>
+
+<h2>The problem: an arm written out in full</h2>
+
+<p>Here is a small arm: a base, three links with hinges, a wrist and a two-finger gripper with slide joints. Every
+attribute is written on every element:</p>
+
+<pre data-file="examples/ch02/arm_no_defaults.xml"><code class="language-xml">&lt;mujoco model="arm without defaults"&gt;
+  &lt;!-- Lesson 2.11: a small arm with a two-finger gripper, every attribute written out. --&gt;
+  &lt;option integrator="implicitfast"/&gt;
+  &lt;worldbody&gt;
+    &lt;light pos="0 -1 3" dir="0 0.3 -1"/&gt;
+    &lt;geom type="plane" size="1 1 0.1" rgba="0.85 0.85 0.8 1"/&gt;
+
+    &lt;body name="base" pos="0 0 0.05"&gt;
+      &lt;geom type="cylinder" size="0.1 0.05" rgba="0.2 0.2 0.2 1"/&gt;
+      &lt;body name="link1" pos="0 0 0.05"&gt;
+        &lt;joint name="yaw" type="hinge" axis="0 0 1" range="-180 180" damping="0.5" armature="0.01"/&gt;
+        &lt;geom type="capsule" fromto="0 0 0  0 0 0.3" size="0.04" rgba="0.9 0.5 0.1 1"/&gt;
+        &lt;body name="link2" pos="0 0 0.3"&gt;
+          &lt;joint name="shoulder" type="hinge" axis="0 1 0" range="-90 90" damping="0.5" armature="0.01"/&gt;
+          &lt;geom type="capsule" fromto="0 0 0  0.3 0 0" size="0.035" rgba="0.9 0.5 0.1 1"/&gt;
+          &lt;body name="link3" pos="0.3 0 0"&gt;
+            &lt;joint name="elbow" type="hinge" axis="0 1 0" range="-135 135" damping="0.5" armature="0.01"/&gt;
+            &lt;geom type="capsule" fromto="0 0 0  0.25 0 0" size="0.03" rgba="0.9 0.5 0.1 1"/&gt;
+            &lt;body name="hand" pos="0.25 0 0"&gt;
+              &lt;joint name="wrist" type="hinge" axis="1 0 0" range="-180 180" damping="0.5" armature="0.01"/&gt;
+              &lt;geom type="box" size="0.02 0.05 0.02" rgba="0.2 0.2 0.2 1"/&gt;
+              &lt;body name="finger_left" pos="0.02 0.03 0"&gt;
+                &lt;joint name="finger_left" type="slide" axis="0 -1 0" range="0 0.025" damping="0.1" armature="0.01"/&gt;
+                &lt;geom type="box" size="0.04 0.005 0.01" pos="0.04 0 0" rgba="0.7 0.7 0.7 1"/&gt;
+              &lt;/body&gt;
+              &lt;body name="finger_right" pos="0.02 -0.03 0"&gt;
+                &lt;joint name="finger_right" type="slide" axis="0 1 0" range="0 0.025" damping="0.1" armature="0.01"/&gt;
+                &lt;geom type="box" size="0.04 0.005 0.01" pos="0.04 0 0" rgba="0.7 0.7 0.7 1"/&gt;
+              &lt;/body&gt;
+            &lt;/body&gt;
+          &lt;/body&gt;
+        &lt;/body&gt;
+      &lt;/body&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;</code></pre>
+
+<p>Count the repetition: <code>damping="0.5" armature="0.01"</code> on four joints, the same orange
+<code>rgba</code> on three capsules, and the two fingers are copies apart from their position and axis.</p>
+
+<h2>The fix: default classes</h2>
+
+<pre data-file="examples/ch02/arm_defaults.xml"><code class="language-xml">&lt;mujoco model="arm with defaults"&gt;
+  &lt;!-- Lesson 2.11: the same arm; shared settings moved into default classes. --&gt;
+  &lt;option integrator="implicitfast"/&gt;
+
+  &lt;default&gt;
+    &lt;default class="arm"&gt;                       &lt;!-- for every part of the arm --&gt;
+      &lt;joint type="hinge" damping="0.5" armature="0.01"/&gt;
+      &lt;geom type="capsule" rgba="0.9 0.5 0.1 1"/&gt;
+      &lt;default class="finger"&gt;                  &lt;!-- inherits from "arm", then overrides --&gt;
+        &lt;joint type="slide" range="0 0.025" damping="0.1"/&gt;
+        &lt;geom type="box" size="0.04 0.005 0.01" pos="0.04 0 0" rgba="0.7 0.7 0.7 1"/&gt;
+      &lt;/default&gt;
+    &lt;/default&gt;
+  &lt;/default&gt;
+
+  &lt;worldbody&gt;
+    &lt;light pos="0 -1 3" dir="0 0.3 -1"/&gt;
+    &lt;geom type="plane" size="1 1 0.1" rgba="0.85 0.85 0.8 1"/&gt;
+
+    &lt;body name="base" pos="0 0 0.05" childclass="arm"&gt;
+      &lt;geom type="cylinder" size="0.1 0.05" rgba="0.2 0.2 0.2 1"/&gt;
+      &lt;body name="link1" pos="0 0 0.05"&gt;
+        &lt;joint name="yaw" axis="0 0 1" range="-180 180"/&gt;
+        &lt;geom fromto="0 0 0  0 0 0.3" size="0.04"/&gt;
+        &lt;body name="link2" pos="0 0 0.3"&gt;
+          &lt;joint name="shoulder" axis="0 1 0" range="-90 90"/&gt;
+          &lt;geom fromto="0 0 0  0.3 0 0" size="0.035"/&gt;
+          &lt;body name="link3" pos="0.3 0 0"&gt;
+            &lt;joint name="elbow" axis="0 1 0" range="-135 135"/&gt;
+            &lt;geom fromto="0 0 0  0.25 0 0" size="0.03"/&gt;
+            &lt;body name="hand" pos="0.25 0 0"&gt;
+              &lt;joint name="wrist" axis="1 0 0" range="-180 180"/&gt;
+              &lt;geom type="box" size="0.02 0.05 0.02" rgba="0.2 0.2 0.2 1"/&gt;
+              &lt;body name="finger_left" pos="0.02 0.03 0" childclass="finger"&gt;
+                &lt;joint name="finger_left" axis="0 -1 0"/&gt;
+                &lt;geom/&gt;
+              &lt;/body&gt;
+              &lt;body name="finger_right" pos="0.02 -0.03 0" childclass="finger"&gt;
+                &lt;joint name="finger_right" axis="0 1 0"/&gt;
+                &lt;geom/&gt;
+              &lt;/body&gt;
+            &lt;/body&gt;
+          &lt;/body&gt;
+        &lt;/body&gt;
+      &lt;/body&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;</code></pre>
+
+<figure><img src="../img/ch02/arm_defaults.png" alt="A small orange robot arm on a dark cylindrical base: a vertical link, a horizontal upper arm and forearm, and a black hand with two grey fingers" width="640"><figcaption>arm_defaults.xml (and arm_no_defaults.xml, which looks identical). Without actuators it is limp: in the viewer it sags under gravity. Motors come in <a href="05-01-actuators.html">lesson 5.1</a>.</figcaption></figure>
+
+<p>How it works:</p>
+
+<ul>
+<li>The <code>&lt;default&gt;</code> section contains <em>pretend</em> elements (<code>&lt;joint&gt;</code>,
+<code>&lt;geom&gt;</code>, ...) whose attributes become the default values for real elements of that kind.</li>
+<li>Each <code>&lt;default class="name"&gt;</code> defines a named class. Classes nest: <code>finger</code> is inside
+<code>arm</code>, so it <strong>inherits</strong> everything from <code>arm</code> (armature 0.01) and then overrides
+what it repeats (type slide, damping 0.1).</li>
+<li><code>childclass="arm"</code> on the <code>base</code> body says: "every element inside this body uses class
+<code>arm</code> unless told otherwise". The finger bodies switch their subtrees to <code>finger</code> with their own
+<code>childclass</code>.</li>
+<li>Attributes written on the element itself always win: the base's cylinder and the hand's box override the class's
+capsule type and orange colour.</li>
+</ul>
+
+<p>Did we change anything by accident? Let's compile both files and compare the parts of the model that matter:</p>
+
+<pre data-file="examples/ch02/compare_arms.py"><code class="language-python">"""Do the two arm files really compile to the same model? (lesson 2.11)"""
+from pathlib import Path
+
+import mujoco
+import numpy as np
+
+HERE = Path(__file__).parent
+FIELDS = ["body_pos", "body_mass", "body_inertia", "geom_type", "geom_size", "geom_pos",
+          "geom_rgba", "jnt_type", "jnt_axis", "jnt_range", "dof_damping", "dof_armature"]
+
+models = {}
+for name in ["arm_no_defaults.xml", "arm_defaults.xml"]:
+    text = (HERE / name).read_text()
+    models[name] = mujoco.MjModel.from_xml_string(text)
+    counts = ", ".join(f"{attr}= x{text.count(" " + attr + "=")}" for attr in ["damping", "armature", "rgba", "type"])
+    print(f"{name:20s} {counts}")
+
+a, b = models.values()
+for field in FIELDS:
+    same = np.allclose(getattr(a, field), getattr(b, field))
+    print(f"  {field:13s} identical: {same}")</code></pre>
+
+<pre class="output">arm_no_defaults.xml  damping= x6, armature= x6, rgba= x8, type= x14
+arm_defaults.xml     damping= x2, armature= x1, rgba= x5, type= x7
+  body_pos      identical: True
+  body_mass     identical: True
+  body_inertia  identical: True
+  geom_type     identical: True
+  geom_size     identical: True
+  geom_pos      identical: True
+  geom_rgba     identical: True
+  jnt_type      identical: True
+  jnt_axis      identical: True
+  jnt_range     identical: True
+  dof_damping   identical: True
+  dof_armature  identical: True</pre>
+
+<p>The compiled models are identical. The defaults version is not much shorter for a robot this small (the
+<code>&lt;default&gt;</code> section costs lines too), but each setting is now written once: the joint damping appears
+in 2 places instead of 6, armature in 1 instead of 6. On a full robot with dozens of joints and meshes, the saving in
+length is large too. Menagerie's <code>panda.xml</code> sets its visual meshes through a <code>visual</code> class
+used by 58 geoms, and its collision geoms through a <code>collision</code> class.</p>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div>
+<p>Defaults are resolved entirely by the compiler: the compiled model has no idea classes ever existed, it just
+contains the final values. So defaults can't make anything faster or slower; they make models shorter, consistent and
+easy to change. To tune all the arm's joint damping, edit one number.</p></div>
+
+<h2>The rules, precisely</h2>
+
+<p>For each attribute of each element, MuJoCo takes the first of these that exists:</p>
+
+<ol>
+<li>the value written on the element itself;</li>
+<li>the value from the class named in the element's <code>class</code> attribute;</li>
+<li>otherwise, the value from the <code>childclass</code> of the nearest enclosing body (or frame) that has one;</li>
+<li>otherwise, the value from the top-level class, which is always called <code>main</code>;</li>
+<li>otherwise, MuJoCo's built-in default.</li>
+</ol>
+
+<p>And when a class is used, it includes everything inherited from its parent classes. This program puts each rule to
+the test:</p>
+
+<pre data-file="examples/ch02/default_rules.py"><code class="language-python">"""Which default class does each geom get? (lesson 2.11)"""
+import mujoco
+
+XML = """
+&lt;mujoco&gt;
+  &lt;default&gt;
+    &lt;geom rgba="0 1 0 1"/&gt;                                  &lt;!-- main: green --&gt;
+    &lt;default class="red"&gt;
+      &lt;geom rgba="1 0 0 1" size="0.2 0.2 0.2"/&gt;
+      &lt;default class="red_box"&gt;
+        &lt;geom type="box"/&gt;                                  &lt;!-- inherits red + size --&gt;
+      &lt;/default&gt;
+    &lt;/default&gt;
+  &lt;/default&gt;
+  &lt;worldbody&gt;
+    &lt;geom name="g1" size="0.1"/&gt;                            &lt;!-- no class: main --&gt;
+    &lt;geom name="g2" class="red"/&gt;                           &lt;!-- explicit class --&gt;
+    &lt;geom name="g3" class="red_box"/&gt;
+    &lt;geom name="g4" class="red_box" rgba="0 0 1 1"/&gt;        &lt;!-- attribute beats class --&gt;
+    &lt;body childclass="red_box"&gt;
+      &lt;geom name="g5"/&gt;                                     &lt;!-- from childclass --&gt;
+      &lt;geom name="g6" class="main" size="0.05"/&gt;            &lt;!-- explicit class beats childclass --&gt;
+      &lt;body&gt;
+        &lt;geom name="g7"/&gt;                                   &lt;!-- childclass reaches grandchildren --&gt;
+      &lt;/body&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;
+"""
+model = mujoco.MjModel.from_xml_string(XML)
+for i in range(model.ngeom):
+    kind = mujoco.mjtGeom(model.geom_type[i]).name.replace("mjGEOM_", "").lower()
+    print(f"{model.geom(i).name}: {kind:6s} size={model.geom_size[i]} rgba={model.geom_rgba[i]}")</code></pre>
+
+<pre class="output">g1: sphere size=[0.1 0.  0. ] rgba=[0. 1. 0. 1.]
+g2: sphere size=[0.2 0.2 0.2] rgba=[1. 0. 0. 1.]
+g3: box    size=[0.2 0.2 0.2] rgba=[1. 0. 0. 1.]
+g4: box    size=[0.2 0.2 0.2] rgba=[0. 0. 1. 1.]
+g5: box    size=[0.2 0.2 0.2] rgba=[1. 0. 0. 1.]
+g6: sphere size=[0.05 0.   0.  ] rgba=[0. 1. 0. 1.]
+g7: box    size=[0.2 0.2 0.2] rgba=[1. 0. 0. 1.]</pre>
+
+<ul>
+<li><strong>g1</strong>: no class, so <code>main</code>: green.</li>
+<li><strong>g2</strong>, <strong>g3</strong>: explicit classes; <code>red_box</code> inherits colour and size from
+<code>red</code>.</li>
+<li><strong>g4</strong>: its own <code>rgba</code> beats the class.</li>
+<li><strong>g5</strong>, <strong>g7</strong>: get <code>red_box</code> from the body's <code>childclass</code>; it
+reaches all the way down to grandchildren.</li>
+<li><strong>g6</strong>: <code>class="main"</code> explicitly opts out of the childclass.</li>
+</ul>
+
+<h2>Common mistakes</h2>
+
+<h3>A size that fits one type but not another</h3>
+
+<p>Remember that sizes are stored as three numbers with unused slots set to zero. If a class sets <code>size="0.2"</code>
+(fine for spheres) and a child class switches the type to <code>box</code>, the box inherits size [0.2, 0, 0] and the
+compiler stops with <code>Error: size 1 must be positive in geom</code>. That's why our <code>red</code> class above
+gives all three numbers.</p>
+
+<h3>Class names and placement</h3>
+
+<ul>
+<li>Using a class that doesn't exist: <code>XML Error: unknown default class name 'nope'</code> (for
+<code>class</code>) or <code>unknown default childclass</code> (for <code>childclass</code>).</li>
+<li>The top-level <code>&lt;default&gt;</code> <em>is</em> <code>main</code>. Writing <code>&lt;default
+class="arm"&gt;</code> at the top level is an error (<code>top-level default class 'main' cannot be renamed</code>);
+put named classes <em>inside</em> it, as in our file.</li>
+<li>Nested classes need a name (<code>empty class name</code>), and names must be unique (<code>repeated default class
+name</code>).</li>
+<li>Defaults can't contain <code>name</code>: names must be unique, so a default name makes no sense
+(<code>unrecognized attribute: 'name'</code>).</li>
+</ul>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p><code>&lt;freejoint/&gt;</code> ignores joint defaults. We checked: with <code>damping="2"</code> in a joint default
+class used as <code>childclass</code>, a body's <code>&lt;freejoint/&gt;</code> still had damping 0 on all six DOFs.
+That is deliberate: a floating base usually shouldn't inherit the damping meant for an arm's hinges. The long form
+behaves differently: <code>&lt;joint type="free"/&gt;</code> is an ordinary joint element, so it <em>does</em> pick up
+joint defaults (we checked that too: it got the class's damping of 2). If a floating robot drifts to a halt in mid-air
+for no reason, look for this.</p></div>
+
+<div class="callout best-practice"><div class="callout-title">Best practice</div>
+<p>Follow the Menagerie pattern: one top class named after the robot, used as <code>childclass</code> on the robot's
+root body, so the robot's defaults can't leak into the rest of a scene it is placed in. Inside it, separate classes
+for <code>visual</code> geoms (no collisions) and <code>collision</code> geoms
+(<a href="08-02-collision-visual.html">lesson 8.2</a>), and one class per kind of joint or actuator.</p></div>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>A quadrotor is perfect for defaults: four identical arms, four identical motors, four identical propellers. In the
+final frame of <a href="02-12-sites-frames.html">the next lesson</a>, classes <code>arm</code>, <code>motor</code> and
+<code>prop</code> hold the shape, mass and colour, and each of the twelve geoms only says <em>where</em> it is. Changing
+the propeller size for a different drone is then a one-line edit.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>What rgba does each geom get?</p>
+<pre><code class="language-xml">&lt;default&gt;
+  &lt;geom rgba="1 1 1 1"/&gt;
+  &lt;default class="dark"&gt;&lt;geom rgba="0.1 0.1 0.1 1"/&gt;&lt;/default&gt;
+&lt;/default&gt;
+&lt;worldbody&gt;
+  &lt;body childclass="dark"&gt;
+    &lt;geom name="a" size="0.1"/&gt;
+    &lt;geom name="b" size="0.1" class="main"/&gt;
+    &lt;geom name="c" size="0.1" rgba="1 0 0 1"/&gt;
+  &lt;/body&gt;
+  &lt;geom name="d" size="0.1"/&gt;
+&lt;/worldbody&gt;</code></pre>
+<details class="solution"><summary>Show Solution</summary><p>a: dark (childclass). b: white (explicit
+<code>main</code>). c: red (own attribute). d: white (outside the body, so only <code>main</code> applies).</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>Rewrite these three joints using a default class
+<code>leg</code>:</p>
+<pre><code class="language-xml">&lt;joint name="hip"   type="hinge" axis="0 1 0" damping="1" armature="0.02" range="-60 60"/&gt;
+&lt;joint name="knee"  type="hinge" axis="0 1 0" damping="1" armature="0.02" range="-150 0"/&gt;
+&lt;joint name="ankle" type="hinge" axis="0 1 0" damping="1" armature="0.02" range="-45 45"/&gt;</code></pre>
+<details class="solution"><summary>Show Solution</summary>
+<pre><code class="language-xml">&lt;default&gt;
+  &lt;default class="leg"&gt;
+    &lt;joint type="hinge" axis="0 1 0" damping="1" armature="0.02"/&gt;
+  &lt;/default&gt;
+&lt;/default&gt;
+...
+&lt;joint name="hip"   class="leg" range="-60 60"/&gt;
+&lt;joint name="knee"  class="leg" range="-150 0"/&gt;
+&lt;joint name="ankle" class="leg" range="-45 45"/&gt;</code></pre>
+<p>Or put <code>childclass="leg"</code> on the leg's top body and drop <code>class="leg"</code> from the joints.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>Does using default classes make a simulation run faster?</p>
+<details class="solution"><summary>Show Solution</summary><p>No. Defaults are applied by the compiler; the compiled
+<code>MjModel</code> is the same as if you had written every value out (as <code>compare_arms.py</code> showed).</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

@@ -1,0 +1,477 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="7.2">
+<article class="lesson">
+
+<p>In this lesson you build complete models — bodies, geoms, joints, sites, cameras, lights, actuators, sensors,
+materials — without writing a single line of XML. The good news: you already know almost everything, because
+<code>MjSpec</code> mirrors MJCF element by element. An XML element becomes an <code>add_…()</code> call, and an XML
+attribute becomes a keyword argument with the same name.</p>
+
+<h2>An empty spec</h2>
+
+<pre data-file="examples/ch07/spec_empty.py"><code class="language-python">"""The smallest MjSpec program: an empty world, compiled."""
+import mujoco
+
+spec = mujoco.MjSpec()        # an empty model description
+print(type(spec.worldbody))   # the world body already exists
+
+model = spec.compile()        # -&gt; an ordinary MjModel
+print("bodies:", model.nbody, " geoms:", model.ngeom)
+print(spec.to_xml())</code></pre>
+<pre class="output">&lt;class 'mujoco._specs.MjsBody'&gt;
+bodies: 1  geoms: 0
+&lt;mujoco model="MuJoCo Model"&gt;
+  &lt;compiler angle="radian"/&gt;
+
+  &lt;worldbody/&gt;
+&lt;/mujoco&gt;</pre>
+
+<p><code>mujoco.MjSpec()</code> creates an empty model description. Like an empty <code>&lt;mujoco/&gt;</code> file, it
+already has a world body, available as <code>spec.worldbody</code>. Its type, <code>MjsBody</code>, is the Python class
+for a body inside a spec (all spec element classes start with <code>Mjs</code>: <code>MjsGeom</code>,
+<code>MjsJoint</code>, <code>MjsActuator</code>…). Compiling gives a model with one body (the world) and no geoms.</p>
+
+<h2>Adding elements: a pendulum</h2>
+
+<p>Here is a complete pendulum with a floor, a light and a camera. Compare it in your head with the XML you would have
+written in <a href="02-06-joints.html">lesson 2.6</a>:</p>
+
+<pre data-file="examples/ch07/spec_pendulum.py"><code class="language-python">"""Build a pendulum (floor, light, body, hinge, capsule, site, camera) in code."""
+import mujoco
+import numpy as np
+
+spec = mujoco.MjSpec()
+spec.modelname = "pendulum"
+world = spec.worldbody
+
+world.add_geom(name="floor", type=mujoco.mjtGeom.mjGEOM_PLANE, size=[2, 2, 0.1])
+world.add_light(name="sun", pos=[0, 0, 3], dir=[0, 0, -1])
+world.add_camera(name="side", pos=[0, -2.5, 1.0], xyaxes=[1, 0, 0, 0, 0.4, 1])
+
+arm = world.add_body(name="arm", pos=[0, 0, 1.2])
+arm.add_joint(name="hinge", type=mujoco.mjtJoint.mjJNT_HINGE, axis=[0, 1, 0])
+arm.add_geom(
+    name="rod",
+    type=mujoco.mjtGeom.mjGEOM_CAPSULE,
+    fromto=[0, 0, 0, 0.5, 0, 0],   # a 0.5 m rod pointing along +x
+    size=[0.03, 0, 0],             # capsule: only the radius matters with fromto
+    rgba=[0.9, 0.5, 0.1, 1],
+)
+arm.add_site(name="tip", pos=[0.5, 0, 0], size=[0.04, 0, 0])
+
+model = spec.compile()
+data = mujoco.MjData(model)
+print("nbody", model.nbody, "njnt", model.njnt, "ngeom", model.ngeom,
+      "nsite", model.nsite, "ncam", model.ncam)
+print("rod mass (kg):", round(model.body("arm").mass[0], 3))
+
+while data.time &lt; 1.0:
+    mujoco.mj_step(model, data)
+angle = np.degrees(data.joint("hinge").qpos[0])
+print(f"after 1 s: hinge angle = {angle:.1f} deg, tip z = {data.site('tip').xpos[2]:.3f} m")</code></pre>
+<pre class="output">nbody 2 njnt 1 ngeom 2 nsite 1 ncam 1
+rod mass (kg): 1.527
+after 1 s: hinge angle = 110.0 deg, tip z = 0.733 m</pre>
+
+<p>The pattern is always the same: <strong>call <code>add_something()</code> on the parent</strong>, pass attributes as
+keywords, and keep the returned object if you need it later.</p>
+
+<table>
+<tr><th>XML</th><th>MjSpec</th><th>Called on</th></tr>
+<tr><td><code>&lt;body name="arm" pos="0 0 1.2"&gt;</code></td><td><code>add_body(name="arm", pos=[0, 0, 1.2])</code></td><td>a body (or <code>spec.worldbody</code>)</td></tr>
+<tr><td><code>&lt;geom …/&gt;</code>, <code>&lt;joint …/&gt;</code>, <code>&lt;site …/&gt;</code></td><td><code>add_geom</code>, <code>add_joint</code>, <code>add_site</code></td><td>a body</td></tr>
+<tr><td><code>&lt;freejoint/&gt;</code></td><td><code>add_freejoint()</code></td><td>a body</td></tr>
+<tr><td><code>&lt;camera …/&gt;</code>, <code>&lt;light …/&gt;</code></td><td><code>add_camera</code>, <code>add_light</code></td><td>a body (or the world)</td></tr>
+<tr><td><code>&lt;frame …&gt;</code></td><td><code>add_frame(pos=…, quat=…)</code></td><td>a body</td></tr>
+<tr><td><code>&lt;actuator&gt;&lt;general …/&gt;</code></td><td><code>spec.add_actuator(…)</code></td><td>the spec</td></tr>
+<tr><td><code>&lt;sensor&gt;&lt;jointpos …/&gt;</code></td><td><code>spec.add_sensor(type=…)</code></td><td>the spec</td></tr>
+<tr><td><code>&lt;asset&gt;&lt;texture/material/mesh/hfield …/&gt;</code></td><td><code>spec.add_texture</code>, <code>add_material</code>, <code>add_mesh</code>, <code>add_hfield</code></td><td>the spec</td></tr>
+<tr><td><code>&lt;keyframe&gt;&lt;key …/&gt;</code></td><td><code>spec.add_key(name=…, qpos=…)</code></td><td>the spec</td></tr>
+<tr><td><code>&lt;option timestep="0.001"/&gt;</code></td><td><code>spec.option.timestep = 0.001</code></td><td>the spec</td></tr>
+</table>
+
+<p>Elements that live <em>inside</em> the kinematic tree (bodies, geoms, joints, sites, cameras, lights) are added to a
+body. Elements that live in their own XML section (actuators, sensors, assets, keyframes) are added to the spec
+itself.</p>
+
+<p>A few details in the pendulum deserve a closer look:</p>
+<ul>
+<li><strong>Sizes are always 3 numbers.</strong> A capsule only uses one size value when you give <code>fromto</code>
+(the radius), but the <code>size</code> field always has three slots, so you pass <code>[0.03, 0, 0]</code>. Unused slots
+are ignored.</li>
+<li><strong>Orientation keywords</strong> such as <code>xyaxes</code>, <code>euler</code>, <code>axisangle</code>
+and <code>zaxis</code> work like the XML attributes (<a href="02-05-pos-orientation.html">lesson 2.5</a>). Angles you
+give in code are in <strong>degrees</strong> by default, just like in XML, because
+<code>spec.compiler.degree</code> is <code>True</code>. (We checked: <code>add_body(euler=[0, 0, 90])</code> produces a
+90° rotation.)</li>
+<li><strong>Inertia comes from the geoms</strong>, exactly as in XML (<a href="02-07-mass-inertia.html">lesson 2.7</a>):
+the rod's mass, 1.527 kg, is the capsule's volume times the default density of 1000 kg/m³.</li>
+<li>After <code>compile()</code> you use the model exactly as before: <code>data.joint("hinge")</code>,
+<code>data.site("tip").xpos</code> and so on (<a href="03-04-named-access.html">lesson 3.4</a>).</li>
+</ul>
+
+<h2>Enums instead of strings</h2>
+
+<p>In XML you write <code>type="capsule"</code>. In <code>MjSpec</code> the type is an <strong>enum</strong>: a named
+integer constant that MuJoCo defines. They live in <code>mujoco.mjt…</code> classes:</p>
+
+<table>
+<tr><th>Attribute</th><th>Enum class</th><th>Examples</th></tr>
+<tr><td>geom <code>type</code></td><td><code>mujoco.mjtGeom</code></td><td><code>mjGEOM_PLANE</code>, <code>mjGEOM_SPHERE</code>, <code>mjGEOM_CAPSULE</code>, <code>mjGEOM_BOX</code>, <code>mjGEOM_CYLINDER</code>, <code>mjGEOM_MESH</code>, <code>mjGEOM_HFIELD</code></td></tr>
+<tr><td>joint <code>type</code></td><td><code>mujoco.mjtJoint</code></td><td><code>mjJNT_FREE</code>, <code>mjJNT_BALL</code>, <code>mjJNT_SLIDE</code>, <code>mjJNT_HINGE</code></td></tr>
+<tr><td>actuator <code>trntype</code></td><td><code>mujoco.mjtTrn</code></td><td><code>mjTRN_JOINT</code>, <code>mjTRN_TENDON</code>, <code>mjTRN_SITE</code>, <code>mjTRN_BODY</code></td></tr>
+<tr><td>sensor <code>type</code></td><td><code>mujoco.mjtSensor</code></td><td><code>mjSENS_JOINTPOS</code>, <code>mjSENS_GYRO</code>, <code>mjSENS_ACCELEROMETER</code>, <code>mjSENS_FRAMEPOS</code></td></tr>
+<tr><td>sensor <code>objtype</code></td><td><code>mujoco.mjtObj</code></td><td><code>mjOBJ_JOINT</code>, <code>mjOBJ_SITE</code>, <code>mjOBJ_BODY</code></td></tr>
+<tr><td>texture <code>type</code> / <code>builtin</code></td><td><code>mujoco.mjtTexture</code> / <code>mjtBuiltin</code></td><td><code>mjTEXTURE_2D</code>, <code>mjTEXTURE_SKYBOX</code> / <code>mjBUILTIN_CHECKER</code>, <code>mjBUILTIN_GRADIENT</code></td></tr>
+</table>
+
+<p>The names follow one rule: the XML word in capitals, with a prefix. Your editor's autocomplete will list them if
+you type <code>mujoco.mjtGeom.</code></p>
+
+<h2>Changing attributes after creation</h2>
+
+<p>Every <code>add_…()</code> call returns an element object. You can set (or read) any attribute later. This is
+handy when values depend on things you compute afterwards:</p>
+
+<pre data-file="examples/ch07/spec_attributes.py"><code class="language-python">"""add_* returns an element object; you can read and change its attributes later."""
+import mujoco
+
+spec = mujoco.MjSpec()
+body = spec.worldbody.add_body(name="block")
+geom = body.add_geom(name="shape")      # no type/size given yet
+
+print("defaults: type =", geom.type, " size =", geom.size, " rgba =", geom.rgba)
+
+# Change attributes after creation, one by one
+geom.type = mujoco.mjtGeom.mjGEOM_BOX
+geom.size = [0.2, 0.1, 0.05]
+geom.rgba = [0.2, 0.6, 1.0, 1.0]
+body.pos = [0, 0, 0.5]
+body.pos[2] += 0.25               # in-place edits on the arrays work too
+
+joint = body.add_joint()          # default joint type is a hinge
+joint.name = "slider"
+joint.type = mujoco.mjtJoint.mjJNT_SLIDE
+joint.axis = [1, 0, 0]
+
+print("now:      type =", geom.type, " size =", geom.size, " pos =", body.pos)
+print("joint:", joint.name, joint.type, "parent body:", joint.parent.name)
+
+# Enums are integers with names
+print(int(mujoco.mjtGeom.mjGEOM_BOX), mujoco.mjtGeom(6))
+
+model = spec.compile()
+print("compiled geom size:", model.geom("shape").size, " body pos:", model.body("block").pos)</code></pre>
+<pre class="output">defaults: type = mjtGeom.mjGEOM_SPHERE  size = [0. 0. 0.]  rgba = [0.5 0.5 0.5 1. ]
+now:      type = mjtGeom.mjGEOM_BOX  size = [0.2  0.1  0.05]  pos = [0.   0.   0.75]
+joint: slider mjtJoint.mjJNT_SLIDE parent body: block
+6 mjtGeom.mjGEOM_BOX
+compiled geom size: [0.2  0.1  0.05]  body pos: [0.   0.   0.75]</pre>
+
+<p>Things to notice:</p>
+<ul>
+<li>A geom you add without arguments is a sphere of size <code>[0, 0, 0]</code> and grey — the same defaults as an XML
+<code>&lt;geom/&gt;</code>. A size of zero is not valid, which leads to the first common mistake below.</li>
+<li>Array attributes come back as NumPy arrays, and editing them in place (<code>body.pos[2] += 0.25</code>) changes
+the spec. You can also assign a whole new list.</li>
+<li><code>joint.parent</code> takes you from an element to the body that holds it.</li>
+<li>Enums are integers underneath: <code>mjGEOM_BOX</code> is 6. Always write the name, never the number.</li>
+</ul>
+
+<h2>Actuators and sensors</h2>
+
+<p>Actuators need two pieces of information: <em>what</em> they push on (the transmission) and <em>how</em> they
+convert a control signal into force (gain and bias, <a href="05-01-actuators.html">lesson 5.1</a>). In XML, the
+shortcut elements <code>&lt;motor&gt;</code>, <code>&lt;position&gt;</code> and <code>&lt;velocity&gt;</code> filled in
+the gain and bias for you. In <code>MjSpec</code> every actuator starts as a plain <code>general</code> actuator, and
+helper methods play the role of those shortcuts:</p>
+
+<pre data-file="examples/ch07/spec_actuator_sensor.py"><code class="language-python">"""Add a position actuator and sensors to a code-built pendulum."""
+import mujoco
+import numpy as np
+
+spec = mujoco.MjSpec()
+arm = spec.worldbody.add_body(name="arm", pos=[0, 0, 1])
+arm.add_joint(name="hinge", axis=[0, 1, 0], damping=0.1)
+arm.add_geom(type=mujoco.mjtGeom.mjGEOM_CAPSULE, fromto=[0, 0, 0, 0, 0, -0.5], size=[0.03, 0, 0])
+arm.add_site(name="tip", pos=[0, 0, -0.5])
+
+# Actuator: what it drives (target + trntype), then what kind it is
+act = spec.add_actuator(name="servo", target="hinge", trntype=mujoco.mjtTrn.mjTRN_JOINT)
+act.set_to_position(kp=50, dampratio=1)      # like &lt;position kp="50" dampratio="1"/&gt;
+act.ctrlrange = [-1.57, 1.57]                # radians: ctrl is always SI at run time
+
+# Sensors: type + which object they look at
+spec.add_sensor(name="angle", type=mujoco.mjtSensor.mjSENS_JOINTPOS,
+                objtype=mujoco.mjtObj.mjOBJ_JOINT, objname="hinge")
+spec.add_sensor(name="tip_pos", type=mujoco.mjtSensor.mjSENS_FRAMEPOS,
+                objtype=mujoco.mjtObj.mjOBJ_SITE, objname="tip")
+
+model = spec.compile()
+data = mujoco.MjData(model)
+print("nu =", model.nu, " nsensor =", model.nsensor, " nsensordata =", model.nsensordata)
+
+data.ctrl[0] = np.radians(45)                # ask for 45 degrees
+while data.time &lt; 2.0:
+    mujoco.mj_step(model, data)
+
+print(f"angle sensor: {np.degrees(data.sensor('angle').data[0]):.1f} deg")
+print("tip position:", np.round(data.sensor("tip_pos").data, 3))</code></pre>
+<pre class="output">nu = 1  nsensor = 2  nsensordata = 4
+angle sensor: 42.1 deg
+tip position: [-0.335  0.     0.629]</pre>
+
+<ul>
+<li><code>target="hinge"</code> names the element, and <code>trntype=mujoco.mjtTrn.mjTRN_JOINT</code> says what kind
+of element it is. In XML the attribute name (<code>joint="hinge"</code>) carried that second piece of information; in
+code you must give it explicitly.</li>
+<li><code>act.set_to_position(kp=50, dampratio=1)</code> sets the gains like <code>&lt;position kp="50"
+dampratio="1"/&gt;</code>. There are siblings: <code>set_to_motor()</code>, <code>set_to_velocity(kv=…)</code>,
+<code>set_to_intvelocity(…)</code>, <code>set_to_damper(…)</code>, <code>set_to_pid(…)</code> and more
+(<code>help(act.set_to_position)</code> shows the arguments).</li>
+<li>The servo settles at 42.1°, not 45°: gravity pulls on the rod and a pure position servo needs an error to make a
+torque — the steady-state error you met in <a href="05-03-pd-controller.html">lesson 5.3</a>.</li>
+<li>Sensors take a <code>type</code> plus the object they observe (<code>objtype</code> + <code>objname</code>). The
+frame-position sensor gives 3 numbers and the joint sensor 1, so <code>nsensordata</code> is 4.</li>
+</ul>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p>Angles in the <em>spec</em> follow <code>spec.compiler.degree</code> (degrees by default), but the
+<em>compiled model and the running simulation</em> always use radians: <code>data.qpos</code>, <code>data.ctrl</code>,
+<code>model.jnt_range</code>, <code>ctrlrange</code> of a hinge position servo. That's why the code above sets
+<code>ctrlrange = [-1.57, 1.57]</code> and <code>ctrl = np.radians(45)</code>. Watch out: unlike a joint
+<code>range</code>, an actuator <code>ctrlrange</code> is <em>not</em> converted from degrees, in XML or in code (we
+checked: <code>ctrlrange="-90 90"</code> stays ±90 in the compiled model). That inconsistency is another reason many people put <code>spec.compiler.degree = False</code>
+at the top of their generators and work in radians everywhere.</p></div>
+
+<h2>Materials, textures and a picture</h2>
+
+<p>Assets work the same way. A texture and a material are added to the spec, then geoms refer to the material
+<em>by name</em>:</p>
+
+<pre data-file="examples/ch07/spec_materials.py"><code class="language-python">"""Textures, materials and a skybox from code, then a rendered picture."""
+import mujoco
+from snapshot import snapshot, IMG_DIR
+
+spec = mujoco.MjSpec()
+
+# Skybox and a checker texture for the floor (like &lt;texture&gt; in &lt;asset&gt;)
+spec.add_texture(name="sky", type=mujoco.mjtTexture.mjTEXTURE_SKYBOX,
+                 builtin=mujoco.mjtBuiltin.mjBUILTIN_GRADIENT,
+                 rgb1=[0.4, 0.6, 0.8], rgb2=[0, 0, 0], width=512, height=512)
+spec.add_texture(name="checker", type=mujoco.mjtTexture.mjTEXTURE_2D,
+                 builtin=mujoco.mjtBuiltin.mjBUILTIN_CHECKER,
+                 rgb1=[0.2, 0.3, 0.4], rgb2=[0.1, 0.2, 0.3], width=300, height=300)
+
+# A material that uses the texture. textures[] has one slot per "role"; RGB is the colour map.
+floor_mat = spec.add_material(name="floor_mat", texrepeat=[4, 4], texuniform=True, reflectance=0.2)
+floor_mat.textures[mujoco.mjtTextureRole.mjTEXROLE_RGB] = "checker"
+spec.add_material(name="orange", rgba=[0.9, 0.5, 0.1, 1], specular=0.5, shininess=0.5)
+
+world = spec.worldbody
+world.add_geom(type=mujoco.mjtGeom.mjGEOM_PLANE, size=[2, 2, 0.1], material="floor_mat")
+world.add_light(pos=[0, -1, 3], dir=[0, 0.3, -1])
+arm = world.add_body(name="arm", pos=[0, 0, 1.0])
+arm.add_joint(name="hinge", axis=[0, 1, 0])
+arm.add_geom(type=mujoco.mjtGeom.mjGEOM_CAPSULE, fromto=[0, 0, 0, 0.5, 0, 0],
+             size=[0.04, 0, 0], material="orange")
+world.add_geom(type=mujoco.mjtGeom.mjGEOM_CYLINDER, pos=[0, 0, 0.5], size=[0.03, 0.5, 0])
+
+model = spec.compile()
+data = mujoco.MjData(model)
+mujoco.mj_forward(model, data)
+path = snapshot(model, data, IMG_DIR / "ch07" / "spec_pendulum.png",
+                lookat=[0.1, 0, 0.6], distance=2.6, azimuth=120, elevation=-20)
+print("textures:", model.ntex, " materials:", model.nmat, " saved", path.name)</code></pre>
+<pre class="output">textures: 2  materials: 2  saved spec_pendulum.png</pre>
+
+<figure><img src="../img/ch07/spec_pendulum.png" alt="An orange pendulum rod on a grey post above a blue checkered floor, blue gradient sky" width="640">
+<figcaption>The pendulum built entirely in Python, with a checker floor and gradient skybox.</figcaption></figure>
+
+<p>Two new things:</p>
+<ul>
+<li><strong>Material texture slots.</strong> A modern MuJoCo material can hold several textures (colour, normal
+map, roughness…), so <code>material.textures</code> is a list with one slot per <em>role</em>. The XML attribute
+<code>texture="checker"</code> fills the colour slot; in code you write
+<code>mat.textures[mujoco.mjtTextureRole.mjTEXROLE_RGB] = "checker"</code>.</li>
+<li><strong>The <code>snapshot</code> helper.</strong> Rendering a picture always takes the same ten lines
+(<a href="04-06-offscreen-renderer.html">lesson 4.6</a>), so the chapter 7 and 8 examples import them from a small file,
+<code>examples/ch07/snapshot.py</code> (chapter 8 has an identical copy in <code>examples/ch08/</code>). Its
+<code>orthographic</code> option is explained in <a href="07-05-procedural-worlds.html">lesson 7.5</a>:</li>
+</ul>
+
+<pre data-file="examples/ch07/snapshot.py"><code class="language-python">"""Tiny helper used by the chapter 7 and 8 examples: render one PNG with a free camera.
+
+examples/ch07/snapshot.py and examples/ch08/snapshot.py are identical copies.
+
+It only uses ideas from lesson 4.6 (mujoco.Renderer) and 4.5 (MjvCamera).
+"""
+from pathlib import Path
+
+import mujoco
+from PIL import Image
+
+IMG_DIR = Path(__file__).resolve().parents[2] / "site" / "img"
+
+
+def snapshot(model, data, filename, lookat=(0, 0, 0), distance=3.0,
+             azimuth=90.0, elevation=-30.0, width=640, height=480, option=None,
+             orthographic=False):
+    """Render `data` seen from a free camera and save it as a PNG. Returns the path."""
+    cam = mujoco.MjvCamera()
+    cam.type = mujoco.mjtCamera.mjCAMERA_FREE
+    cam.lookat[:] = lookat
+    cam.distance, cam.azimuth, cam.elevation = distance, azimuth, elevation
+    cam.orthographic = orthographic       # True: no perspective (good for top-down maps)
+    with mujoco.Renderer(model, height=height, width=width) as renderer:
+        renderer.update_scene(data, camera=cam, scene_option=option)
+        pixels = renderer.render()
+    path = Path(filename)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    Image.fromarray(pixels).save(path, optimize=True)
+    return path</code></pre>
+
+<h2>Seeing the XML: <code>to_xml()</code></h2>
+
+<p>When something looks wrong, print <code>spec.to_xml()</code>. It shows the model as MJCF, so you can read it with
+the eyes you trained in chapter 2 — or save it with <code>spec.to_file("model.xml")</code> and open it in the viewer
+with <code>python -m mujoco.viewer --mjcf=model.xml</code>.</p>
+
+<p>Note that <code>to_xml()</code> compiles the spec first and writes the <em>compiled</em> values. That's why you saw
+<code>&lt;compiler angle="radian"/&gt;</code> in the last lesson, and why a capsule defined with <code>fromto</code>
+comes back as <code>pos</code>, <code>quat</code> and a two-number <code>size</code>. It describes the same model, just
+in a canonical form.</p>
+
+<div class="callout tip"><div class="callout-title">Tip</div>
+<p>If you want the XML to look like what you wrote (degrees, <code>fromto</code>, <code>euler</code>…), set
+<code>spec.compiler.savecompiled = False</code> and <code>spec.compiler.savecanonical = False</code> before calling
+<code>to_xml()</code>. Both flags appeared in MuJoCo 3.16.</p></div>
+
+<h2>Common errors</h2>
+
+<p>Here are five mistakes you will make (we all did). The program builds each broken model and prints the first line
+of the error:</p>
+
+<pre data-file="examples/ch07/spec_common_errors.py"><code class="language-python">"""Five mistakes everybody makes with MjSpec, and the messages they produce."""
+import mujoco
+
+
+def attempt(label, build):
+    spec = mujoco.MjSpec()
+    try:
+        build(spec)
+        spec.compile()
+        print(f"{label}: OK")
+    except Exception as err:
+        first_line = str(err).splitlines()[0]
+        print(f"{label}:\n    {type(err).__name__}: {first_line}")
+
+
+def no_size(spec):          # 1. forgot size -&gt; it stays [0, 0, 0]
+    spec.worldbody.add_body(pos=[0, 0, 1]).add_geom(type=mujoco.mjtGeom.mjGEOM_BOX)
+
+def string_type(spec):      # 2. XML habit: type as a string
+    spec.worldbody.add_geom(type="box", size=[0.1, 0.1, 0.1])
+
+def no_trntype(spec):       # 3. actuator with a target but no transmission type
+    body = spec.worldbody.add_body()
+    body.add_joint(name="hinge")
+    body.add_geom(size=[0.1, 0, 0])
+    spec.add_actuator(name="motor", target="hinge")
+
+def typo_target(spec):      # 4. target name does not exist
+    body = spec.worldbody.add_body()
+    body.add_joint(name="hinge")
+    body.add_geom(size=[0.1, 0, 0])
+    spec.add_actuator(target="hindge", trntype=mujoco.mjtTrn.mjTRN_JOINT)
+
+def duplicate_name(spec):   # 5. two bodies with the same name
+    spec.worldbody.add_body(name="link")
+    spec.worldbody.add_body(name="link")
+
+
+for label, build in [("1 no size", no_size), ("2 string type", string_type),
+                     ("3 no trntype", no_trntype), ("4 typo in target", typo_target),
+                     ("5 duplicate name", duplicate_name)]:
+    attempt(label, build)</code></pre>
+<pre class="output">1 no size:
+    ValueError: Error: size 0 must be positive in geom
+2 string type:
+    TypeError: add_geom(): incompatible function arguments. The following argument types are supported:
+3 no trntype:
+    ValueError: Error: invalid transmission type in actuator
+4 typo in target:
+    ValueError: Error: unknown transmission target 'hindge' for actuator id = 0
+5 duplicate name:
+    ValueError: Error: repeated name 'link' in body</pre>
+
+<ol>
+<li><strong>No size.</strong> The geom keeps its default size <code>[0, 0, 0]</code>. The full message continues with a
+second line, <code>Element name '', id 0</code>, telling you <em>which</em> element — another reason to name your
+elements.</li>
+<li><strong>A string where an enum is expected.</strong> Python rejects the call immediately with a long
+<code>TypeError</code> listing every allowed argument. Look for <code>type</code> in that list: it says
+<code>SupportsInt</code>, i.e. an enum. The same <code>TypeError</code> appears if you misspell a keyword
+(<code>colour=</code> instead of <code>rgba=</code>).</li>
+<li><strong>Missing <code>trntype</code>.</strong> Without it MuJoCo doesn't know whether <code>"hinge"</code> is a joint,
+a tendon or a site.</li>
+<li><strong>A typo in a name reference.</strong> Names are only resolved at compile time, so the typo is found there.</li>
+<li><strong>Duplicate names</strong> are caught as soon as you add the second element (the error is raised by
+<code>add_body</code> itself, before <code>compile()</code>).</li>
+</ol>
+
+<div class="callout best-practice"><div class="callout-title">Best practice</div>
+<p>Give a name to everything you may need later: bodies, joints, sites, actuators, sensors — and always to assets. Names
+make errors readable, they are how you find elements again with <code>spec.body("arm")</code>
+(<a href="07-03-edit-recompile.html">next lesson</a>), and they are how your control code reads values with
+<code>data.joint("hinge")</code>.</p></div>
+
+<div class="callout advanced"><div class="callout-title">For advanced readers</div>
+<p>Default classes exist in code too: <code>spec.add_default("leg", spec.default)</code> returns an
+<code>MjsDefault</code> whose <code>.geom</code>, <code>.joint</code>, <code>.actuator</code> fields you can fill, and
+<code>add_geom(default=leg_class, …)</code> uses it. In practice, generators rarely need defaults — a Python function
+that adds a "leg" with your favourite settings does the same job and is easier to read.</p></div>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>A quadrotor is a body with a free joint (<code>add_freejoint()</code>), four rotor sites, and four actuators with
+<code>trntype=mujoco.mjtTrn.mjTRN_SITE</code> that push along each site's z-axis. With a Python loop over the four arm
+angles, the whole airframe is a dozen lines. You'll write exactly that in <a href="11-02-build-quadrotor.html">lesson 11.2</a>.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>Translate this XML into <code>MjSpec</code> calls
+(assume <code>body</code> already exists):</p>
+<pre><code class="language-xml">&lt;joint name="slide_x" type="slide" axis="1 0 0" damping="2"/&gt;
+&lt;geom type="cylinder" size="0.05 0.2" rgba="0 1 0 1"/&gt;</code></pre>
+<details class="solution"><summary>Show Solution</summary>
+<pre><code class="language-python">body.add_joint(name="slide_x", type=mujoco.mjtJoint.mjJNT_SLIDE, axis=[1, 0, 0], damping=2)
+body.add_geom(type=mujoco.mjtGeom.mjGEOM_CYLINDER, size=[0.05, 0.2, 0], rgba=[0, 1, 0, 1])</code></pre>
+<p>Note the third, unused size slot.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>A spec has a hinge joint called <code>"hinge"</code> and
+this actuator. What happens when you call <code>spec.compile()</code>, and how do you fix it?</p>
+<pre><code class="language-python">spec.add_actuator(name="m", target="hinge")</code></pre>
+<details class="solution"><summary>Show Solution</summary><p>It does not compile: <code>ValueError: Error: invalid
+transmission type in actuator</code>. Add <code>trntype=mujoco.mjtTrn.mjTRN_JOINT</code>. (A freshly added actuator is
+a <code>general</code> actuator with gain 1 and no bias, i.e. already a motor, so no <code>set_to_motor()</code> call is
+needed.)</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>You build a body with
+<code>add_body(euler=[0, 0, 1.57])</code>, expecting a 90° turn about z. The robot is barely rotated. Why?</p>
+<details class="solution"><summary>Show Solution</summary><p><code>spec.compiler.degree</code> is <code>True</code> by
+default, so 1.57 is read as 1.57 <em>degrees</em>. Either write <code>euler=[0, 0, 90]</code> or set
+<code>spec.compiler.degree = False</code> before compiling.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

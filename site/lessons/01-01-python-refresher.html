@@ -1,0 +1,329 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="1.1">
+<article class="lesson">
+
+<p>You already know some Python: variables, <code>if</code>, <code>for</code>, functions, lists. This lesson is a
+focused refresher on the parts of Python that MuJoCo code leans on all the time — including a few that beginners often
+skip, like classes and attributes, <code>with</code> statements, <code>pathlib</code> and the mysterious
+<code>if __name__ == "__main__":</code> line. Skim what you know; slow down for what you don't. Every program here runs
+with the course venv from <a href="00-05-venv-and-install.html">lesson 0.5</a>.</p>
+
+<h2>Scripts vs the interactive REPL</h2>
+
+<p>There are two ways to run Python code:</p>
+<ul>
+<li>A <strong>script</strong>: a <code>.py</code> file you run with <code>.venv\Scripts\python.exe file.py</code>. All
+course examples are scripts. Only what you <code>print</code> appears.</li>
+<li>The <strong>REPL</strong> (Read–Eval–Print Loop): run <code>.venv\Scripts\python.exe</code> with no file and you get
+a <code>&gt;&gt;&gt;</code> prompt. Each line runs immediately, and the value of an expression is shown automatically —
+great for quick experiments. Type <code>exit()</code> (or press <kbd>Ctrl</kbd>+<kbd>Z</kbd> then <kbd>Enter</kbd> on
+Windows) to leave.</li>
+</ul>
+
+<pre data-label="REPL"><code class="language-python">&gt;&gt;&gt; import mujoco
+&gt;&gt;&gt; mujoco.__version__
+'4.1.0'
+&gt;&gt;&gt; 0.1 + 0.2
+0.30000000000000004
+&gt;&gt;&gt; help(mujoco.mj_step)
+Help on built-in function mj_step in module mujoco._functions: ...</code></pre>
+
+<p>The REPL is perfect for asking MuJoCo questions: <code>help(mujoco.mj_step)</code> shows a function's signature and
+documentation, and <code>dir(data)</code> lists every attribute of an object. (The <code>0.1 + 0.2</code> line is a
+reminder that floating-point numbers are not exact — you met this in <a href="00-07-first-simulation.html">lesson
+0.7</a>.)</p>
+
+<h2>Imports and modules</h2>
+
+<p>A <strong>module</strong> is a Python file (or a package of files) you can load with <code>import</code>. After
+<code>import mujoco</code>, everything inside is reached with a dot: <code>mujoco.MjModel</code>,
+<code>mujoco.mj_step</code>. Common forms:</p>
+
+<pre data-label="snippet"><code class="language-python">import mujoco                       # use as mujoco.mj_step(...)
+import mujoco.viewer                # submodules sometimes need their own import (lesson 0.8)
+import numpy as np                  # import under a short alias: np.array(...)
+from pathlib import Path            # import one name directly: Path(...)
+from scipy.spatial.transform import Rotation</code></pre>
+
+<div class="callout best-practice"><div class="callout-title">Best practice</div>
+<p>Put all imports at the top of a file. Avoid <code>from mujoco import *</code>: it dumps hundreds of names into your
+file and makes it impossible to tell where a function came from.</p></div>
+
+<h2>Functions, loops and f-strings</h2>
+
+<pre data-file="examples/ch01/refresher_basics.py"><code class="language-python"># Functions, loops, f-strings, and the three containers you'll use most.
+def free_fall_height(z0, t, g=9.81):
+    """Height of an object dropped from z0 after t seconds."""
+    return z0 - 0.5 * g * t**2
+
+
+# for loop over a range of integers
+for i in range(4):
+    t = i * 0.1
+    print(f"t = {t:.1f} s  -&gt;  z = {free_fall_height(1.0, t):.3f} m")
+
+# while loop: repeat until a condition becomes false
+t = 0.0
+while free_fall_height(1.0, t) &gt; 0.0:
+    t += 0.01
+print(f"hits the ground after about {t:.2f} s")
+
+# f-string format specs
+x = 3.14159265
+print(f"[{x}] [{x:.2f}] [{x:8.3f}] [{x:&lt;8.1f}] [{x:+.1e}] [{42:05d}] [{0.25:.0%}]")
+
+# list: ordered, changeable
+heights = [1.0, 0.95, 0.80]
+heights.append(0.56)
+print(heights, len(heights), heights[0], heights[-1])
+
+# tuple: ordered, NOT changeable - good for fixed groups like (x, y, z)
+position = (0.0, 0.0, 1.0)
+x, y, z = position                      # "unpacking"
+print(f"z = {z}")
+
+# dict: look values up by key (a name)
+masses = {"ball": 1.0, "box": 2.5}
+masses["drone"] = 0.03
+for name, mass in masses.items():
+    print(f"{name:&gt;6}: {mass} kg")</code></pre>
+
+<pre class="output">t = 0.0 s  -&gt;  z = 1.000 m
+t = 0.1 s  -&gt;  z = 0.951 m
+t = 0.2 s  -&gt;  z = 0.804 m
+t = 0.3 s  -&gt;  z = 0.559 m
+hits the ground after about 0.46 s
+[3.14159265] [3.14] [   3.142] [3.1     ] [+3.1e+00] [00042] [25%]
+[1.0, 0.95, 0.8, 0.56] 4 1.0 0.56
+z = 1.0
+  ball: 1.0 kg
+   box: 2.5 kg
+ drone: 0.03 kg</pre>
+
+<p>Points worth noticing:</p>
+<ul>
+<li><code>def free_fall_height(z0, t, g=9.81):</code> — <code>g</code> has a <strong>default value</strong>, so callers
+may leave it out. The string right under <code>def</code> is a <strong>docstring</strong>: it's what
+<code>help()</code> shows.</li>
+<li><code>for i in range(4)</code> runs with <code>i</code> = 0, 1, 2, 3. A <code>while</code> loop repeats as long as its
+condition is true — here, until the ball reaches the ground. <code>t += 0.01</code> is short for
+<code>t = t + 0.01</code>.</li>
+<li>An <strong>f-string</strong> (<code>f"..."</code>) evaluates whatever is inside <code>{}</code>. After a colon you
+can add a <strong>format spec</strong>.</li>
+</ul>
+
+<p>The format specs you'll see constantly in this course:</p>
+
+<table>
+<tr><th>Spec</th><th>Meaning</th><th>Example → result</th></tr>
+<tr><td><code>.3f</code></td><td>fixed point, 3 decimals</td><td><code>f"{3.14159:.3f}"</code> → <code>3.142</code></td></tr>
+<tr><td><code>8.3f</code></td><td>…padded to width 8 (aligns columns)</td><td><code>f"{3.14159:8.3f}"</code> → <code>&nbsp;&nbsp;&nbsp;3.142</code></td></tr>
+<tr><td><code>&lt;8</code>, <code>&gt;8</code></td><td>left / right align in width 8</td><td><code>f"{'box':&gt;6}"</code> → <code>&nbsp;&nbsp;&nbsp;box</code></td></tr>
+<tr><td><code>+.1e</code></td><td>scientific notation, always show the sign</td><td><code>+3.1e+00</code></td></tr>
+<tr><td><code>05d</code></td><td>integer, zero-padded to 5 digits</td><td><code>00042</code></td></tr>
+<tr><td><code>.0%</code></td><td>percentage</td><td><code>f"{0.25:.0%}"</code> → <code>25%</code></td></tr>
+</table>
+
+<h3>Lists, tuples and dicts</h3>
+<ul>
+<li>A <strong>list</strong> <code>[1.0, 0.95]</code> is an ordered, changeable sequence. <code>append</code> adds to the
+end; <code>heights[-1]</code> is the last element. You'll use lists to collect values during a simulation.</li>
+<li>A <strong>tuple</strong> <code>(0.0, 0.0, 1.0)</code> is like a list that can't be changed — natural for fixed groups
+such as a 3D point. <code>x, y, z = position</code> <strong>unpacks</strong> it into three variables.</li>
+<li>A <strong>dict</strong> <code>{"ball": 1.0}</code> maps keys to values. <code>.items()</code> gives
+(key, value) pairs to loop over.</li>
+</ul>
+
+<h2>Classes, objects, attributes and methods</h2>
+
+<p>You'll write <code>model.opt.timestep</code>, <code>data.qpos</code> and <code>model.body("ball")</code> in every
+lesson. To read those confidently you need four words:</p>
+
+<ul>
+<li>A <strong>class</strong> is a blueprint for a kind of thing (<code>MjModel</code>, <code>MjData</code>).</li>
+<li>An <strong>object</strong> (or <em>instance</em>) is one thing built from that blueprint (your <code>model</code>).</li>
+<li>An <strong>attribute</strong> is a value stored on an object, reached with a dot: <code>model.nbody</code>.</li>
+<li>A <strong>method</strong> is a function that belongs to an object, called with a dot and parentheses:
+<code>model.body("ball")</code>.</li>
+</ul>
+
+<p>Here's a tiny imitation of how MuJoCo's model is organised:</p>
+
+<pre data-file="examples/ch01/refresher_classes.py"><code class="language-python"># Classes, objects, attributes and methods - just enough to read model.opt.timestep.
+class Options:
+    """Simulation settings (a tiny imitation of MuJoCo's MjOption)."""
+
+    def __init__(self, timestep, gravity):
+        self.timestep = timestep          # attributes: data stored on the object
+        self.gravity = gravity
+
+
+class Model:
+    def __init__(self, name):
+        self.name = name
+        self.opt = Options(timestep=0.002, gravity=(0.0, 0.0, -9.81))   # an object inside an object
+
+    def steps_per_second(self):           # a method: a function that belongs to the object
+        return round(1.0 / self.opt.timestep)
+
+
+model = Model("falling ball")             # create an object (an "instance") of the class
+print(model.name)
+print(model.opt.timestep)                 # attribute of an attribute
+print(model.steps_per_second())           # call a method
+model.opt.timestep = 0.001                # attributes can be changed
+print(model.steps_per_second())
+print(type(model), type(model.opt))</code></pre>
+
+<pre class="output">falling ball
+0.002
+500
+1000
+&lt;class '__main__.Model'&gt; &lt;class '__main__.Options'&gt;</pre>
+
+<p><code>__init__</code> is the special method that runs when you create an object; <code>self</code> is the object being
+built, so <code>self.timestep = timestep</code> stores an attribute on it. Note that <code>model.opt</code> is itself an
+object with its own attributes — that's all <code>model.opt.timestep</code> means: "the <code>timestep</code> of the
+<code>opt</code> of the <code>model</code>". Now the real thing:</p>
+
+<pre data-file="examples/ch01/refresher_real_model.py"><code class="language-python"># The same ideas on a real MuJoCo model.
+import mujoco
+
+model = mujoco.MjModel.from_xml_string("""
+&lt;mujoco&gt;
+  &lt;worldbody&gt;
+    &lt;body name="ball" pos="0 0 1"&gt;&lt;freejoint/&gt;&lt;geom size="0.1"/&gt;&lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;""")
+
+print(type(model))                     # MjModel is a class; model is an object of it
+print(type(model.opt))                 # model.opt is another object (class MjOption)
+print(model.opt.timestep)              # ...with attributes
+model.opt.timestep = 0.001             # which you can change
+print(model.opt.timestep)
+print(model.nbody, model.nq)           # simple integer attributes
+print(model.body("ball").name)         # body("ball") is a method call returning an object
+print(mujoco.mj_versionString())       # a plain function in the mujoco module</code></pre>
+
+<pre class="output">&lt;class 'mujoco._structs.MjModel'&gt;
+&lt;class 'mujoco._structs.MjOption'&gt;
+0.002
+0.001
+2 7
+ball
+4.1.0</pre>
+
+<p>Same pattern: <code>model</code> is an object of class <code>MjModel</code>; <code>model.opt</code> is an
+<code>MjOption</code> object; <code>timestep</code> is a number you can read and change. <code>model.body("ball")</code>
+is a method call that returns an object describing that body. You'll never need to <em>write</em> classes to use MuJoCo
+(until you write a Gymnasium environment in <a href="13-03-custom-env.html">lesson 13.3</a>), but you'll read
+attributes on every line.</p>
+
+<div class="callout tip"><div class="callout-title">Tip</div>
+<p>When you don't know what an object offers, ask it: <code>dir(model.opt)</code> in the REPL lists its attributes,
+and in VS Code typing <code>model.opt.</code> pops up the same list.</p></div>
+
+<h2><code>with</code> statements, <code>pathlib</code> and <code>__main__</code></h2>
+
+<pre data-file="examples/ch01/refresher_files.py"><code class="language-python"># pathlib, with-statements, and the if __name__ == "__main__" pattern.
+from pathlib import Path
+
+HERE = Path(__file__).parent              # the folder this script lives in
+LOG = HERE / "fall_log.csv"               # the / operator joins path parts
+
+
+def write_log(path, rows):
+    # "with" opens the file and guarantees it is closed again, even if an error happens.
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("t,z\n")
+        for t, z in rows:
+            f.write(f"{t:.2f},{z:.4f}\n")
+
+
+def main():
+    rows = [(i * 0.1, 1.0 - 0.5 * 9.81 * (i * 0.1) ** 2) for i in range(4)]
+    write_log(LOG, rows)
+    print("folder :", HERE.name)
+    print("file   :", LOG.name, "| suffix:", LOG.suffix, "| exists:", LOG.exists())
+    print(LOG.read_text(encoding="utf-8"), end="")
+    LOG.unlink()                          # delete the file again (keep the examples folder tidy)
+
+
+if __name__ == "__main__":                # True when run as a script, False when imported
+    main()</code></pre>
+
+<pre class="output">folder : ch01
+file   : fall_log.csv | suffix: .csv | exists: True
+t,z
+0.00,1.0000
+0.10,0.9509
+0.20,0.8038
+0.30,0.5585</pre>
+
+<h3><code>pathlib.Path</code></h3>
+<p>A <code>Path</code> object represents a file or folder path and works on Windows and Linux alike.
+<code>Path(__file__)</code> is the path of the running script (<code>__file__</code> is set by Python), and
+<code>.parent</code> is its folder. The <code>/</code> operator joins parts: <code>HERE / "fall_log.csv"</code>. Paths
+also have handy attributes and methods: <code>.name</code>, <code>.suffix</code>, <code>.exists()</code>,
+<code>.read_text()</code>, <code>.unlink()</code> (delete). Course examples locate their XML files this way, so they
+run correctly from any folder:</p>
+
+<pre data-label="snippet"><code class="language-python">model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "falling_box.xml"))</code></pre>
+
+<h3><code>with</code>: automatic clean-up</h3>
+<p>Some objects hold a resource that must be released: an open file, an OpenGL renderer, a viewer window.
+<code>with something as name:</code> runs the indented block and then <strong>always</strong> releases the resource,
+even if an error happens inside. Objects that support this are called <strong>context managers</strong>. You'll write
+<code>with mujoco.Renderer(model) as renderer:</code> and <code>with mujoco.viewer.launch_passive(model, data) as
+viewer:</code> in chapter 4.</p>
+
+<h3><code>if __name__ == "__main__":</code></h3>
+<p>When Python runs a file as a script, it sets the special variable <code>__name__</code> to
+<code>"__main__"</code>; when the same file is <em>imported</em> by another file, <code>__name__</code> is the module
+name instead. Putting the "do the work" code under this <code>if</code> means: run it when executed directly, but not
+when someone imports the file just to reuse its functions. It's a habit worth adopting for any script longer than a few
+lines (combined with a <code>main()</code> function, as above).</p>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p>Never name your own script after a module you import — <code>mujoco.py</code>, <code>numpy.py</code>,
+<code>random.py</code>. Python finds <em>your</em> file first, and <code>import mujoco</code> then imports your script
+instead of MuJoCo, with baffling errors like <code>module 'mujoco' has no attribute 'MjModel'</code>.</p></div>
+
+<div class="callout ros2"><div class="callout-title">Looking ahead to ROS 2</div>
+<p>ROS 2 Python nodes are classes (they inherit from <code>rclpy.node.Node</code>), use <code>main()</code> +
+<code>if __name__ == "__main__":</code>, and read parameters and files with exactly these tools. The class vocabulary
+from this lesson is what you'll need to read them in <a href="14-03-bridge-node.html">lesson 14.3</a>.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>What does this print?</p>
+<pre><code class="language-python">z = 0.123456
+print(f"[{z:.2f}] [{z:8.3f}] [{z*100:.0f}%]")</code></pre>
+<details class="solution"><summary>Show Solution</summary><p><code>[0.12] [   0.123] [12%]</code> — two decimals;
+three decimals right-aligned in a width of 8; and 12.3456 rounded to no decimals.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>In <code>data.body("ball").xpos</code>, identify the object(s),
+the method call and the attribute(s).</p>
+<details class="solution"><summary>Show Solution</summary><p><code>data</code> is an object (an <code>MjData</code>).
+<code>.body("ball")</code> is a method call that returns another object (a view of the body named "ball").
+<code>.xpos</code> is an attribute of that returned object (its world position).</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>Your script <code>examples\ch01\mujoco.py</code> fails with
+<code>AttributeError: module 'mujoco' has no attribute 'MjModel'</code>. Why?</p>
+<details class="solution"><summary>Show Solution</summary><p>The script is named <code>mujoco.py</code>, so
+<code>import mujoco</code> imports the script itself (Python searches the script's folder first). Rename it (and delete
+any <code>__pycache__</code> folder next to it).</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="6.2">
+<article class="lesson">
+
+<p>Not every pair of geoms should collide. A propeller disc is only there to look nice; it should never bump into
+anything. The upper and lower links of a robot arm overlap at their shared joint by design. A visual mesh and the
+simplified collision box drawn inside it must not push each other apart. Deciding which pairs are even
+<em>considered</em> for contact is called <strong>collision filtering</strong>. It matters for correctness, and also
+for speed: every pair you filter out is work the collision detector never has to do.</p>
+
+<p>MuJoCo has four filtering rules; a pair of geoms is only checked for contact if it passes all of them:</p>
+<ol>
+<li>geoms in the <strong>same body</strong> never collide;</li>
+<li>geoms in a <strong>parent and child body</strong> don't collide (by default);</li>
+<li>the <strong>contype/conaffinity</strong> bitmasks must match;</li>
+<li>body pairs listed in <code>&lt;exclude&gt;</code> are skipped.</li>
+</ol>
+<p>And one mechanism to <em>add</em> pairs back explicitly: <code>&lt;pair&gt;</code>.</p>
+
+<h2>contype and conaffinity</h2>
+
+<p>Every geom has two integer attributes, both 1 by default: <code>contype</code> ("what I am") and
+<code>conaffinity</code> ("what I react to"). They are <strong>bitmasks</strong>: think of each as a row of 32 switches,
+one per binary digit. Two geoms A and B are allowed to collide if</p>
+
+<p style="text-align:center"><strong>(A.contype &amp; B.conaffinity) ≠ 0 &nbsp;or&nbsp; (B.contype &amp; A.conaffinity) ≠ 0</strong></p>
+
+<p>where <code>&amp;</code> is the bitwise AND: it is non-zero if the two numbers share at least one switch that is on.
+For example 3 is binary 011 and 2 is 010; they share the "2" bit, so <code>3 &amp; 2 = 2</code>. And
+<code>2 &amp; 1 = 0</code> (010 and 001 have nothing in common). The next program evaluates the rule for a few
+combinations and compares it with what MuJoCo actually does with two overlapping spheres:</p>
+
+<pre data-file="examples/ch06/collision_bitmasks.py"><code class="language-python">"""contype/conaffinity: the rule, and MuJoCo agreeing with it."""
+import mujoco
+
+XML = """
+&lt;mujoco&gt;
+  &lt;worldbody&gt;
+    &lt;body pos="0 0 0"&gt;&lt;freejoint/&gt;&lt;geom type="sphere" size="0.1" contype="{t1}" conaffinity="{a1}"/&gt;&lt;/body&gt;
+    &lt;body pos="0.15 0 0"&gt;&lt;freejoint/&gt;&lt;geom type="sphere" size="0.1" contype="{t2}" conaffinity="{a2}"/&gt;&lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;
+"""
+
+
+def rule(t1, a1, t2, a2):
+    """Two geoms can collide if either one's contype shares a bit with the other's conaffinity."""
+    return bool((t1 &amp; a2) or (t2 &amp; a1))
+
+
+print("geom A (type,aff)  geom B (type,aff)   rule says   MuJoCo ncon")
+cases = [((1, 1), (1, 1)), ((0, 0), (1, 1)), ((1, 0), (1, 0)), ((1, 0), (0, 1)),
+         ((2, 2), (1, 1)), ((2, 2), (2, 2)), ((3, 3), (2, 2)), ((0, 1), (0, 1))]
+for (t1, a1), (t2, a2) in cases:
+    model = mujoco.MjModel.from_xml_string(XML.format(t1=t1, a1=a1, t2=t2, a2=a2))
+    data = mujoco.MjData(model)
+    mujoco.mj_forward(model, data)            # runs collision detection
+    collide = "collide" if rule(t1, a1, t2, a2) else "ignore"
+    print(f"      ({t1},{a1})              ({t2},{a2})          {collide:8s}       {data.ncon}")</code></pre>
+<pre class="output">geom A (type,aff)  geom B (type,aff)   rule says   MuJoCo ncon
+      (1,1)              (1,1)          collide        1
+      (0,0)              (1,1)          ignore         0
+      (1,0)              (1,0)          ignore         0
+      (1,0)              (0,1)          collide        1
+      (2,2)              (1,1)          ignore         0
+      (2,2)              (2,2)          collide        1
+      (3,3)              (2,2)          collide        1
+      (0,1)              (0,1)          ignore         0</pre>
+
+<p>MuJoCo agrees with the rule in every case. The rows teach the common patterns:</p>
+
+<table>
+<tr><th>Setting</th><th>Effect</th><th>Use it for</th></tr>
+<tr><td><code>contype="1" conaffinity="1"</code> (default)</td><td>collides with every other default geom</td>
+<td>ordinary objects</td></tr>
+<tr><td><code>contype="0" conaffinity="0"</code></td><td>collides with nothing</td><td>visual-only geoms: meshes,
+propellers, decorations</td></tr>
+<tr><td>(1,0) vs (1,0)</td><td>ignore each other — neither reacts to the other's type</td><td>a group of objects that
+pass through each other but still hit (0,1) or (1,1) things</td></tr>
+<tr><td>(2,2) vs (1,1)</td><td>ignore each other: no common bit</td><td>separate "collision layers"</td></tr>
+<tr><td>(3,3) vs (2,2)</td><td>collide: bit 2 is shared</td><td>a geom that belongs to two layers</td></tr>
+</table>
+
+<div class="callout tip"><div class="callout-title">Tip</div>
+<p>Use powers of two as layer numbers: 1, 2, 4, 8, … A geom in layers 1 and 4 has <code>contype="5"</code>. A geom
+that should collide with layers 2 and 4 has <code>conaffinity="6"</code>. Set these in a <code>&lt;default&gt;</code>
+class (<a href="02-11-defaults.html">lesson 2.11</a>) — Menagerie models do exactly this with their "visual" and
+"collision" classes.</p></div>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>In lesson 5.1's thruster example and in Menagerie's Skydio X2, the visual meshes and rotor discs have
+<code>contype="0" conaffinity="0"</code>; only a few simple boxes and ellipsoids actually collide. That keeps collision
+detection cheap and stops a spinning-prop disc from catching on the ground. In lesson 6.5 the landing-gear struts are
+made non-colliding for the same reason: only the feet should touch the floor.</p></div>
+
+<h2>Parent–child filtering: why robot links don't fight</h2>
+
+<p>Look at any robot arm model: the geom of one link usually overlaps the geom of the next link around their shared
+joint. If those overlaps produced contacts, the arm would push itself apart. MuJoCo therefore skips contacts between a
+body and its direct parent by default. You can turn that off with
+<code>&lt;flag filterparent="disable"/&gt;</code>, and you can exclude any other body pair with
+<code>&lt;contact&gt;&lt;exclude body1="..." body2="..."/&gt;&lt;/contact&gt;</code>:</p>
+
+<pre data-file="examples/ch06/parent_filter.py"><code class="language-python">"""Why a robot's neighbouring links don't collide: parent-child filtering and &lt;exclude&gt;."""
+import mujoco
+
+XML = """
+&lt;mujoco&gt;
+  &lt;option gravity="0 0 0"&gt;
+    &lt;flag filterparent="{filterparent}"/&gt;
+  &lt;/option&gt;
+  &lt;worldbody&gt;
+    &lt;body name="link1"&gt;
+      &lt;joint type="hinge" axis="0 1 0"/&gt;
+      &lt;geom name="g1" type="capsule" fromto="0 0 0 0.3 0 0" size="0.04"/&gt;
+      &lt;body name="link2" pos="0.3 0 0"&gt;
+        &lt;joint type="hinge" axis="0 1 0"/&gt;
+        &lt;geom name="g2" type="capsule" fromto="0 0 0 0.3 0 0" size="0.04"/&gt;
+        &lt;body name="link3" pos="0.3 0 0"&gt;
+          &lt;joint type="hinge" axis="0 1 0"/&gt;
+          &lt;geom name="g3" type="capsule" fromto="0 0 0 0.3 0 0" size="0.04"/&gt;
+        &lt;/body&gt;
+      &lt;/body&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+  {contact}
+&lt;/mujoco&gt;
+"""
+
+
+def contacts(filterparent, contact=""):
+    model = mujoco.MjModel.from_xml_string(XML.format(filterparent=filterparent, contact=contact))
+    data = mujoco.MjData(model)
+    data.qpos[:] = [0.0, 2.6, 2.6]           # fold the arm so link3 comes back over link1
+    mujoco.mj_forward(model, data)
+    names = lambda c: "-".join(mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, g) for g in c.geom)
+    return sorted(names(data.contact[i]) for i in range(data.ncon))
+
+
+print("default (filterparent on)    :", contacts("enable"))
+print("filterparent disabled        :", contacts("disable"))
+print("plus &lt;exclude body1=link1 body2=link3&gt;:",
+      contacts("enable", '&lt;contact&gt;&lt;exclude body1="link1" body2="link3"/&gt;&lt;/contact&gt;'))</code></pre>
+<pre class="output">default (filterparent on)    : ['g1-g3']
+filterparent disabled        : ['g1-g2', 'g1-g3', 'g2-g3']
+plus &lt;exclude body1=link1 body2=link3&gt;: []</pre>
+
+<p>The arm has three links folded back on themselves. With default settings, only link 1 and link 3 (grandparent and
+grandchild) collide: link 2 is the parent of link 3 and the child of link 1, so its pairs are filtered. With
+<code>filterparent</code> disabled, the overlapping neighbours suddenly produce contacts at their joints. Finally, an
+<code>&lt;exclude&gt;</code> removes the remaining pair.</p>
+
+<div class="callout note"><div class="callout-title">Note</div>
+<p>The parent–child rule does not apply to the world body. If it did, every body placed directly in
+<code>&lt;worldbody&gt;</code> would ignore the floor! And geoms within one body never collide with each other at all —
+which is why you can build a complex rigid shape out of overlapping geoms in a single body.</p></div>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p>Parent–child filtering applies to <em>direct</em> parents only. A gripper finger and the wrist two links up can
+still collide, and in a robot with self-collision enabled that can create mysterious forces when the robot is in
+certain poses. Menagerie models add <code>&lt;exclude&gt;</code> lines for such pairs; when a robot behaves strangely
+in one particular pose, print its contacts (lesson 6.5) and look for unexpected self-contacts.</p></div>
+
+<h2>Explicit pairs</h2>
+
+<p>The <code>&lt;pair&gt;</code> element works the other way round: it says "these two geoms <em>must</em> be checked",
+regardless of their bitmasks, and lets you set the contact parameters for that pair only (friction, condim,
+solref, solimp, margin). In the next program the box has contype and conaffinity 0, so it falls straight through the
+floor — until a pair is declared:</p>
+
+<pre data-file="examples/ch06/contact_pair.py"><code class="language-python">"""&lt;pair&gt;: an explicit contact between two specific geoms, with its own parameters."""
+import mujoco
+
+XML = """
+&lt;mujoco&gt;
+  &lt;worldbody&gt;
+    &lt;geom name="floor" type="plane" size="1 1 0.1"/&gt;
+    &lt;body name="box" pos="0 0 0.2"&gt;
+      &lt;freejoint/&gt;
+      &lt;!-- contype=conaffinity=0: this geom never collides through the bitmask rule --&gt;
+      &lt;geom name="box" type="box" size="0.05 0.05 0.05" contype="0" conaffinity="0"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+  {contact}
+&lt;/mujoco&gt;
+"""
+PAIR = '&lt;contact&gt;&lt;pair geom1="floor" geom2="box" friction="0.3 0.3 0.005 0.0001 0.0001"/&gt;&lt;/contact&gt;'
+
+for label, contact in [("without &lt;pair&gt;", ""), ("with &lt;pair&gt;", PAIR)]:
+    model = mujoco.MjModel.from_xml_string(XML.format(contact=contact))
+    data = mujoco.MjData(model)
+    for _ in range(500):
+        mujoco.mj_step(model, data)
+    print(f"{label:15s}: box z = {data.qpos[2]:7.3f}, ncon = {data.ncon},"
+          f" npair = {model.npair}")
+print("contact friction from the pair:", data.contact[0].friction)</code></pre>
+<pre class="output">without &lt;pair&gt; : box z =  -4.715, ncon = 0, npair = 0
+with &lt;pair&gt;    : box z =   0.050, ncon = 4, npair = 1
+contact friction from the pair: [3.e-01 3.e-01 5.e-03 1.e-04 1.e-04]</pre>
+
+<p>Without the pair, the box falls to z = −4.7 m. With it, the box rests on the floor with four corner contacts, and
+the contact uses the pair's friction of 0.3 instead of the geoms' own values. Explicit pairs are also the only way to
+create <em>anisotropic</em> friction (different coefficients in the two tangent directions).</p>
+
+<div class="callout best-practice"><div class="callout-title">Best practice</div>
+<p>For robots: give visual geoms <code>contype="0" conaffinity="0"</code>, use simple primitives (boxes, capsules,
+spheres) for collision geoms, rely on parent–child filtering for neighbouring links, and add <code>&lt;exclude&gt;</code>
+for the remaining pairs that overlap or can never meaningfully touch. Use <code>&lt;pair&gt;</code> sparingly for
+the few contacts that need special parameters (a gripper pad, a foot).</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>Geom A has <code>contype="4" conaffinity="1"</code> and
+geom B has <code>contype="1" conaffinity="2"</code>. Do they collide?</p>
+<details class="solution"><summary>Show Solution</summary><p>A.contype &amp; B.conaffinity = 4 &amp; 2 = 0, but
+B.contype &amp; A.conaffinity = 1 &amp; 1 = 1 ≠ 0. One match is enough: they collide.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>You want a "ghost" layer of objects that collide with the
+floor but pass through each other. The floor has default bitmasks (1, 1). What contype and conaffinity do the ghosts
+need?</p>
+<details class="solution"><summary>Show Solution</summary><p>For example <code>contype="2" conaffinity="1"</code>.
+Ghost–ghost: 2 &amp; 1 = 0 both ways, so no contact. Ghost–floor: floor.contype &amp; ghost.conaffinity = 1 &amp; 1 = 1,
+so they collide.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>You attach a sensor housing to a drone with a separate
+body and a fixed transform (no joint) inside the drone body. Its geom overlaps the drone's frame. Will they produce
+contacts?</p>
+<details class="solution"><summary>Show Solution</summary><p>No: the housing body is a child of the drone body, so
+parent–child filtering removes the pair (as long as <code>filterparent</code> is enabled, the default). Had you put the
+housing geom directly in the drone body, the same-body rule would have filtered it.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

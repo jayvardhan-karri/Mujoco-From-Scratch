@@ -1,0 +1,447 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="17.7">
+<article class="lesson">
+
+<p>Studio's panels, menus and buttons are all drawn with <a href="https://github.com/ocornut/imgui">Dear ImGui</a>,
+and so are yours. MuJoCo ships its own Python bindings for it, <code>mujoco.studio.dear_imgui</code>, which mirror the
+C++ API name for name and draw into the same context as Studio. In this lesson we give the minimal viewport of lesson
+17.6 a heads-up display: a status panel with a battery gauge and mission progress in the top-left corner, and the
+drone's onboard camera in the top-right corner. Then we look at the colour mistakes that make panels unreadable on
+somebody else's screen.</p>
+
+<h2>Immediate mode in three sentences</h2>
+
+<p>Dear ImGui is an <em>immediate-mode</em> GUI: there are no widget objects to create and keep. Every frame, inside
+<code>BuildGuiEvent</code>, you call functions that describe the whole interface again ("a window here, with this
+text, then a button"), and a function such as <code>imgui.Button("Gust!")</code> returns <code>True</code> in the frame
+it was clicked. Because the description is rebuilt 60 times per second, the panel always shows current values without
+any "update the label" code.</p>
+
+<p>The Python signatures come from the installed bindings (<code>help(imgui.Begin)</code> prints them):</p>
+
+<table>
+<tr><th>Call</th><th>Returns</th></tr>
+<tr><td><code>imgui.Begin(name, p_open=None, flags=0)</code> … <code>imgui.End()</code></td><td>A tuple
+<code>(expanded, open)</code>. Always call <code>End()</code>, whatever it returns.</td></tr>
+<tr><td><code>imgui.SetNextWindowPos(pos, cond=0, pivot=Vec2(0, 0))</code></td><td>Nothing; applies to the next
+<code>Begin</code>.</td></tr>
+<tr><td><code>imgui.TextUnformatted(s)</code>, <code>imgui.TextColored(Vec4, s)</code></td><td>Nothing.</td></tr>
+<tr><td><code>imgui.ProgressBar(fraction, size=Vec2(...), overlay=None)</code></td><td>Nothing.</td></tr>
+<tr><td><code>imgui.BeginTable(id, columns, flags=0)</code> … <code>imgui.EndTable()</code></td><td><code>True</code> if
+the table is visible; call <code>EndTable()</code> only then.</td></tr>
+<tr><td><code>imgui.Button(label)</code></td><td><code>True</code> when clicked.</td></tr>
+<tr><td><code>imgui.Checkbox(label, v)</code>, <code>imgui.SliderFloat(label, v, lo, hi)</code></td><td><code>(changed,
+new_value)</code>: keep the new value yourself.</td></tr>
+<tr><td><code>imgui.IsKeyPressed(imgui.Key.F, repeat=True)</code></td><td><code>True</code> in the frame the key goes
+down.</td></tr>
+</table>
+
+<div class="callout warning"><div class="callout-title">Warning</div><p>The docs' first example writes
+<code>if imgui.Begin('Simulation Time'):</code>. In these Python bindings <code>Begin</code> returns a tuple, and a
+non-empty tuple is always true. A probe plugin printed <code>Begin returned (True, False)</code>. So that
+<code>if</code> never skips anything. If you want to skip the contents of a collapsed window, unpack it:
+<code>expanded, _ = imgui.Begin(...)</code>.</p></div>
+
+<h2>Panels that stay where you put them</h2>
+
+<p>A HUD panel should not have a title bar, should not be draggable, should be as big as its contents, and should not
+write its position into Studio's settings file. That's a combination of <code>imgui.WindowFlags</code>, ORed together
+as integers:</p>
+
+<table>
+<tr><th>Flag</th><th>Effect</th></tr>
+<tr><td><code>NoDecoration</code></td><td>No title bar, no scroll bars, no resize grip, no collapse button.</td></tr>
+<tr><td><code>AlwaysAutoResize</code></td><td>The window takes the size of its contents, every frame.</td></tr>
+<tr><td><code>NoSavedSettings</code></td><td>Its position is not stored in <code>.mujoco.ini</code>.</td></tr>
+<tr><td><code>NoMove</code></td><td>The user can't drag it.</td></tr>
+<tr><td><code>NoFocusOnAppearing</code>, <code>NoNav</code></td><td>It doesn't steal keyboard focus or keyboard
+navigation.</td></tr>
+</table>
+
+<p>Its position comes from <code>SetNextWindowPos(pos, cond, pivot)</code>. The <strong>pivot</strong> says which point
+of the window sits at <code>pos</code>, as a fraction of the window's size: (0, 0) is its top-left corner, (1, 0) its
+top-right corner, (0.5, 1) the middle of its bottom edge. So anchoring to a corner of the screen needs no knowledge of
+the panel's size, which an auto-resizing window doesn't know before it is drawn:</p>
+
+<pre data-label="snippet"><code class="language-python">W = imgui.GetIO().DisplaySize.x           # window width in pixels
+imgui.SetNextWindowPos(imgui.Vec2(16, 16))                          # top-left corner
+imgui.SetNextWindowPos(imgui.Vec2(W - 16, 16), 0, imgui.Vec2(1, 0))  # top-right corner</code></pre>
+
+<h2>The HUD</h2>
+
+<p>The plugin subclasses <code>DroneView</code> from lesson 17.6, so it keeps the follow camera and the markers, and
+adds a status panel and a camera feed:</p>
+
+<pre data-file="examples/ch17/studio_panels.py"><code class="language-python"># check_site: skip   (opens a MuJoCo Studio window; run it with --seconds 10)
+"""Lesson 17.7: Dear ImGui panels on top of the minimal viewport of lesson 17.6.
+
+Top left: a status panel (battery and mission progress bars, a table of values).
+Top right: the drone's onboard camera, rendered on the simulation thread with
+mujoco.Renderer and shown as an ImGui texture. Keys: F follow camera, H hide panels.
+"""
+import argparse
+import time
+
+import mujoco
+from mujoco.studio import launch_native, messages, viewer_protocol
+from mujoco.studio.dear_imgui import dear_imgui as imgui
+
+import studio_mission as sm
+import studio_overlay as so
+from studio_minimal_viewport import DroneView
+
+WF = imgui.WindowFlags
+PANEL = (int(WF.NoDecoration) | int(WF.AlwaysAutoResize) | int(WF.NoSavedSettings)
+         | int(WF.NoMove) | int(WF.NoFocusOnAppearing) | int(WF.NoNav))
+HUD_STYLE = [(imgui.Col.WindowBg, imgui.Vec4(0.06, 0.08, 0.11, 0.80)),   # our own colours,
+             (imgui.Col.Text, imgui.Vec4(0.95, 0.96, 0.97, 1.00)),       # whatever Studio's theme
+             (imgui.Col.FrameBg, imgui.Vec4(0.22, 0.25, 0.30, 1.00)),
+             (imgui.Col.PlotHistogram, imgui.Vec4(0.15, 0.75, 0.90, 1.00))]
+MUTED = imgui.Vec4(0.65, 0.70, 0.76, 1.0)
+LOW = imgui.Vec4(0.95, 0.30, 0.25, 1.0)
+
+
+class DronePanels(DroneView):
+    """DroneView (camera, markers) plus a status panel and a camera feed."""
+
+    def __init__(self, slot, ui_scale=1.0):
+        super().__init__(slot)
+        self.show, self.s = True, ui_scale     # ui_scale: 2 on a 200 % (high-DPI) screen
+        self.texture, self.image_shown, self.image_size = 0, -1, (0, 0)
+
+    @messages.handler
+    def on_update(self, event: messages.UpdateEvent) -&gt; None:
+        super().on_update(event)                           # follow camera + 3D markers
+        if not imgui.GetIO().WantCaptureKeyboard and imgui.IsKeyPressed(imgui.Key.H, False):
+            self.show = not self.show
+        frame = self.slot.get()
+        if frame is not None and frame.image is not None and frame.image_id != self.image_shown:
+            h, w = frame.image.shape[:2]                   # upload only when the image is new
+            self.texture = self.viewer.upload_image(self.texture, frame.image.tobytes(), w, h, 3)
+            self.image_shown, self.image_size = frame.image_id, (w, h)
+
+    @messages.handler
+    def on_build_gui(self, _: messages.BuildGuiEvent) -&gt; None:
+        frame = self.slot.get()
+        if frame is None or not self.show:
+            return
+        imgui.GetStyle().FontScaleMain = self.s
+        for colour, value in HUD_STYLE:
+            imgui.PushStyleColor(int(colour), value)
+        imgui.SetNextWindowPos(imgui.Vec2(16 * self.s, 16 * self.s))   # pivot (0, 0): top-left corner
+        imgui.Begin("##status", None, PANEL)
+        imgui.TextUnformatted("Quadrotor waypoint mission")
+        imgui.PushStyleColor(int(imgui.Col.PlotHistogram), LOW if frame.battery &lt; 25 else HUD_STYLE[3][1])
+        imgui.ProgressBar(frame.battery / 100, imgui.Vec2(280 * self.s, 0), f"battery {frame.battery:.0f} %")
+        imgui.PopStyleColor()
+        n = len(frame.waypoints)
+        imgui.ProgressBar(frame.index / n, imgui.Vec2(280 * self.s, 0),
+                          f"lap {frame.lap + 1}: waypoint {frame.index} of {n}")
+        if imgui.BeginTable("##values", 2):
+            for label, value in so.status_rows(frame):
+                imgui.TableNextRow()
+                imgui.TableNextColumn()
+                imgui.TextColored(MUTED, label)
+                imgui.TableNextColumn()
+                imgui.TextUnformatted(value)
+            imgui.EndTable()
+        imgui.TextColored(MUTED, f"F follow camera ({'on' if self.follow else 'off'})   H hide")
+        imgui.End()
+        if self.texture:
+            right = imgui.GetIO().DisplaySize.x - 16 * self.s
+            imgui.SetNextWindowPos(imgui.Vec2(right, 16 * self.s), 0, imgui.Vec2(1, 0))  # pivot (1, 0): top-right
+            imgui.Begin("##camera", None, PANEL)
+            imgui.TextColored(MUTED, "onboard camera (fpv)")
+            imgui.Image(self.texture, imgui.Vec2(self.image_size[0] * self.s, self.image_size[1] * self.s))
+            imgui.End()
+        imgui.PopStyleColor(len(HUD_STYLE))
+
+
+def main(view_class=DronePanels):
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--seconds", type=float, default=0, help="close after N seconds (0: never)")
+    ap.add_argument("--ui-scale", type=float, default=1.0, help="panel size, e.g. 2 on a high-DPI screen")
+    args = ap.parse_args()
+    model, data = sm.load_quadrotor()
+    mission, trail, slot, pacer = sm.Mission(model, data), so.Trail(), so.SharedSlot(), sm.Pacer()
+    camera = mujoco.Renderer(model, height=180, width=320)    # onboard camera, sim thread
+    image, image_id, next_image = None, 0, 0.0
+    config = viewer_protocol.ViewerConfig(title="ImGui panels", width=1280, height=720,
+                                          gfx="opengl_headless")   # see lesson 17.5
+    start = time.perf_counter()
+    with launch_native.launch(config, plugins=[view_class(slot, args.ui_scale)]) as handle:
+        while handle.is_running():
+            if args.seconds and time.perf_counter() - start &gt; args.seconds:
+                break
+            mission.advance(1 / 60)
+            trail.add(data.qpos[:3])
+            if data.time &gt;= next_image:                       # 10 images per second is plenty
+                camera.update_scene(data, camera="fpv")
+                image, image_id, next_image = camera.render(), image_id + 1, data.time + 0.1
+            slot.put(so.make_frame(mission, trail, image, image_id))
+            pacer.wait(data.time)
+            model, data = handle.sync(model, data)
+    camera.close()
+    print(f"closed after {time.perf_counter() - start:.1f} s, battery {mission.battery:.0f} %")
+
+
+if __name__ == "__main__":
+    main()</code></pre>
+<pre><code class="language-powershell">.venv\Scripts\python.exe examples\ch17\studio_panels.py --seconds 12 --ui-scale 2</code></pre>
+<pre class="output">closed after 13.1 s, battery 83 %</pre>
+
+<figure><img src="../img/ch17/studio_panels.jpg" alt="Studio window with a dark status panel at the top left (battery and lap progress bars, a table of values) and the onboard camera image at the top right" width="1000">
+<figcaption>The HUD over the minimal viewport. The onboard camera looks forward and 15° down; the orange shapes at
+its top are the front propellers. The view is tilted because the drone is banking into a turn.</figcaption></figure>
+
+<ul>
+<li><strong>Text and tables.</strong> <code>TextUnformatted</code> draws a string as it is (no <code>%</code>
+formatting surprises; the docs recommend it for read-only text). The table has two columns; each row is
+<code>TableNextRow()</code> and then one <code>TableNextColumn()</code> per cell. The labels come from
+<code>so.status_rows</code>, the same function the classic viewer will use in lesson 17.9.</li>
+<li><strong>Progress bars.</strong> <code>ProgressBar(fraction, size, overlay)</code> fills
+<code>fraction</code> (0 to 1) of its width and prints the overlay text on top. A height of 0 means "normal line
+height". The battery bar turns red below 25 %: we push a different <code>PlotHistogram</code> colour for that one bar
+and pop it right after.</li>
+<li><strong>Keys.</strong> <kbd>H</kbd> hides both panels; <kbd>F</kbd> (from <code>DroneView</code>) toggles the
+follow camera, and the panel tells you whether it is on.</li>
+<li><strong>Style colours.</strong> <code>PushStyleColor(Col.X, Vec4)</code> changes one colour of the current style
+until the matching <code>PopStyleColor()</code>; pushes must be popped in the same frame (quiz question 3 shows the
+complaint otherwise). We push
+four colours around both windows and pop all four at the end. More on why below.</li>
+</ul>
+
+<h3>A live onboard-camera feed</h3>
+
+<p>Three steps, each on the right thread:</p>
+<ol>
+<li><strong>Render, on the simulation thread.</strong> <code>mujoco.Renderer</code> (lesson
+<a href="04-06-offscreen-renderer.html">4.6</a>) draws the model's <code>fpv</code> camera into a 320×180 array,
+ten times per simulated second, between physics steps. <code>render()</code> returns a new array each time, so the frame
+we hand over is never overwritten. The image travels in the <code>OverlayFrame</code> with an
+<code>image_id</code> that increases with every new picture.</li>
+<li><strong>Upload, in <code>UpdateEvent</code>.</strong>
+<code>tex = self.viewer.upload_image(tex, rgb_bytes, width, height, 3)</code> copies the pixels into a GPU texture.
+Pass 0 the first time and Studio creates a texture and returns its id; pass that id again to update the same texture.
+We upload only when <code>image_id</code> changed, ten times per second instead of sixty. The last argument is the number
+of bytes per pixel: 3 for RGB.</li>
+<li><strong>Show, in <code>BuildGuiEvent</code>.</strong> <code>imgui.Image(tex, imgui.Vec2(w, h))</code> draws it as
+a widget, scaled to the size you give.</li>
+</ol>
+
+<p>This matches the docs' advice to "separate data preparation from layout": <code>UpdateEvent</code> prepares,
+<code>BuildGuiEvent</code> only submits widgets.</p>
+
+<div class="callout tip"><div class="callout-title">Tip</div><p><strong>Tiny panels on a high-DPI screen?</strong> On
+my Windows laptop (display scaling 200 %) creating a <code>mujoco.Renderer</code> before Studio's window made the
+whole process "DPI aware" (it initialises GLFW). Studio's window then opened at twice the pixel size, while ImGui kept
+its 16-pixel font, so the panels looked half as big as in lesson 17.6. A probe showed
+<code>DisplaySize 640.0 360.0</code> without a Renderer and <code>1280.0 720.0</code> with one, for the same
+<code>ViewerConfig(width=640, height=360)</code>. Hence <code>--ui-scale</code>: it sets
+<code>imgui.GetStyle().FontScaleMain</code> and multiplies our sizes and offsets.</p></div>
+
+<h2>Common mistakes: colours</h2>
+
+<p>Your panels are drawn with whatever ImGui style is active, and you don't control which one that is:</p>
+<ul>
+<li>With <code>studio_app.App()</code>, Studio applies the theme saved in <code>~/.mujoco.ini</code>
+(<code>[Studio][UX] theme=</code>). A fresh install starts <strong>light</strong>; the user can switch it at the
+bottom of the View menu.</li>
+<li>Without <code>App</code> (our minimal viewport) you get Dear ImGui's default <strong>dark</strong> style.</li>
+<li>In the browser the controlling user can pick a theme (light, dark or classic) on the page; the web viewer then
+calls <code>ux.setup_theme</code> for the whole UI, your panels included.</li>
+</ul>
+
+<p>So a panel that looks perfect on your screen can be unreadable on someone else's. (A note on a claim you may meet:
+"Studio follows the operating system's light/dark setting". On this machine it didn't: with Windows in dark mode, a
+fresh <code>App</code> came up light. It is the saved setting that counts.) <code>studio_theme_check.py</code> draws
+the same little panel four ways, in a forced light or dark theme:</p>
+
+<pre data-file="examples/ch17/studio_theme_check.py"><code class="language-python"># check_site: skip   (opens a MuJoCo Studio window; run it with --seconds 10)
+"""Lesson 17.7: the two colour mistakes, side by side, in Studio's light or dark theme.
+
+    .venv\\Scripts\\python.exe examples\\ch17\\studio_theme_check.py --theme light
+    .venv\\Scripts\\python.exe examples\\ch17\\studio_theme_check.py --theme dark
+"""
+import argparse
+import time
+
+from mujoco.studio import launch_native, messages, plugin, ux, viewer_protocol
+from mujoco.studio.dear_imgui import dear_imgui as imgui
+
+import studio_mission as sm
+
+WF = imgui.WindowFlags
+PANEL = int(WF.NoDecoration) | int(WF.AlwaysAutoResize) | int(WF.NoSavedSettings) | int(WF.NoMove)
+LIGHT_GREY = imgui.Vec4(0.85, 0.87, 0.90, 1.0)       # looks great... on a dark panel
+DARK_BG = imgui.Vec4(0.06, 0.08, 0.11, 0.85)
+WHITE = imgui.Vec4(0.95, 0.96, 0.97, 1.0)
+DARK_FRAME = imgui.Vec4(0.22, 0.25, 0.30, 1.0)
+CYAN = imgui.Vec4(0.15, 0.75, 0.90, 1.0)
+
+
+class ThemeCheck(plugin.ViewerPlugin):
+    def __init__(self, theme, scale):
+        self.theme, self.s = theme, scale
+
+    def panel(self, x, title):
+        imgui.SetNextWindowPos(imgui.Vec2(x * self.s, 16 * self.s))
+        imgui.Begin(f"##{title}", None, PANEL)
+        imgui.TextUnformatted(title)
+        imgui.Separator()
+        imgui.TextColored(LIGHT_GREY, "battery   87 %")
+        imgui.TextColored(LIGHT_GREY, "altitude  2.12 m")
+        imgui.ProgressBar(0.87, imgui.Vec2(190 * self.s, 0))
+        imgui.End()
+
+    @messages.handler
+    def on_build_gui(self, _: messages.BuildGuiEvent) -&gt; None:
+        ux.setup_theme(self.theme)                  # what Studio's theme menu does
+        imgui.GetStyle().FontScaleMain = self.s
+        self.panel(16, "1: hard-coded text colour")
+        imgui.PushStyleColor(int(imgui.Col.WindowBg), DARK_BG)
+        imgui.PushStyleColor(int(imgui.Col.Text), WHITE)
+        self.panel(248, "2: own WindowBg + Text")
+        imgui.PushStyleColor(int(imgui.Col.FrameBg), DARK_FRAME)
+        imgui.PushStyleColor(int(imgui.Col.PlotHistogram), CYAN)
+        self.panel(480, "3: + FrameBg + PlotHistogram")
+        imgui.SetNextWindowBgAlpha(0.15)            # replaces the 0.85 alpha of DARK_BG
+        self.panel(712, "4: + SetNextWindowBgAlpha")
+        imgui.PopStyleColor(4)
+
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--theme", choices=["light", "dark"], default="light")
+ap.add_argument("--seconds", type=float, default=0, help="close after N seconds (0: never)")
+ap.add_argument("--ui-scale", type=float, default=1.0)
+args = ap.parse_args()
+theme = ux.GuiTheme.LIGHT if args.theme == "light" else ux.GuiTheme.DARK
+model, data = sm.load_quadrotor()
+config = viewer_protocol.ViewerConfig(title=f"Theme check ({args.theme})", width=950, height=150,
+                                      gfx="opengl_headless")
+start = time.perf_counter()
+with launch_native.launch(config, plugins=[ThemeCheck(theme, args.ui_scale)]) as handle:
+    while handle.is_running() and not (args.seconds and time.perf_counter() - start &gt; args.seconds):
+        model, data = handle.sync(model, data)      # a still scene: no stepping
+        time.sleep(1 / 60)</code></pre>
+
+<figure><img src="../img/ch17/studio_theme_check.png" alt="Four small panels in a light theme (top row) and a dark theme (bottom row)" width="950">
+<figcaption>Top: <code>--theme light</code>; bottom: <code>--theme dark</code>. Panel 1 uses a hard-coded light grey
+text colour. Panel 2 pushes its own window background and text colour. Panel 3 also pushes the progress bar's
+colours. Panel 4 adds <code>SetNextWindowBgAlpha(0.15)</code>.</figcaption></figure>
+
+<div class="callout warning"><div class="callout-title">Common mistakes (all four visible in the picture)</div>
+<ol>
+<li><strong>Hard-coded text colours.</strong> Light grey text is perfect on the dark theme and almost invisible on the
+light one (panel 1, top). If your panel uses its own text colours, it must also push its own
+<code>Col.WindowBg</code> (and <code>Col.Text</code>) around the window and pop them after
+<code>End()</code>. Panel 2 is readable in both themes.</li>
+<li><strong>Half a colour scheme.</strong> Panel 2 pushes a white <code>Text</code> colour, but its progress bar is
+still drawn on the theme's <code>FrameBg</code>, so on the light theme the bar's "87%" is white on white. Push
+everything your text sits on: <code>FrameBg</code> for progress bars, sliders and input fields, and
+<code>PlotHistogram</code> for the bar's fill (panel 3). <code>studio_panels.py</code> pushes these four.</li>
+<li><strong><code>SetNextWindowBgAlpha</code> wins.</strong> It replaces the alpha of whatever
+<code>WindowBg</code> you pushed: panel 4 asked for a background 85 % opaque, and is nearly transparent. Use one or the
+other.</li>
+<li><strong>A heavy viewer thread.</strong> Not a colour problem, but the other one people hit when panels grow: no
+rendering, file or network work in <code>UpdateEvent</code>/<code>BuildGuiEvent</code> (lesson 17.6 measured the
+cost).</li>
+</ol></div>
+
+<p>The docs suggest the opposite strategy as well: don't fix colours at all, and take the theme's own with
+<code>imgui.GetStyleColorVec4(imgui.Col.Text)</code>, so your widgets follow the theme like Studio's do. That's
+the better choice for panels that dock into the full Studio UI. A HUD floating over a 3D scene is the case for a fixed
+style: it must stay readable over a bright sky and a dark floor alike.</p>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div><p>A real ground-control station shows exactly
+these things: battery, distance to the next waypoint, the FPV feed. Keep it that small. Every number you add to a HUD
+is one more thing to read while the drone is moving; put the rest in a log or a plot.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>Where does a window end up with
+<code>imgui.SetNextWindowPos(imgui.Vec2(W / 2, H), 0, imgui.Vec2(0.5, 1))</code>, where <code>W</code>, <code>H</code>
+are the display size?</p>
+<details class="solution"><summary>Show Solution</summary><p>Centred at the bottom edge of the screen: the pivot
+(0.5, 1) is the middle of the window's bottom edge, and it is placed at the middle of the screen's bottom
+edge.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>A student renders the onboard camera with
+<code>mujoco.Renderer</code> inside <code>on_update</code>, using <code>self.viewer.data</code>. It works, but the
+window only reaches 25 frames per second. What would you change?</p>
+<details class="solution"><summary>Show Solution</summary><p>Move the rendering to the simulation thread (it already
+owns an up-to-date <code>MjData</code>), at the rate the feed really needs (10 Hz), and hand the image over in the
+frame snapshot. In <code>UpdateEvent</code>, only call <code>upload_image</code>, and only when a new image arrived.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>Your HUD pushes <code>WindowBg</code>, <code>Text</code>,
+<code>FrameBg</code> and <code>PlotHistogram</code> but pops only three. What happens?</p>
+<details class="solution"><summary>Show Solution</summary><p>One colour stays pushed after your plugin is done, so it
+can leak into whatever is drawn next, and Dear ImGui's error checks complain in the terminal, every frame. A probe
+plugin that pushed two colours and popped one printed:</p>
+<pre class="output">[00001] [imgui-error] (current settings: Assert=1, Log=1, Tooltip=1)
+[00001] [imgui-error] In window 'Debug##Default': Missing PopStyleColor()
+[00002] [imgui-error] In window 'Debug##Default': Missing PopStyleColor()
+...</pre>
+<p>Pop exactly as many as you pushed, e.g. with <code>imgui.PopStyleColor(len(HUD_STYLE))</code>.</p></details></div>
+
+<div class="question"><p><strong>Question #4 (exercise)</strong></p><p>Add a third panel, anchored bottom-centre, that
+shows the distance to the current waypoint as a progress bar (full when the drone arrives) and the viewer's frame
+rate (<code>imgui.GetIO().Framerate</code>). Subclass <code>DronePanels</code>.</p>
+<details class="solution"><summary>Show Solution</summary>
+<pre data-file="examples/ch17/studio_ex_bottom_panel.py"><code class="language-python"># check_site: skip   (opens a MuJoCo Studio window; run it with --seconds 10)
+"""Lesson 17.7 exercise: a third panel, anchored bottom-centre, with the distance to the
+current waypoint (as a progress bar) and the viewer's frame rate."""
+import numpy as np
+from mujoco.studio import messages
+from mujoco.studio.dear_imgui import dear_imgui as imgui
+
+import studio_panels as sp
+
+
+class PanelsWithLeg(sp.DronePanels):
+    leg_start = None                                   # where the current leg began
+
+    @messages.handler
+    def on_build_gui(self, event: messages.BuildGuiEvent) -&gt; None:
+        super().on_build_gui(event)                    # status panel + camera feed
+        f = self.slot.get()
+        if f is None or not self.show:
+            return
+        if self.leg_start is None or self.leg_start[0] != f.index:
+            self.leg_start = (f.index, f.pos.copy())   # a new waypoint: a new leg
+        target = f.waypoints[f.index]
+        left = np.linalg.norm(target - f.pos)
+        total = max(np.linalg.norm(target - self.leg_start[1]), left, 1e-6)
+        io = imgui.GetIO()
+        for colour, value in sp.HUD_STYLE:
+            imgui.PushStyleColor(int(colour), value)
+        imgui.SetNextWindowPos(imgui.Vec2(io.DisplaySize.x / 2, io.DisplaySize.y - 16 * self.s),
+                               0, imgui.Vec2(0.5, 1.0))   # pivot (0.5, 1): bottom-centre
+        imgui.Begin("##leg", None, sp.PANEL)
+        imgui.ProgressBar(1 - left / total, imgui.Vec2(360 * self.s, 0), f"{left:.1f} m to waypoint {f.index}")
+        imgui.TextColored(sp.MUTED, f"viewer {io.Framerate:.0f} frames/s")
+        imgui.End()
+        imgui.PopStyleColor(len(sp.HUD_STYLE))
+
+
+if __name__ == "__main__":
+    sp.main(PanelsWithLeg)</code></pre>
+<p>The new panel appears at the bottom centre, with a bar labelled for example "0.4 m to waypoint 0" and a line such
+as "viewer 34 frames/s". 34, not 60, because this window was 2560 × 1440 physical pixels (see the high-DPI tip) and
+<code>opengl_headless</code> copies every frame through memory. The leg's start is remembered when the waypoint index
+changes, so the bar starts empty after each waypoint. The plugin keeps that state itself; the
+simulation doesn't need to know about it.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

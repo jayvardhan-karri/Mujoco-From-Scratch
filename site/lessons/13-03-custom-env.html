@@ -1,0 +1,483 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="13.3">
+<article class="lesson">
+
+<p>The built-in environments are benchmarks. For your own robot you write your own environment — and in practice,
+designing the environment is most of the work of applying RL to robotics. In this lesson you will build a complete
+Gymnasium environment in which the <strong>Skydio X2</strong> from <a href="11-06-menagerie-drones.html">lesson 11.6</a>
+must fly to a point 1 m above the floor and hover there. In the next lesson you will train a policy on it.</p>
+
+<p>We write it as a plain <code>gymnasium.Env</code> so that every MuJoCo call is in plain sight. At the end you will
+see the shorter alternative, Gymnasium's <code>MujocoEnv</code> base class.</p>
+
+<h2>A two-minute primer on classes</h2>
+
+<p>A Gymnasium environment is a Python <strong>class</strong>. If classes are new to you, this is all you need:</p>
+<ul>
+<li><code>class DroneHoverEnv(gym.Env):</code> defines a new type of object that <em>inherits</em> from
+<code>gym.Env</code> — it gets everything <code>gym.Env</code> has, and adds or replaces methods.</li>
+<li>A <strong>method</strong> is a function defined inside the class. Its first parameter, <code>self</code>, is the
+object itself, so <code>self.model</code> means "this environment's model".</li>
+<li><code>__init__</code> runs once when you create the object: <code>env = DroneHoverEnv()</code>. It stores everything
+the other methods need on <code>self</code>.</li>
+<li><code>super().reset(seed=seed)</code> calls the <em>parent class's</em> version of <code>reset</code> — here, the part
+of <code>gym.Env</code> that seeds the random generator <code>self.np_random</code>.</li>
+</ul>
+
+<h2>The design</h2>
+
+<p>Lesson 13.1 listed the decisions every environment makes. Here they are for drone hover:</p>
+
+<table>
+<tr><th>Decision</th><th>Choice</th><th>Why</th></tr>
+<tr><td>Model</td><td>Menagerie <code>skydio_x2/scene.xml</code> + a red target sphere added with <code>MjSpec</code></td><td>A real drone model; the marker only helps us watch</td></tr>
+<tr><td>Decision rate</td><td>50 Hz: <code>frame_skip = 2</code> × the model's 0.01 s timestep</td><td>Fast enough for attitude control, few decisions per second</td></tr>
+<tr><td>Observation (18)</td><td>position error to target (3), linear velocity (3), rotation matrix (9), body angular velocity from the gyro (3)</td><td>Everything needed to act; relative position; continuous orientation</td></tr>
+<tr><td>Action (4)</td><td>normalized motor commands in [−1, 1], mapped onto the 0–13 N <code>ctrlrange</code></td><td>Standard for RL algorithms</td></tr>
+<tr><td>Reward</td><td>1 − distance − tilt − spin − speed − effort</td><td>Dense signal, mostly about distance</td></tr>
+<tr><td>Termination</td><td>below 0.1 m (crash), upside down (flip), more than 2 m from target (out of bounds); −10 penalty</td><td>States the task can't recover from</td></tr>
+<tr><td>Truncation</td><td>500 steps = 10 s</td><td>Long enough to show stable hover</td></tr>
+<tr><td>Reset</td><td>random start within ±0.5 m of the target, random tilt and yaw up to ±0.3 rad, small random velocity, mass ±10 %</td><td>Generalization and robustness</td></tr>
+</table>
+
+<h2>The environment</h2>
+
+<pre data-file="examples/ch13/drone_hover_env.py"><code class="language-python">"""Lesson 13.3: a Gymnasium environment for hovering the Skydio X2 (MuJoCo Menagerie).
+
+Task: fly to a target point 1 m above the floor and stay there, upright and calm.
+Written as a plain gymnasium.Env so that every MuJoCo call is visible.
+Run this file directly to check the environment and roll out a random policy.
+"""
+from pathlib import Path
+
+import gymnasium as gym
+import mujoco
+import numpy as np
+from gymnasium import spaces
+
+MENAGERIE = Path(__file__).resolve().parents[2] / "third_party" / "mujoco_menagerie"
+X2_SCENE = MENAGERIE / "skydio_x2" / "scene.xml"
+
+
+class DroneHoverEnv(gym.Env):
+    metadata = {"render_modes": ["rgb_array"], "render_fps": 50}
+
+    def __init__(self, render_mode=None, frame_skip=2, max_steps=500,
+                 action_mode="absolute", randomize=True, width=320, height=240):
+        # --- model: the Menagerie X2 scene plus a red sphere marking the target ---
+        self.target = np.array([0.0, 0.0, 1.0])
+        spec = mujoco.MjSpec.from_file(str(X2_SCENE))
+        spec.worldbody.add_site(name="target", pos=self.target, size=[0.05, 0, 0],
+                                rgba=[1, 0, 0, 0.5])
+        self.model = spec.compile()
+        self.data = mujoco.MjData(self.model)
+
+        self.frame_skip = frame_skip                  # mj_steps per env step
+        self.dt = frame_skip * self.model.opt.timestep  # 2 x 0.01 s = 0.02 s -&gt; 50 Hz control
+        self.max_steps = max_steps                    # 500 steps = 10 s, then truncate
+        self.action_mode = action_mode                # "absolute" or "residual" (see 13.4)
+        self.randomize = randomize
+        self.render_mode = render_mode
+        self._renderer, self._size = None, (height, width)
+
+        self.body_id = self.model.body("x2").id
+        self.nominal_mass = self.model.body_mass[self.body_id]
+        self.nominal_inertia = self.model.body_inertia[self.body_id].copy()
+        self.ctrl_lo, self.ctrl_hi = self.model.actuator_ctrlrange.T   # 0 .. 13 N each
+        self.hover_thrust = self.model.key("hover").ctrl.copy()          # ~3.25 N each
+
+        # 4 normalized motor commands in [-1, 1]
+        self.action_space = spaces.Box(-1.0, 1.0, shape=(4,), dtype=np.float32)
+        # 3 pos error + 3 lin vel + 9 rotation matrix + 3 body angular velocity = 18
+        self.observation_space = spaces.Box(-np.inf, np.inf, shape=(18,), dtype=np.float64)
+
+    # ---------------------------------------------------------------- helpers
+    def _action_to_ctrl(self, action):
+        a = np.clip(action, -1.0, 1.0)
+        if self.action_mode == "residual":            # a = 0 means "hover thrust"
+            ctrl = self.hover_thrust * (1.0 + 0.8 * a)
+        else:                                          # a = -1 -&gt; 0 N, a = +1 -&gt; 13 N
+            ctrl = self.ctrl_lo + 0.5 * (a + 1.0) * (self.ctrl_hi - self.ctrl_lo)
+        return np.clip(ctrl, self.ctrl_lo, self.ctrl_hi)
+
+    def _get_obs(self):
+        pos_err = self.target - self.data.qpos[0:3]
+        lin_vel = self.data.qvel[0:3]                       # world frame
+        rot = self.data.xmat[self.body_id]                  # 3x3 body-&gt;world, flattened (9,)
+        ang_vel = self.data.sensor("body_gyro").data        # body frame, rad/s
+        return np.concatenate([pos_err, lin_vel, rot, ang_vel])
+
+    # ---------------------------------------------------------------- gym API
+    def reset(self, *, seed=None, options=None):
+        super().reset(seed=seed)                      # seeds self.np_random
+        mujoco.mj_resetData(self.model, self.data)
+        rng = self.np_random
+        if self.randomize:                            # domain randomization
+            scale = rng.uniform(0.9, 1.1)             # +-10 % mass (and inertia)
+            self.model.body_mass[self.body_id] = scale * self.nominal_mass
+            self.model.body_inertia[self.body_id] = scale * self.nominal_inertia
+        start = self.target + rng.uniform([-0.5, -0.5, -0.5], [0.5, 0.5, 0.5])
+        rpy = rng.uniform(-0.3, 0.3, size=3)          # roll/pitch/yaw in rad
+        quat = np.zeros(4)
+        mujoco.mju_euler2Quat(quat, rpy, "xyz")
+        self.data.qpos[0:3], self.data.qpos[3:7] = start, quat
+        self.data.qvel[:] = rng.uniform(-0.2, 0.2, size=6)
+        mujoco.mj_forward(self.model, self.data)
+        self.steps = 0
+        return self._get_obs(), {}
+
+    def step(self, action):
+        self.data.ctrl[:] = self._action_to_ctrl(action)
+        for _ in range(self.frame_skip):
+            mujoco.mj_step(self.model, self.data)
+        self.steps += 1
+
+        obs = self._get_obs()
+        dist = np.linalg.norm(obs[0:3])
+        up_z = obs[3 + 3 + 8]                          # R[2,2]: body z-axis . world z-axis
+        reward = (1.0                                  # alive bonus
+                  - 1.0 * dist                         # get to the target
+                  - 0.3 * (1.0 - up_z)                 # stay upright
+                  - 0.05 * np.linalg.norm(obs[15:18])  # don't spin
+                  - 0.05 * np.linalg.norm(obs[3:6])    # don't rush around
+                  - 0.01 * float(np.sum(np.square(action))))  # effort
+        crashed = self.data.qpos[2] &lt; 0.1
+        flipped = up_z &lt; 0.0
+        out_of_bounds = dist &gt; 2.0
+        terminated = bool(crashed or flipped or out_of_bounds)
+        if terminated:
+            reward -= 10.0                             # make failure clearly bad
+        truncated = self.steps &gt;= self.max_steps
+        info = {"dist": dist, "crashed": crashed, "flipped": flipped, "out": out_of_bounds}
+        return obs, float(reward), terminated, truncated, info
+
+    def render(self):
+        if self.render_mode != "rgb_array":
+            return None
+        if self._renderer is None:
+            self._renderer = mujoco.Renderer(self.model, *self._size)
+            self._camera = mujoco.MjvCamera()             # a free camera looking at the target
+            self._camera.lookat[:] = self.target
+            self._camera.distance, self._camera.azimuth, self._camera.elevation = 2.6, 135, -20
+        self._renderer.update_scene(self.data, camera=self._camera)
+        return self._renderer.render()
+
+    def close(self):
+        if self._renderer is not None:
+            self._renderer.close()
+            self._renderer = None
+
+
+if __name__ == "__main__":
+    from gymnasium.utils.env_checker import check_env
+
+    env = DroneHoverEnv(render_mode="rgb_array")
+    check_env(env)                                     # raises if the API is violated
+    print("check_env passed")
+    print("observation space:", env.observation_space)
+    print("action space     :", env.action_space)
+
+    obs, info = env.reset(seed=0)
+    total, steps = 0.0, 0
+    while True:
+        obs, reward, terminated, truncated, info = env.step(env.action_space.sample())
+        total, steps = total + reward, steps + 1
+        if terminated or truncated:
+            break
+    why = [k for k in ("crashed", "flipped", "out") if info[k]] or ["time limit"]
+    print(f"random policy: {steps} steps, return {total:.1f}, ended by {why}")
+    print("frame shape:", env.render().shape)
+    env.close()</code></pre>
+<pre class="output">...\gymnasium\utils\env_checker.py:372: UserWarning: WARN: A Box observation space minimum value is -infinity. This is probably too low.
+...\gymnasium\utils\env_checker.py:376: UserWarning: WARN: A Box observation space maximum value is infinity. This is probably too high.
+...\gymnasium\utils\env_checker.py:496: UserWarning: WARN: Not able to test alternative render modes due to the environment not having a spec. Try instantiating the environment through `gymnasium.make`
+check_env passed
+observation space: Box(-inf, inf, (18,), float64)
+action space     : Box(-1.0, 1.0, (4,), float32)
+random policy: 37 steps, return -19.1, ended by ['out']
+frame shape: (240, 320, 3)</pre>
+
+<p>It's the longest program in the course so far, so let's go through it method by method.</p>
+
+<h3><code>__init__</code>: model, spaces and constants</h3>
+
+<ul>
+<li>The model is loaded with <code>MjSpec.from_file</code>, a site is added at the target, and the spec is compiled
+(<a href="07-03-edit-recompile.html">lesson 7.3</a>). A site has no mass and no collisions, so the marker doesn't change
+the physics.</li>
+<li><code>self.dt</code> is the time per environment step: 2 × 0.01 s. The X2 model uses a 10 ms timestep, which is
+coarse but fine for a drone with no stiff contacts.</li>
+<li>The nominal mass and inertia of the <code>x2</code> body are saved, because <code>reset</code> will scale them.</li>
+<li><code>hover_thrust</code> comes from the model's <code>hover</code> keyframe: 3.2496 N per motor, which is
+1.325 kg × 9.81 m/s² / 4. A model that ships with a hover keyframe is a gift; otherwise compute it from
+<code>model.body_subtreemass</code>.</li>
+<li><code>action_space</code> and <code>observation_space</code> are <code>Box</code> spaces. Every Gymnasium env must
+define both; RL libraries read them to size the neural network.</li>
+</ul>
+
+<h3><code>_action_to_ctrl</code>: from [−1, 1] to newtons</h3>
+
+<p>In <code>"absolute"</code> mode the mapping is linear: −1 → 0 N, +1 → 13 N. Notice where hover is:
+2 × 3.25 / 13 − 1 = <strong>−0.5</strong>. An untrained policy outputs actions around 0, which means 6.5 N per motor:
+twice the hover thrust. It will start every episode by shooting upwards. The <code>"residual"</code> mode instead
+defines the action <em>relative to hover</em>: <code>ctrl = hover × (1 + 0.8 a)</code>, so <code>a = 0</code> is exactly
+hover and the range is 0.65–5.85 N per motor. Which one learns better is the experiment of the next lesson.</p>
+
+<h3><code>_get_obs</code>: what the policy sees</h3>
+
+<p>Four pieces, concatenated into one 18-number vector: the vector from the drone to the target (in world
+coordinates), the linear velocity <code>qvel[0:3]</code>, the body's rotation matrix <code>data.xmat</code> (9 numbers,
+no discontinuities, see <a href="01-06-rotations.html">lesson 1.6</a>), and the angular velocity measured by the model's
+<code>body_gyro</code> sensor (<a href="11-07-drone-sensors.html">lesson 11.7</a>), which is in the body frame — exactly
+what a real IMU reports.</p>
+
+<p>The element <code>obs[14]</code> is the bottom-right entry of the rotation matrix, R<sub>22</sub>: the z-component of
+the drone's up-axis in world coordinates, i.e. the cosine of its tilt. It is 1 when level, 0 on its side and negative
+upside down, which makes it a convenient "uprightness" measure for the reward and the flip check.</p>
+
+<h3><code>reset</code>: a new random episode</h3>
+
+<p>Order matters here: <code>super().reset(seed=seed)</code> (seed the generator), <code>mj_resetData</code> (clean
+state), randomize the model and the state, <strong><code>mj_forward</code></strong>, then return the first observation and
+an empty <code>info</code> dictionary. All randomness comes from <code>self.np_random</code>, so
+<code>env.reset(seed=3)</code> always produces the same episode start. Orientation is randomized with
+<code>mju_euler2Quat</code>, as in <a href="11-04-attitude-mixer.html">lesson 11.4</a>.</p>
+
+<div class="callout warning"><div class="callout-title">Warning</div><p>Forget the <code>mj_forward</code> after writing
+<code>qpos</code> in <code>reset</code>, and the first observation is built from stale data: <code>data.xmat</code> and
+the gyro reading still belong to the <em>previous</em> episode's final state
+(<a href="03-06-forward-reset.html">lesson 3.6</a>). Nothing crashes; the policy just gets a wrong first observation every
+episode — a bug that can quietly cost you a lot of training performance.</p></div>
+
+<p>Changing <code>model.body_mass</code> at reset is <strong>domain randomization</strong>: every episode the drone is a
+little heavier or lighter, so the policy can't rely on one exact mass and must use feedback. Real drones change mass
+with batteries and payloads. Each environment instance owns its <code>MjModel</code>, so editing it in place is safe.
+Other common things to randomize for a drone: motor strength (scale <code>actuator_gear</code>), sensor noise, a
+constant wind (<code>model.opt.wind</code>, <a href="11-08-wind-drag.html">lesson 11.8</a>), and random pushes through
+<code>xfrc_applied</code>.</p>
+
+<h3><code>step</code>: physics, reward, termination</h3>
+
+<ol>
+<li>Write the action to <code>data.ctrl</code> and call <code>mj_step</code> twice.</li>
+<li>Build the observation and compute the reward. The terms, for a drone near the target, are roughly: alive bonus 1,
+minus the distance in metres, minus 0.3 × (1 − cos tilt), and small penalties on angular speed, linear speed and action
+size. A perfect hover earns a little under 1 per step, so the best possible return over 500 steps is a bit below
+500. Far away (2 m) the reward is negative.</li>
+<li>Check the three failure conditions; any of them <em>terminates</em> the episode with an extra −10.</li>
+<li>Truncate after <code>max_steps</code>. We count steps ourselves rather than relying on a <code>TimeLimit</code>
+wrapper, so the environment behaves the same however it is created.</li>
+<li>Return <code>obs, reward, terminated, truncated, info</code>. Note the <code>float()</code> and <code>bool()</code>:
+the checker insists on plain Python types for the reward and the flags.</li>
+</ol>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div><p>The reward is a <em>specification</em>,
+and the policy will satisfy it literally. Our alive bonus (+1 per step) only works because staying alive near the target
+is the best way to collect it. Make the distance penalty too weak and a policy may learn to drift around safely far
+from the target; make the termination penalty too large and it may prefer to end episodes as late as possible rather than
+to hover precisely. You will tune rewards a lot in RL — always by watching what the policy actually
+does.</p></div>
+
+<h3><code>render</code> and <code>close</code></h3>
+
+<p>With <code>render_mode="rgb_array"</code>, <code>render()</code> returns an image from a <code>mujoco.Renderer</code>
+created on first use (rendering is never needed during training, so we don't pay for it unless asked). The free camera
+looks at the target from 2.6 m away. <code>close()</code> releases the renderer.</p>
+
+<figure><img src="../img/ch13/drone_env_resets.png" alt="Four views of the X2 drone at different random start positions and tilts, with a small red sphere marking the hover target" width="640">
+<figcaption>Four random episode starts (seeds 0–3). The red sphere is the target. Made by <code>drone_env_snapshots.py</code> below.</figcaption></figure>
+
+<pre data-file="examples/ch13/drone_env_snapshots.py"><code class="language-python">"""Lesson 13.3: four random initial states of the hover env (domain randomization in action)."""
+from pathlib import Path
+
+import imageio.v2 as imageio
+import numpy as np
+
+from drone_hover_env import DroneHoverEnv
+
+OUT = Path(__file__).resolve().parents[2] / "site" / "img" / "ch13"
+env = DroneHoverEnv(render_mode="rgb_array", width=320, height=240)
+tiles = []
+for seed in range(4):
+    obs, _ = env.reset(seed=seed)
+    mass = env.model.body_mass[env.body_id]
+    print(f"seed {seed}: start {np.round(env.data.qpos[:3], 2)}, "
+          f"distance {np.linalg.norm(obs[:3]):.2f} m, mass {mass:.3f} kg")
+    tiles.append(env.render())
+env.close()
+imageio.imwrite(OUT / "drone_env_resets.png", np.vstack([np.hstack(tiles[:2]), np.hstack(tiles[2:])]))
+print("saved drone_env_resets.png")</code></pre>
+<pre class="output">seed 0: start [-0.23 -0.46  0.52], distance 0.71 m, mass 1.361 kg
+seed 1: start [ 0.45 -0.36  1.45], distance 0.73 m, mass 1.328 kg
+seed 2: start [-0.2   0.31  0.59], distance 0.55 m, mass 1.262 kg
+seed 3: start [-0.26  0.3   1.08], distance 0.41 m, mass 1.215 kg
+saved drone_env_resets.png</pre>
+
+<p>Note the <code>from drone_hover_env import DroneHoverEnv</code>: Python finds the module because both files are in the
+same folder (<code>examples/ch13/</code>), and the code under <code>if __name__ == "__main__":</code> in the environment
+file does <em>not</em> run on import — it only runs when you execute that file directly.</p>
+
+<h2>Checking the environment</h2>
+
+<p><code>gymnasium.utils.env_checker.check_env</code> resets and steps your environment and verifies that everything
+follows the API: observations are inside the observation space and have the right dtype, <code>reset</code> respects
+seeds, <code>step</code> returns five values of the right types, rendering works. It raises an error if not. The three
+warnings it printed are fine:</p>
+<ul>
+<li>The infinite observation bounds: our observations really are unbounded (velocity can be anything). Gymnasium's own
+MuJoCo envs do the same. We normalize observations during training instead (next lesson).</li>
+<li>"Not having a spec": the checker could only test other render modes for a <em>registered</em> environment. You can
+register yours so it can be created with <code>gym.make</code>, like the built-in ones:</li>
+</ul>
+
+<pre data-label="snippet"><code class="language-python">import gymnasium as gym
+from drone_hover_env import DroneHoverEnv
+
+gym.register(id="DroneHover-v0", entry_point=DroneHoverEnv)
+env = gym.make("DroneHover-v0", action_mode="residual")   # kwargs go to __init__</code></pre>
+
+<p>Stable-Baselines3 has its own checker too, <code>stable_baselines3.common.env_checker.check_env</code>, which adds
+SB3-specific advice (such as using a symmetric, normalized action space).</p>
+
+<div class="callout best-practice"><div class="callout-title">Best practice</div><p>Before training, always (1) run the
+checker, (2) run a random policy to see episode lengths and returns, (3) run a <em>scripted</em> sensible policy — for
+a drone, constant hover thrust — and check that the reward is higher for it, and (4) render a few frames. Each of these
+takes seconds; a broken environment can waste a whole night of training.</p></div>
+
+<h2>The alternative: <code>MujocoEnv</code></h2>
+
+<p>Gymnasium's built-in environments all inherit from <code>gymnasium.envs.mujoco.MujocoEnv</code>, and you can too.
+It loads the XML from a path, creates <code>self.model</code> and <code>self.data</code>, provides
+<code>do_simulation(ctrl, n_frames)</code>, a <code>reset</code> that calls <code>mj_resetData</code> and then your
+<code>reset_model()</code>, and rendering in all modes. Its constructor is
+<code>MujocoEnv(model_path, frame_skip, observation_space, render_mode=None, width=480, height=480, camera_id=None,
+camera_name=None, default_camera_config=None, max_geom=1000, visual_options=None)</code>. Here is a simplified hover
+env on top of it:</p>
+
+<pre data-file="examples/ch13/drone_hover_mujocoenv.py"><code class="language-python">"""Lesson 13.3 (alternative): the same hover task built on Gymnasium's MujocoEnv base class.
+
+MujocoEnv loads the XML, creates model/data, handles frame skip, reset and rendering for you.
+Shorter, but more is hidden. Simplified: no domain randomization, no target marker.
+"""
+from pathlib import Path
+
+import mujoco
+import numpy as np
+from gymnasium import spaces
+from gymnasium.envs.mujoco import MujocoEnv
+
+X2_SCENE = Path(__file__).resolve().parents[2] / "third_party" / "mujoco_menagerie" / "skydio_x2" / "scene.xml"
+
+
+class DroneHoverMujocoEnv(MujocoEnv):
+    metadata = {"render_modes": ["human", "rgb_array", "depth_array", "rgbd_tuple"],
+                "render_fps": 50}                      # must equal 1 / dt
+
+    def __init__(self, **kwargs):
+        obs_space = spaces.Box(-np.inf, np.inf, shape=(18,), dtype=np.float64)
+        MujocoEnv.__init__(self, str(X2_SCENE), frame_skip=2, observation_space=obs_space,
+                           camera_name="track", **kwargs)
+        self.target = np.array([0.0, 0.0, 1.0])
+        # Note: MujocoEnv sets action_space from actuator_ctrlrange -&gt; Box(0, 13, (4,)), not [-1, 1].
+
+    def _get_obs(self):
+        rot = self.data.body("x2").xmat
+        return np.concatenate([self.target - self.data.qpos[:3], self.data.qvel[:3],
+                               rot, self.data.sensor("body_gyro").data])
+
+    def step(self, action):
+        self.do_simulation(action, self.frame_skip)    # data.ctrl = action; mj_step x frame_skip
+        obs = self._get_obs()
+        dist = np.linalg.norm(obs[:3])
+        reward = 1.0 - dist - 0.3 * (1.0 - obs[14])
+        terminated = bool(self.data.qpos[2] &lt; 0.1 or obs[14] &lt; 0.0 or dist &gt; 2.0)
+        return obs, reward, terminated, False, {"dist": dist}   # TimeLimit wrapper truncates
+
+    def reset_model(self):                             # called by MujocoEnv.reset()
+        qpos = self.init_qpos.copy()
+        qpos[:3] = self.target + self.np_random.uniform(-0.5, 0.5, size=3)
+        self.set_state(qpos, self.init_qvel)           # writes qpos/qvel and calls mj_forward
+        return self._get_obs()
+
+
+if __name__ == "__main__":
+    from gymnasium.utils.env_checker import check_env
+
+    env = DroneHoverMujocoEnv()
+    check_env(env, skip_render_check=True)
+    print("action space:", env.action_space)
+    obs, _ = env.reset(seed=0)
+    hover = env.model.key("hover").ctrl       # 3.25 N per motor
+    for _ in range(50):
+        obs, reward, terminated, truncated, info = env.step(hover)
+    print(f"after 1 s of constant hover thrust: distance {info['dist']:.3f} m, reward {reward:.3f}")</code></pre>
+<pre class="output">...\gymnasium\utils\env_checker.py:394: UserWarning: WARN: For Box action spaces, we recommend using a symmetric and normalized space (range=[-1, 1] or [0, 1]). See https://stable-baselines3.readthedocs.io/en/master/guide/rl_tips.html for more information.
+...
+action space: Box(0.0, 13.0, (4,), float32)
+after 1 s of constant hover thrust: distance 0.531 m, reward 0.469</pre>
+
+<p>It is shorter, but notice what you give up or must know: the model must be a file (no <code>MjSpec</code> edits
+before loading, unless you write the XML out first); <code>metadata["render_fps"]</code> must equal <code>1/dt</code> or
+the constructor fails an assertion; the action space is automatically the raw <code>ctrlrange</code>, 0–13 N — which the
+checker immediately warns about; and there is no time limit unless you register it with
+<code>max_episode_steps</code>. Constant hover thrust keeps this drone at the same 0.53 m distance it started with —
+hovering in place, not flying to the target. Feedback is needed for that.</p>
+
+<p>Both styles are common. Use <code>MujocoEnv</code> when your env looks like the built-in ones; write a plain
+<code>gym.Env</code> when you want full control (custom models via <code>MjSpec</code>, several <code>MjData</code>,
+unusual resets) or simply want to see everything.</p>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div><p>Compare this environment to the cascaded
+controller of <a href="11-05-position-waypoints.html">lesson 11.5</a>. The observation contains what your position and
+attitude loops used (position error, velocity, attitude, body rates), and the action is the same four motor commands
+your mixer produced. The RL policy will have to learn the whole cascade — position loop, attitude loop and mixer — in
+one network. An easier variant, common in drone RL papers, is to let the policy output a collective thrust and body
+rates, and keep a classical rate controller underneath — the same idea as the PD loop under a legged-robot policy.</p></div>
+
+<div class="callout ros2"><div class="callout-title">Looking ahead to ROS 2</div><p>Design the observation for the
+robot you will deploy on. On a real X2-class drone, the position error and velocity would come from a state estimator
+(GPS/VIO/motion capture fused with the IMU, e.g. a <code>nav_msgs/Odometry</code> topic), the rotation matrix from the
+estimated attitude quaternion, and the body rates from <code>sensor_msgs/Imu</code>. All 18 numbers are available there —
+that is a deliberate choice. A policy that observed, say, exact rotor speeds or contact forces could not be deployed.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>In <code>"absolute"</code> mode, which action makes the
+drone (nominal mass) hover, and what does an action of 0 do?</p>
+<details class="solution"><summary>Show Solution</summary><p>Hover needs 3.25 N per motor: a = 2 × 3.25 / 13 − 1 =
+−0.5 on all four motors. Action 0 gives 6.5 N per motor, twice the weight in total thrust, so the drone accelerates
+upward at about 1 g.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>A classmate writes <code>rpy = np.random.uniform(-0.3, 0.3,
+size=3)</code> in <code>reset</code>. What goes wrong?</p>
+<details class="solution"><summary>Show Solution</summary><p>NumPy's global random generator ignores the seed passed to
+<code>env.reset(seed=...)</code>, so episodes are not reproducible, and with several parallel environments the starts
+may even be correlated. Always use <code>self.np_random</code>, which <code>super().reset(seed=seed)</code> seeds.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>Add a fourth randomization to the environment: scale the
+thrust of all four motors by a random factor between 0.9 and 1.1 at every reset (as if motors and propellers vary).
+Which model array do you change, and what must you save in <code>__init__</code>?</p>
+<details class="solution"><summary>Show Solution</summary><p>Scale <code>model.actuator_gear</code> (the X2's motors map
+ctrl to a force along the site's z-axis through <code>gear</code>). Save the nominal values in
+<code>__init__</code> and scale from them, so the factors don't compound over episodes:</p>
+<pre data-label="snippet"><code class="language-python"># in __init__:
+self.nominal_gear = self.model.actuator_gear.copy()
+# in reset, inside "if self.randomize:":
+self.model.actuator_gear[:] = rng.uniform(0.9, 1.1) * self.nominal_gear</code></pre>
+<p>Scaling the whole gear row scales both the thrust and the yaw-torque coefficient, like a stronger or weaker
+propeller would. Note that the policy has to compensate with feedback: the hover thrust is no longer exactly
+3.25 N.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

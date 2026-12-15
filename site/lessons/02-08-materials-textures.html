@@ -1,0 +1,229 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="2.8">
+<article class="lesson">
+
+<p>Physics doesn't care what colour things are, but you do. A readable scene makes debugging faster (which link is
+which? is that the floor or a wall?), makes videos worth sharing, and matters a lot once a <em>camera image</em> is the
+input to a learning algorithm. This lesson covers the visual side of geoms: plain colours with <code>rgba</code>,
+reusable <strong>materials</strong>, procedural <strong>textures</strong>, and the <strong>skybox</strong> that replaces
+the black background.</p>
+
+<h2>rgba: the quick way</h2>
+
+<p>You have been using it since lesson 2.1: <code>rgba="r g b a"</code>, four numbers from 0 to 1 for red, green, blue
+and <em>alpha</em> (opacity: 1 = solid, 0 = invisible). The default is <code>0.5 0.5 0.5 1</code>, medium grey. Here is a
+small scene coloured only with rgba:</p>
+
+<pre data-file="examples/ch02/materials_before.xml"><code class="language-xml">&lt;mujoco model="materials: before"&gt;
+  &lt;!-- Lesson 2.8: a small scene coloured with rgba only. --&gt;
+  &lt;worldbody&gt;
+    &lt;light pos="0 -1 3" dir="0 0.3 -1"/&gt;
+    &lt;geom name="floor" type="plane" size="2 2 0.1" rgba="0.5 0.5 0.5 1"/&gt;
+    &lt;geom name="crate" type="box" size="0.2 0.2 0.2" pos="-0.6 0 0.2" rgba="0.8 0.6 0.3 1"/&gt;
+    &lt;geom name="ball" type="sphere" size="0.2" pos="0 0 0.2" rgba="0.8 0.1 0.1 1"/&gt;
+    &lt;geom name="lamp" type="capsule" size="0.08 0.15" pos="0.6 0 0.23" rgba="0.9 0.9 0.5 1"/&gt;
+    &lt;geom name="glass" type="cylinder" size="0.15 0.2" pos="0 0.6 0.2" rgba="0.6 0.8 1 1"/&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;</code></pre>
+
+<figure><img src="../img/ch02/materials_before.png" alt="A brown box, a red sphere, a light blue cylinder and a yellow capsule on a flat grey floor against a black background" width="640"><figcaption>materials_before.xml: rgba only. Clear enough, but flat: the floor has no texture to judge distance by, and the background is black.</figcaption></figure>
+
+<div class="callout tip"><div class="callout-title">Tip</div>
+<p>Colour code your models from the start: one colour per robot link, red for the front of a vehicle, semi-transparent
+(alpha 0.3–0.5) for things you want to see through, such as a safety zone. Transparent geoms still collide; alpha is
+purely visual.</p></div>
+
+<h2>The asset section</h2>
+
+<p>Materials and textures are <strong>assets</strong>: resources defined once, given a name, and referenced from
+geoms. They live in an <code>&lt;asset&gt;</code> element, a direct child of <code>&lt;mujoco&gt;</code> (usually
+written before <code>&lt;worldbody&gt;</code>). Meshes and height fields are assets too (chapter 8). Here is the same
+scene with assets:</p>
+
+<pre data-file="examples/ch02/materials_after.xml"><code class="language-xml">&lt;mujoco model="materials: after"&gt;
+  &lt;!-- Lesson 2.8: the same scene with textures, materials and a skybox. --&gt;
+  &lt;asset&gt;
+    &lt;!-- a gradient sky: rgb1 at the top, fading to rgb2 --&gt;
+    &lt;texture name="sky" type="skybox" builtin="gradient" rgb1="0.4 0.6 0.8" rgb2="0 0 0"
+             width="512" height="3072"/&gt;
+    &lt;!-- a 2D checker pattern with thin lines on the cell edges --&gt;
+    &lt;texture name="grid" type="2d" builtin="checker" rgb1="0.2 0.3 0.4" rgb2="0.1 0.2 0.3"
+             mark="edge" markrgb="0.8 0.8 0.8" width="300" height="300"/&gt;
+    &lt;!-- a cube texture: wraps all six faces of a box --&gt;
+    &lt;texture name="crate" type="cube" builtin="checker" rgb1="0.8 0.6 0.3" rgb2="0.6 0.4 0.2"
+             width="64" height="64"/&gt;
+
+    &lt;material name="floor" texture="grid" texrepeat="5 5" texuniform="true" reflectance="0.2"/&gt;
+    &lt;material name="crate" texture="crate"/&gt;
+    &lt;material name="shiny_red" rgba="0.8 0.1 0.1 1" specular="1" shininess="1"/&gt;
+    &lt;material name="glow" rgba="0.9 0.9 0.5 1" emission="1"/&gt;
+    &lt;material name="glass" rgba="0.6 0.8 1 0.4" specular="0.8" shininess="0.8"/&gt;
+  &lt;/asset&gt;
+
+  &lt;worldbody&gt;
+    &lt;light pos="0 -1 3" dir="0 0.3 -1"/&gt;
+    &lt;geom name="floor" type="plane" size="2 2 0.1" material="floor"/&gt;
+    &lt;geom name="crate" type="box" size="0.2 0.2 0.2" pos="-0.6 0 0.2" material="crate"/&gt;
+    &lt;geom name="ball" type="sphere" size="0.2" pos="0 0 0.2" material="shiny_red"/&gt;
+    &lt;geom name="lamp" type="capsule" size="0.08 0.15" pos="0.6 0 0.23" material="glow"/&gt;
+    &lt;geom name="glass" type="cylinder" size="0.15 0.2" pos="0 0.6 0.2" material="glass"/&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;</code></pre>
+
+<figure><img src="../img/ch02/materials_after.png" alt="The same scene on a dark blue checkered reflective floor under a blue gradient sky: the box has a checker pattern, the red ball is glossy, the capsule glows pale yellow, the cylinder is transparent glass, and the objects are reflected in the floor" width="640"><figcaption>materials_after.xml: same geoms, same light. A gradient skybox, a reflective checker floor, a checker-textured crate, a glossy ball, a glowing capsule and a glass cylinder.</figcaption></figure>
+
+<p>The geometry is identical; the difference is all in <code>&lt;asset&gt;</code> and the <code>material=</code>
+attribute on each geom. Let's go through the pieces.</p>
+
+<h2>Materials</h2>
+
+<p>A <code>&lt;material&gt;</code> bundles appearance settings under a name. A geom uses it with
+<code>material="name"</code>. Useful attributes:</p>
+
+<table>
+<tr><th>Attribute</th><th>Default</th><th>Effect</th></tr>
+<tr><td><code>rgba</code></td><td><code>1 1 1 1</code></td><td>Base colour; multiplies the texture colour if there is one.</td></tr>
+<tr><td><code>texture</code></td><td>none</td><td>Name of a texture asset to paint on the surface.</td></tr>
+<tr><td><code>specular</code></td><td>0.5</td><td>Strength of the bright highlight where light reflects towards the camera.</td></tr>
+<tr><td><code>shininess</code></td><td>0.5</td><td>How tight that highlight is: higher = smaller, sharper spot (glossy).</td></tr>
+<tr><td><code>emission</code></td><td>0</td><td>Self-illumination: the surface looks lit even in shadow. It does not light other objects.</td></tr>
+<tr><td><code>reflectance</code></td><td>0</td><td>0–1: mirror-like reflection. Only drawn on planes and boxes.</td></tr>
+<tr><td><code>texrepeat</code>, <code>texuniform</code></td><td><code>1 1</code>, false</td><td>How a 2D texture tiles; see below.</td></tr>
+</table>
+
+<p>Materials pay off when many geoms share a look: change one line and every geom that uses the material changes. You
+can see each effect in the picture: <code>emission="1"</code> makes the "lamp" capsule glow, the
+<code>shiny_red</code> ball has a sharp white highlight, and the floor's <code>reflectance="0.2"</code> mirrors the
+objects.</p>
+
+<h3>rgba on a geom vs. rgba in its material</h3>
+
+<p>If a geom has a material <em>and</em> its own <code>rgba</code>, the geom's rgba wins, but only if it is different
+from the default <code>0.5 0.5 0.5 1</code> (MuJoCo can't tell "you wrote the default" from "you wrote nothing"). We
+checked this by rendering a red material on a box: with <code>rgba="0 1 0 1"</code> on the geom the box came out green;
+with <code>rgba="0.5 0.5 0.5 1"</code> it stayed red.</p>
+
+<h2>Textures</h2>
+
+<p>A <code>&lt;texture&gt;</code> is an image. It can be loaded from a PNG file (<code>file="wood.png"</code>,
+<a href="08-01-meshes.html">chapter 8</a> covers asset files) or generated procedurally with <code>builtin</code>:</p>
+
+<ul>
+<li><code>builtin="checker"</code>: a 2 × 2 checkerboard of <code>rgb1</code> and <code>rgb2</code>.</li>
+<li><code>builtin="gradient"</code>: a smooth blend from <code>rgb1</code> to <code>rgb2</code>.</li>
+<li><code>builtin="flat"</code>: a single colour, <code>rgb1</code>; useful together with marks.</li>
+</ul>
+
+<p>On top of that, <code>mark="edge"</code> draws lines along the cell edges (the grid on our floor),
+<code>mark="cross"</code> draws crosses, and <code>mark="random"</code> sprinkles random pixels (with probability
+<code>random="0.01"</code>, say), which on a dark skybox makes a starry sky. <code>markrgb</code> is the marks'
+colour. A builtin texture needs a size in pixels (<code>width</code> and <code>height</code>); forget them and you get
+<code>Error: Invalid width of builtin texture</code>.</p>
+
+<p>The texture <code>type</code> says how it is wrapped onto a surface:</p>
+
+<table>
+<tr><th>type</th><th>Used for</th></tr>
+<tr><td><code>2d</code></td><td>Flat images; best on planes (floors). Tiled according to the material's <code>texrepeat</code>.</td></tr>
+<tr><td><code>cube</code></td><td>Six faces wrapped around a shape; good on boxes (our crate) and spheres.</td></tr>
+<tr><td><code>skybox</code></td><td>Like <code>cube</code>, but drawn as the background at infinite distance.</td></tr>
+</table>
+
+<h3>Tiling: texrepeat and texuniform</h3>
+
+<p>For a 2D texture, <code>texrepeat="5 5"</code> repeats the image 5 times in each direction. What "5 times" refers to
+depends on <code>texuniform</code>:</p>
+
+<ul>
+<li><code>texuniform="false"</code> (default): 5 repeats across the <em>whole</em> geom. Make the plane bigger and the
+tiles get bigger.</li>
+<li><code>texuniform="true"</code>: the repeats are per unit of size, so the tiles keep the same size in metres however
+big the plane is. We measured it: with <code>texrepeat="1 1"</code>, one copy of the texture covers 2 m, on a 4 m plane
+and on an 8 m plane alike. That's what you want for a floor, so a checker square always means the same distance.</li>
+</ul>
+
+<p>Our floor uses a 2 × 2 checker texture with <code>texrepeat="5 5" texuniform="true"</code>, so each coloured square
+is 0.2 m: a built-in ruler for judging how far things move.</p>
+
+<h2>The skybox</h2>
+
+<p>A texture of <code>type="skybox"</code> is not attached to any geom: its mere presence in <code>&lt;asset&gt;</code>
+replaces the black background. With <code>builtin="gradient"</code>, <code>rgb1</code> is the colour overhead and
+<code>rgb2</code> the colour at the bottom. The size <code>width="512" height="3072"</code> (one 512 × 512 square per cube
+face, six faces stacked) is the convention used by the Menagerie scene files.</p>
+
+<div class="callout best-practice"><div class="callout-title">Best practice</div>
+<p>You'll write the same floor and sky in nearly every model, so copy them from a known-good scene. The texture and
+material settings above are (apart from a slightly lighter sky) the ones in Menagerie's <code>scene.xml</code> files (for example
+<code>third_party/mujoco_menagerie/franka_emika_panda/scene.xml</code>). In <a href="08-04-include.html">lesson 8.4</a>
+you'll put them in a separate file and include it everywhere.</p></div>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p>Asset names are looked up when the model compiles. A typo such as <code>material="flor"</code> stops the load with
+<code>Error: material 'flor' not found in geom 0</code>, where "0" is the geom's index. Name your geoms, and the message
+names them too.</p></div>
+
+<div class="callout mj4"><div class="callout-title">MuJoCo 4 note</div>
+<p>MuJoCo 4 ships a second renderer, the Filament-based one used by MuJoCo Studio, which supports physically based
+rendering. That's why materials also accept <code>metallic</code> and <code>roughness</code> and can contain
+<code>&lt;layer&gt;</code> children (normal maps and the like). The classic OpenGL renderer used by
+<code>mujoco.viewer</code> and <code>mujoco.Renderer</code>, and in this course's figures, uses
+<code>specular</code>/<code>shininess</code>/<code>reflectance</code> as shown here. Stick to those until you need
+photorealism.</p></div>
+
+<h2>Why appearance matters for learning</h2>
+
+<p>When a camera image is a policy's input (a drone landing on a pad it sees, a robot grasping a coloured cube), the
+textures and colours <em>are</em> the observation. A policy trained on a single grey floor may fail on a checkered one.
+A common remedy is <strong>domain randomisation</strong>: changing colours, textures and lighting between training
+episodes so the policy learns to ignore them. You can change <code>model.geom_rgba</code> and
+<code>model.mat_rgba</code> from Python between episodes; we'll come back to this in chapter 13.</p>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>Good scene appearance helps flight debugging too: a checker floor with known square size lets you judge drift at a
+glance in the viewer, and a red front on the frame (as on our quadrotor) shows heading. For our propeller discs, a
+semi-transparent material lets you see the motors through them, like real spinning blades.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>Write an <code>&lt;asset&gt;</code> section and a floor geom
+for a light grey/white checker floor whose squares are 0.5 m, plus a white-to-light-blue sky.</p>
+<details class="solution"><summary>Show Solution</summary>
+<pre><code class="language-xml">&lt;asset&gt;
+  &lt;texture name="sky" type="skybox" builtin="gradient" rgb1="0.6 0.8 1" rgb2="1 1 1"
+           width="512" height="3072"/&gt;
+  &lt;texture name="tiles" type="2d" builtin="checker" rgb1="0.9 0.9 0.9" rgb2="0.7 0.7 0.7"
+           width="200" height="200"/&gt;
+  &lt;material name="floor" texture="tiles" texrepeat="2 2" texuniform="true"/&gt;
+&lt;/asset&gt;
+&lt;worldbody&gt;
+  &lt;geom type="plane" size="5 5 0.1" material="floor"/&gt;
+&lt;/worldbody&gt;</code></pre>
+<p>With <code>texuniform="true"</code>, <code>texrepeat="1 1"</code> gives one 2 × 2-square copy per 2 m, i.e. 1 m
+squares; <code>texrepeat="2 2"</code> halves that to 0.5 m.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>A geom has <code>material="glass"</code> (a transparent blue
+material) and <code>rgba="1 0 0 1"</code>. What colour is it, and is it transparent?</p>
+<details class="solution"><summary>Show Solution</summary><p>Solid red: the geom's own rgba is not the default, so it
+overrides the material's colour, including the alpha. Other material properties (specular, shininess, ...) still
+apply.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>Does making a geom transparent (alpha 0.2) change the
+simulation?</p>
+<details class="solution"><summary>Show Solution</summary><p>No. rgba, materials and textures are purely visual. The geom
+collides and contributes mass exactly as before. (To stop collisions you use <code>contype</code>/<code>conaffinity</code>,
+lesson 6.2.)</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

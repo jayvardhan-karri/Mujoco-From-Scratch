@@ -1,0 +1,327 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="10.1">
+<article class="lesson">
+
+<p>Manipulation is about the <em>hand</em>: where the gripper is, which way it points, and how to get it somewhere
+else. But you control <em>joints</em>. This chapter is about translating between the two, and then about controlling
+the robot through that translation. The first and easiest direction is <strong>forward kinematics</strong> (FK):
+given the joint angles, where is the hand?</p>
+
+<p>We'll use the Franka Panda from <a href="09-03-franka-panda.html">lesson 9.3</a> throughout. From now on we shorten
+"end-effector" (the tool at the end of the arm) to <strong>EE</strong>.</p>
+
+<h2>Step 1: give the robot an end-effector site</h2>
+
+<p>Lesson <a href="09-02-exploring-a-robot.html">9.2</a> showed that <code>panda.xml</code> has no sites. We could use the
+<code>hand</code> body's position, but the hand body's origin is at the flange (where the gripper bolts on), about 10 cm
+from where the fingers actually pinch. What we want is the <strong>tool centre point</strong> (TCP): the point between
+the fingertips. Franka specifies it 0.1034 m along the hand's z axis. So we add a site there with <code>MjSpec</code>
+(<a href="07-03-edit-recompile.html">lesson 7.3</a>), without touching Menagerie's file.</p>
+
+<p>Because every lesson in this chapter needs this, the code lives in a small module that the other scripts import:</p>
+
+<pre data-file="examples/ch10/panda_utils.py"><code class="language-python">"""Shared helpers for chapter 10: the Menagerie Panda with an end-effector site.
+
+Import it from any script in this folder:   from panda_utils import load_panda
+"""
+from pathlib import Path
+
+import mujoco
+
+MENAGERIE = Path(__file__).resolve().parents[2] / "third_party" / "mujoco_menagerie"
+PANDA_DIR = MENAGERIE / "franka_emika_panda"
+ARM_JOINTS = [f"joint{i}" for i in range(1, 8)]     # the 7 arm joints (not the fingers)
+TCP_OFFSET = 0.1034   # Franka's tool centre point: 10.34 cm along the hand's z axis
+
+
+def panda_spec(scene=True):
+    """MjSpec of the Panda (scene.xml adds floor + lights) with an 'ee' site added.
+
+    panda.xml has no sites at all, so we add one between the fingertips: the point we
+    want to position when grasping ("tool centre point", TCP).
+    """
+    spec = mujoco.MjSpec.from_file(str(PANDA_DIR / ("scene.xml" if scene else "panda.xml")))
+    spec.body("hand").add_site(name="ee", pos=[0, 0, TCP_OFFSET], size=[0.01, 0.01, 0.01],
+                               rgba=[1, 0.5, 0, 1], group=1)
+    return spec
+
+
+def panda_torque_spec(scene=True):
+    """Like panda_spec(), but the 7 arm actuators become torque motors (ctrl = N m).
+
+    Menagerie's actuator1..7 are position servos. For torque control we turn each one
+    into a motor and use its force limit (87 or 12 N m) as the control range.
+    The gripper (actuator8) is left as it is.
+    """
+    spec = panda_spec(scene)
+    for i in range(1, 8):
+        act = spec.actuator(f"actuator{i}")
+        act.set_to_motor()                      # gain 1, no bias: force = ctrl
+        act.ctrlrange = act.forcerange.copy()   # e.g. [-87, 87] N m
+    home = spec.key("home")                     # its ctrl held 7 target ANGLES + gripper;
+    home.ctrl = [0.0] * 7 + [home.ctrl[7]]      # as torques those would be wrong -&gt; zeros
+    return spec
+
+
+def load_panda(scene=True, torque=False):
+    """Compile the Panda (+ 'ee' site), make MjData, reset to the 'home' keyframe."""
+    model = (panda_torque_spec(scene) if torque else panda_spec(scene)).compile()
+    data = mujoco.MjData(model)
+    mujoco.mj_resetDataKeyframe(model, data, model.key("home").id)
+    mujoco.mj_forward(model, data)
+    return model, data</code></pre>
+
+<p>Today you only need <code>panda_spec()</code> and <code>load_panda()</code>; <code>panda_torque_spec()</code> is used
+from lesson <a href="10-04-gravity-compensation.html">10.4</a> on. The site is a small orange sphere in group 1, so you can
+see it in the viewer. Any script in <code>examples/ch10</code> can now say
+<code>from panda_utils import load_panda</code> and get a Panda at <code>home</code> with an <code>"ee"</code> site.</p>
+
+<div class="callout tip"><div class="callout-title">Tip</div>
+<p>If you installed Menagerie with <code>pip install mujoco-menagerie</code> instead of cloning it
+(<a href="09-01-menagerie-intro.html">lesson 9.1</a>), you can get an editable spec with
+<code>mm.get("franka_emika_panda").spec()</code> after <code>import mujoco_menagerie as mm</code> and add the site the same way
+(the package's <code>python/DOC.md</code> in the Menagerie repository says which XML file each call loads). This course's
+examples use the git clone.</p></div>
+
+<h2>Step 2: compute the pose</h2>
+
+<p>Forward kinematics in MuJoCo is one function call. <code>mj_kinematics(model, data)</code> reads <code>data.qpos</code>
+and fills in the world position and orientation of every body, geom and site (<code>xpos</code>, <code>xmat</code>,
+<code>site_xpos</code>…). It doesn't compute forces or step time, so it is very fast. <code>mj_forward</code>
+(<a href="03-06-forward-reset.html">lesson 3.6</a>) runs it too, along with everything else.</p>
+
+<pre data-file="examples/ch10/fk_site_pose.py"><code class="language-python">"""Forward kinematics: where is the Panda's end-effector site, and how is it oriented?"""
+import mujoco
+import numpy as np
+
+from panda_utils import load_panda
+
+model, data = load_panda()
+np.set_printoptions(precision=4, suppress=True)
+
+# Change the joint angles, then ask MuJoCo to recompute positions (no physics step needed).
+data.qpos[:7] = [0.3, -0.2, 0.0, -2.0, 0.0, 1.8, 0.8]
+mujoco.mj_kinematics(model, data)
+
+ee = data.site("ee")
+print("site_xpos :", ee.xpos)                     # position in the world frame (m)
+print("site_xmat :\n", ee.xmat.reshape(3, 3))     # rotation matrix, stored flat (9 numbers)
+
+quat = np.zeros(4)
+mujoco.mju_mat2Quat(quat, ee.xmat)                # matrix -&gt; quaternion [w, x, y, z]
+print("quat (from xmat)    :", quat)
+print("quat (site_xquat)   :", ee.xquat)          # MuJoCo 4.1+: stored directly
+
+# Which way is the gripper pointing? The site's z axis = 3rd column of the matrix.
+print("gripper z axis      :", ee.xmat.reshape(3, 3)[:, 2])</code></pre>
+<pre class="output">site_xpos : [0.4765 0.1474 0.4418]
+site_xmat :
+ [[ 0.9595  0.2815  0.    ]
+ [ 0.2815 -0.9595  0.    ]
+ [ 0.     -0.     -1.    ]]
+quat (from xmat)    : [-0.      0.9898  0.1422  0.    ]
+quat (site_xquat)   : [-0.      0.9898  0.1422  0.    ]
+gripper z axis      : [ 0.  0. -1.]</pre>
+
+<p>Reading the output:</p>
+<ul>
+<li><code>site_xpos</code> is the TCP in world coordinates: 48 cm in front of the base, 15 cm to the left, 44 cm up.</li>
+<li><code>site_xmat</code> is a 3×3 rotation matrix stored as 9 numbers in a row (<a href="01-06-rotations.html">lesson
+1.6</a>); <code>.reshape(3, 3)</code> makes it a matrix again. Its <em>columns</em> are the site's x, y and z axes expressed
+in world coordinates.</li>
+<li>The third column is (0, 0, −1): the site's z axis — the direction the fingers point — is straight down. We chose
+these joint angles to make that happen.</li>
+<li><code>mju_mat2Quat</code> converts the matrix into a quaternion [w, x, y, z]. MuJoCo functions that start with
+<code>mju_</code> write into an output array you provide, which is why we create <code>quat = np.zeros(4)</code>
+first.</li>
+</ul>
+
+<div class="callout mj4"><div class="callout-title">MuJoCo 4 note</div>
+<p>MuJoCo 4.1 added <code>data.site_xquat</code> (and <code>data.geom_xquat</code>, <code>data.xiquat</code>), so
+<code>data.site("ee").xquat</code> gives the quaternion directly, as the output shows. Code written for MuJoCo 3.x
+always converts <code>site_xmat</code> with <code>mju_mat2Quat</code>; both give the same numbers. (A quaternion and its
+negative describe the same rotation; MuJoCo returns one with w ≥ 0, so the <code>-0.</code> you see is just a rounding of
+a tiny value.)</p></div>
+
+<h2>The common mistake: stale kinematics</h2>
+
+<p>Positions in <code>data</code> are <em>results</em> of a computation; they don't update themselves when you change
+<code>qpos</code>:</p>
+
+<pre data-file="examples/ch10/fk_stale.py"><code class="language-python">"""Common mistake: changing qpos and reading site_xpos without recomputing kinematics."""
+import mujoco
+
+from panda_utils import load_panda
+
+model, data = load_panda()
+print("home       :", data.site("ee").xpos.round(4))
+
+data.qpos[0] = 1.0                              # turn joint1 by 1 rad...
+print("stale      :", data.site("ee").xpos.round(4))   # BUG: nothing recomputed yet
+
+mujoco.mj_kinematics(model, data)               # FIX: recompute positions/orientations
+print("recomputed :", data.site("ee").xpos.round(4))</code></pre>
+<pre class="output">home       : [ 0.5545 -0.      0.5211]
+stale      : [ 0.5545 -0.      0.5211]
+recomputed : [0.2996 0.4666 0.5211]</pre>
+
+<p>After <code>data.qpos[0] = 1.0</code>, <code>site_xpos</code> still describes the old pose. Only after
+<code>mj_kinematics</code> does the site swing around the base (z stays the same: joint 1 is a vertical axis). In a
+simulation loop, <code>mj_step</code> does this for you; whenever you set <code>qpos</code> yourself — in IK, in
+planning, when sampling — you must call <code>mj_kinematics</code> or <code>mj_forward</code> before reading poses.</p>
+
+<h2>What FK really is: a chain of transforms</h2>
+
+<p>It's worth seeing once that there is no magic in <code>mj_kinematics</code>. Each body in the XML has a fixed offset
+(<code>pos</code>, <code>quat</code>) from its parent, and each Panda joint is a hinge about the body's own z axis. So, starting
+from the world and walking down the chain, you repeatedly</p>
+<ol>
+<li>move to the child's origin: <em>p</em> ← <em>p</em> + <em>R</em>·pos<sub>child</sub>,</li>
+<li>apply the child's fixed rotation: <em>R</em> ← <em>R</em>·R(quat<sub>child</sub>),</li>
+<li>apply the joint rotation: <em>R</em> ← <em>R</em>·R<sub>z</sub>(q<sub>i</sub>).</li>
+</ol>
+
+<pre data-file="examples/ch10/fk_by_hand.py"><code class="language-python">"""Forward kinematics by hand: chain the body transforms and compare with MuJoCo."""
+import mujoco
+import numpy as np
+
+from panda_utils import load_panda
+
+model, data = load_panda()
+q = np.array([0.3, -0.2, 0.0, -2.0, 0.0, 1.8, 0.8])
+
+
+def quat_to_mat(quat):
+    mat = np.zeros(9)
+    mujoco.mju_quat2Mat(mat, quat)
+    return mat.reshape(3, 3)
+
+
+def rot_z(angle):
+    c, s = np.cos(angle), np.sin(angle)
+    return np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]])
+
+
+p = np.zeros(3)          # position of the current frame in the world
+R = np.eye(3)            # orientation of the current frame in the world
+chain = ["link0", "link1", "link2", "link3", "link4", "link5", "link6", "link7", "hand"]
+for i, name in enumerate(chain):
+    body = model.body(name)
+    p = p + R @ body.pos                 # move to the child's origin (offset from the XML)
+    R = R @ quat_to_mat(body.quat)       # apply the child's fixed rotation (from the XML)
+    if 1 &lt;= i &lt;= 7:                      # link1..link7 each have a hinge about their own z
+        R = R @ rot_z(q[i - 1])          # ...which rotates by the joint angle
+site = model.site("ee")
+p_ee = p + R @ site.pos                  # finally, the site offset inside the hand body
+
+data.qpos[:7] = q
+mujoco.mj_kinematics(model, data)
+print("by hand :", p_ee.round(6))
+print("MuJoCo  :", data.site("ee").xpos.round(6))
+print("orientation matches:", np.allclose(R, data.site("ee").xmat.reshape(3, 3)))</code></pre>
+<pre class="output">by hand : [0.4765   0.147399 0.441788]
+MuJoCo  : [0.4765   0.147399 0.441788]
+orientation matches: True</pre>
+
+<p><code>model.body(name).pos</code> and <code>.quat</code> are the offsets written in the XML; <code>R @ v</code> is a
+matrix–vector product (<a href="01-04-vectors-matrices.html">lesson 1.4</a>). Our 20-line loop agrees with MuJoCo to the
+last digit. MuJoCo's version is more general (any joint type, any axis, branching trees), but the idea is the same — and
+it's what textbooks write as a product of homogeneous transforms, T<sub>0,ee</sub> = T<sub>0,1</sub>(q<sub>1</sub>)
+T<sub>1,2</sub>(q<sub>2</sub>) ⋯ T<sub>7,ee</sub>.</p>
+
+<div class="callout advanced"><div class="callout-title">For advanced readers</div>
+<p>Textbooks usually describe arm geometry with Denavit–Hartenberg (DH) parameters or, in <em>Modern Robotics</em>
+(Lynch &amp; Park), with the product-of-exponentials formula. MJCF uses neither: each body just stores a free-form offset.
+That's more flexible and easier to read, and it's why converting a DH table into MJCF is a matter of computing each
+body's <code>pos</code>/<code>quat</code> once. See chapter 4 of
+<a href="http://hades.mech.northwestern.edu/index.php/Modern_Robotics">Modern Robotics</a> (free PDF).</p></div>
+
+<h2>Sampling the workspace</h2>
+
+<p>Because FK is so cheap, you can answer questions like "where can this robot reach?" by brute force: sample thousands of
+random joint configurations inside the joint limits and record the EE position for each.</p>
+
+<pre data-file="examples/ch10/workspace_scatter.py"><code class="language-python">"""Sample random joint angles, run FK, and plot every end-effector position: the workspace."""
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import mujoco
+import numpy as np
+
+from panda_utils import load_panda
+
+model, data = load_panda()
+rng = np.random.default_rng(seed=0)
+lo, hi = model.jnt_range[:7, 0], model.jnt_range[:7, 1]     # arm joint limits
+
+N = 5000
+points = np.zeros((N, 3))
+for k in range(N):
+    data.qpos[:7] = rng.uniform(lo, hi)        # random angles inside the limits
+    mujoco.mj_kinematics(model, data)          # FK only: fast, no dynamics
+    points[k] = data.site("ee").xpos
+
+print(f"{N} samples, x in [{points[:, 0].min():.2f}, {points[:, 0].max():.2f}] m")
+print(f"max distance from joint2 axis: "
+      f"{np.linalg.norm(points - [0, 0, 0.333], axis=1).max():.3f} m")
+print(f"{(points[:, 2] &lt; 0).mean() * 100:.1f} % of samples are below the floor (z &lt; 0)")
+
+fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(7.5, 3.6))
+ax1.scatter(points[:, 0], points[:, 1], s=1, c=points[:, 2], cmap="viridis")
+ax1.set(title="top view", xlabel="x (m)", ylabel="y (m)", aspect="equal")
+sc = ax2.scatter(points[:, 0], points[:, 2], s=1, c=points[:, 2], cmap="viridis")
+ax2.axhline(0, color="k", lw=0.8)
+ax2.set(title="side view", xlabel="x (m)", ylabel="z (m)", aspect="equal")
+fig.colorbar(sc, ax=ax2, label="z (m)")
+fig.tight_layout()
+fig.savefig(Path(__file__).resolve().parents[2] / "site/img/ch10/workspace.png", dpi=110)</code></pre>
+<pre class="output">5000 samples, x in [-0.93, 0.93] m
+max distance from joint2 axis: 0.947 m
+5.7 % of samples are below the floor (z &lt; 0)</pre>
+
+<figure><img src="../img/ch10/workspace.png" alt="Two scatter plots of 5000 end-effector positions: a filled disc of radius about 0.93 m seen from the top, and a dome seen from the side, coloured by height" width="640">
+<figcaption>5000 random configurations. Left: top view. Right: side view; points below the black line would be inside
+the floor.</figcaption></figure>
+
+<p><code>rng.uniform(lo, hi)</code> draws one random number per joint between that joint's limits (NumPy broadcasts the
+two 7-element arrays). The workspace is roughly a sphere around the shoulder (joint 2's axis, 0.333 m above the base)
+with radius 0.947 m — Franka quotes 855 mm reach to the flange; our TCP adds another 10 cm. Note that uniform samples in
+<em>joint</em> space are not uniform in Cartesian space, and that some configurations would put the hand into the floor or
+into the robot itself: <code>mj_kinematics</code> doesn't check collisions. (You could call <code>mj_forward</code> and
+look at <code>data.ncon</code> to reject those.)</p>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>For a drone, "forward kinematics" is trivial — the free joint's <code>qpos</code> <em>is</em> the pose. But the same
+site machinery matters: a camera or sensor mounted on the drone is a site, and <code>site_xpos</code> /
+<code>site_xmat</code> give you where it is and where it looks, which you'll use for the FPV camera in
+<a href="11-07-drone-sensors.html">lesson 11.7</a>.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>You set <code>data.qpos[:7]</code> to a new configuration and
+immediately read <code>data.site("ee").xpos</code>. What do you get, and how do you fix it?</p>
+<details class="solution"><summary>Show Solution</summary><p>The position from the last time kinematics were computed
+(stale). Call <code>mujoco.mj_kinematics(model, data)</code> (or <code>mj_forward</code>) first.</p></details></div>
+<div class="question"><p><strong>Question #2</strong></p><p>How do you get the direction the Panda's fingers point (the
+site's z axis) from <code>data.site("ee").xmat</code>?</p>
+<details class="solution"><summary>Show Solution</summary><p><code>data.site("ee").xmat.reshape(3, 3)[:, 2]</code> — the third
+column of the rotation matrix.</p></details></div>
+<div class="question"><p><strong>Question #3</strong></p><p>Why did we add a site with <code>MjSpec</code> instead of editing
+<code>panda.xml</code>?</p>
+<details class="solution"><summary>Show Solution</summary><p>Menagerie files are third-party and get updated with
+<code>git pull</code> (lesson 9.1). Adding the site in code keeps our change in our own project and works with any future
+version of the model.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

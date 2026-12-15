@@ -1,0 +1,331 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="3.2">
+<article class="lesson">
+
+<p>A simulation is a movie made of still frames. MuJoCo doesn't compute the motion of your world as a smooth curve; it
+jumps forward in tiny, fixed slices of time. Each jump is one call to <code>mujoco.mj_step</code>. In this lesson you'll
+see exactly what one step does, how to simulate for a given number of seconds (and the off-by-one trap waiting there),
+and how fast this PC can actually step.</p>
+
+<h2>What one step does</h2>
+
+<p>When you call <code>mujoco.mj_step(model, data)</code>, MuJoCo reads the current state from <code>data</code> —
+mainly <code>data.time</code>, <code>data.qpos</code> (positions), <code>data.qvel</code> (velocities) and
+<code>data.ctrl</code> (controls) — and does two things:</p>
+
+<ol>
+<li><strong>Forward dynamics: "given the state, how will it accelerate?"</strong> MuJoCo computes where every body is,
+which objects touch, all the forces (gravity, springs, damping, actuators, contacts), and from those the accelerations
+of all joints. This is Newton's <em>F = ma</em>, generalised to a whole mechanism and solved for <em>a</em>. The
+result is stored in <code>data.qacc</code>.</li>
+<li><strong>Integration: "move forward by one timestep."</strong> With the default (Euler) integrator, MuJoCo first
+updates the velocity, then uses the new velocity to update the position, then advances the clock:
+<pre data-label="snippet"><code class="language-python">qvel = qvel + timestep * qacc
+qpos = qpos + timestep * qvel     # (quaternions are handled properly, see lesson 3.3)
+time = time + timestep</code></pre></li>
+</ol>
+
+<p>That's it. Everything else in this course — controllers, sensors, contacts, reinforcement learning — happens around
+this loop: look at the state, maybe change <code>ctrl</code>, step, repeat.</p>
+
+<p>Let's watch the falling box take its first five steps:</p>
+
+<pre data-file="examples/ch03/falling_box.xml"><code class="language-xml">&lt;mujoco model="falling_box"&gt;
+  &lt;!-- A box with a free joint, dropped from 1 m above a floor. --&gt;
+  &lt;option timestep="0.002"/&gt;
+
+  &lt;asset&gt;
+    &lt;texture type="skybox" builtin="gradient" rgb1="0.55 0.7 0.9" rgb2="0.1 0.1 0.15" width="64" height="64"/&gt;
+  &lt;/asset&gt;
+
+  &lt;worldbody&gt;
+    &lt;light pos="0 -1 4" dir="0 0.2 -1"/&gt;
+    &lt;geom name="floor" type="plane" size="3 3 0.1" rgba="0.85 0.85 0.85 1"/&gt;
+
+    &lt;body name="box" pos="0 0 1"&gt;
+      &lt;freejoint name="box_free"/&gt;
+      &lt;geom name="box_geom" type="box" size="0.1 0.1 0.1" mass="1" rgba="0.2 0.6 0.3 1"/&gt;
+      &lt;site name="corner" pos="0.1 0.1 0.1" size="0.015"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;</code></pre>
+
+<figure><img src="../img/ch03/falling_box.png" alt="A green cube tumbling in the air above a grey floor, with its shadow below" width="480">
+<figcaption>falling_box.xml (drawn here with a tilted starting orientation). The box starts 1 m above the floor,
+level and at rest.</figcaption></figure>
+
+<pre data-file="examples/ch03/first_steps.py"><code class="language-python">from pathlib import Path
+
+import mujoco
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "falling_box.xml"))
+data = mujoco.MjData(model)
+
+print("timestep =", model.opt.timestep, "s")
+for i in range(5):
+    mujoco.mj_step(model, data)          # advance the world by ONE timestep
+    print(f"step {i + 1}: time = {data.time:.3f} s   z = {data.qpos[2]:.6f} m   "
+          f"vz = {data.qvel[2]:+.4f} m/s")</code></pre>
+<pre class="output">timestep = 0.002 s
+step 1: time = 0.002 s   z = 0.999961 m   vz = -0.0196 m/s
+step 2: time = 0.004 s   z = 0.999882 m   vz = -0.0392 m/s
+step 3: time = 0.006 s   z = 0.999765 m   vz = -0.0589 m/s
+step 4: time = 0.008 s   z = 0.999608 m   vz = -0.0785 m/s
+step 5: time = 0.010 s   z = 0.999411 m   vz = -0.0981 m/s</pre>
+
+<p>Look at the numbers:</p>
+<ul>
+<li><code>data.time</code> goes up by exactly the timestep, 0.002 s, per call.</li>
+<li>The vertical velocity <code>qvel[2]</code> drops by 0.0196 m/s every step. That is 9.81 m/s² × 0.002 s: gravity at
+work.</li>
+<li>The height <code>qpos[2]</code> drops a little more each step, because the box is falling faster and faster.
+After the first step it has already moved by 0.0196 × 0.002 = 0.000039 m — the <em>new</em> velocity was used to move
+it, exactly as in the snippet above.</li>
+</ul>
+
+<p>(Why is the height <code>qpos[2]</code>? Because the box has a free joint and its first three <code>qpos</code>
+numbers are its x, y, z position. Lesson <a href="03-03-generalized-coords.html">3.3</a> covers this layout.)</p>
+
+<h2>The timestep</h2>
+
+<p>The size of each slice is <code>model.opt.timestep</code>, set in the XML with
+<code>&lt;option timestep="0.002"/&gt;</code> (2 ms, which is also the default). It's a trade-off:</p>
+
+<ul>
+<li>A <strong>smaller</strong> timestep is more accurate and more stable (stiff contacts and fast spinning parts need
+it), but you need more steps — and more computer time — for each simulated second.</li>
+<li>A <strong>larger</strong> timestep is cheaper, but the simulation becomes less accurate and, past some point,
+unstable: it "explodes", with objects flying off to infinity.</li>
+</ul>
+
+<p>For most robots, 1–5 ms is a good range. Lesson <a href="06-06-integrators-stability.html">6.6</a> explains how to
+choose properly. For now, take the timestep from the model and don't hard-code 0.002 in your scripts.</p>
+
+<h2>Simulating for a number of seconds</h2>
+
+<p>To simulate <em>T</em> seconds, you take <em>T / timestep</em> steps:</p>
+
+<pre data-file="examples/ch03/simulate_for.py"><code class="language-python">from pathlib import Path
+
+import mujoco
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "falling_box.xml"))
+data = mujoco.MjData(model)
+
+duration = 0.4                                   # seconds of simulated time
+n_steps = round(duration / model.opt.timestep)   # 0.4 / 0.002 = 200 steps
+print("number of steps:", n_steps)
+
+for _ in range(n_steps):
+    mujoco.mj_step(model, data)
+
+print(f"time = {data.time:.3f} s, box height = {data.qpos[2]:.3f} m")
+print(f"textbook free fall: z = 1 - g t^2 / 2 = {1 - 0.5 * 9.81 * duration**2:.3f} m")</code></pre>
+<pre class="output">number of steps: 200
+time = 0.400 s, box height = 0.211 m
+textbook free fall: z = 1 - g t^2 / 2 = 0.215 m</pre>
+
+<p>We use <code>round()</code> because <code>range()</code> needs a whole number, and floating-point division doesn't
+always land exactly on one: in Python, <code>0.3 / 0.1</code> is <code>2.9999999999999996</code>, and
+<code>int()</code> would chop that down to 2. <code>round()</code> gives the intended 3. The simulated height is 4 mm below the textbook
+answer. That's not a bug: it's the error of the Euler integrator, which assumes the velocity is constant during each
+2 ms slice. Halve the timestep and the error roughly halves. For a falling box this hardly matters; lesson
+<a href="03-08-logging-plotting.html">3.8</a> shows a case where it is easier to see.</p>
+
+<h3>The off-by-one trap with data.time</h3>
+
+<p>It's tempting to write the loop in terms of time instead of steps. This looks perfectly reasonable:</p>
+
+<pre data-file="examples/ch03/time_loop_off_by_one.py"><code class="language-python">from pathlib import Path
+
+import mujoco
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "falling_box.xml"))
+data = mujoco.MjData(model)
+
+T = 3.0                       # we want 3 s = 1500 steps of 0.002 s
+steps = 0
+while data.time &lt; T:          # looks right...
+    mujoco.mj_step(model, data)
+    steps += 1
+
+print("steps taken:", steps)
+print("data.time:  ", repr(data.time))</code></pre>
+<pre class="output">steps taken: 1501
+data.time:   3.001999999999891</pre>
+
+<p>We asked for 3 s and got one step too many. The reason is that 0.002 can't be stored exactly as a binary floating
+point number, so after 1500 additions <code>data.time</code> is a hair <em>below</em> 3.0 (2.999999999999891, as a quick test shows). The
+condition <code>data.time &lt; 3.0</code> is still true, so the loop runs once more. Whether this happens depends on the
+exact timestep and duration — the same loop with T = 1.0 takes exactly 500 steps — which makes it a sneaky bug: your
+log arrays end up one row longer than expected, or an episode lasts one step too long.</p>
+
+<div class="callout best-practice"><div class="callout-title">Best practice</div>
+<p>When you need an exact number of steps, compute it once with <code>n_steps = round(duration /
+model.opt.timestep)</code> and loop with <code>for _ in range(n_steps)</code>. Use <code>while data.time &lt; T</code>
+only when one extra step doesn't matter (for example, in a quick experiment).</p></div>
+
+<div class="callout tip"><div class="callout-title">Tip</div>
+<p><code>mj_step</code> has an optional third argument: <code>mujoco.mj_step(model, data, 200)</code> takes 200 steps
+in one call. It gives exactly the same result as a Python loop of 200 single steps, with a bit less overhead. Use the
+loop whenever you need to do something between steps (logging, control).</p></div>
+
+<h2>Simulation time vs wall-clock time</h2>
+
+<p>There are two clocks to keep apart:</p>
+<ul>
+<li><strong>Simulation time</strong>, <code>data.time</code>: how much time has passed <em>inside</em> the simulated
+world. It only moves when you call <code>mj_step</code>, by exactly one timestep per call.</li>
+<li><strong>Wall-clock time</strong>: how long your computer took to do it, as measured by the clock on the wall.</li>
+</ul>
+
+<p><code>mj_step</code> runs as fast as the computer allows. It doesn't wait for real time to catch up. Let's measure
+how fast that is on the author's PC (a Windows laptop with an RTX 3050 Ti; the GPU doesn't matter here, MuJoCo steps
+on the CPU) for our two small models and a real quadruped robot from MuJoCo Menagerie:</p>
+
+<pre data-file="examples/ch03/steps_per_second.py"><code class="language-python">import time
+from pathlib import Path
+
+import mujoco
+
+HERE = Path(__file__).parent
+MENAGERIE = Path(__file__).resolve().parents[2] / "third_party" / "mujoco_menagerie"
+
+MODELS = {
+    "pendulum": HERE / "pendulum.xml",
+    "falling box": HERE / "falling_box.xml",
+    "Unitree Go2 (scene)": MENAGERIE / "unitree_go2" / "scene.xml",
+}
+
+N_STEPS = 20_000
+
+for label, path in MODELS.items():
+    model = mujoco.MjModel.from_xml_path(str(path))
+    data = mujoco.MjData(model)
+    if model.nkey &gt; 0:
+        mujoco.mj_resetDataKeyframe(model, data, 0)   # Go2: start standing (lesson 3.7)
+
+    start = time.perf_counter()          # wall-clock timer, in seconds
+    for _ in range(N_STEPS):
+        mujoco.mj_step(model, data)
+    wall = time.perf_counter() - start
+
+    sim = data.time                      # simulated seconds
+    print(f"{label:20s} nv={model.nv:2d}  {N_STEPS / wall:9,.0f} steps/s  "
+          f"simulated {sim:5.1f} s in {wall:5.2f} s wall  -&gt; {sim / wall:6.0f}x real time")</code></pre>
+<pre class="output">pendulum             nv= 1    474,679 steps/s  simulated  40.0 s in  0.04 s wall  -&gt;    949x real time
+falling box          nv= 6    262,333 steps/s  simulated  40.0 s in  0.08 s wall  -&gt;    525x real time
+Unitree Go2 (scene)  nv=18     54,643 steps/s  simulated  40.0 s in  0.37 s wall  -&gt;    109x real time</pre>
+
+<p><code>time.perf_counter()</code> is Python's most precise stopwatch: it returns a number of seconds, and the
+difference between two readings is the elapsed wall-clock time. Your numbers will be different — they depend on your
+CPU, on what else is running, and even vary between runs on the same PC by 10–20 %. (Repeating it while other heavy
+programs were running, the author occasionally saw a model run several times slower.) What you should take away is the
+order of magnitude:</p>
+
+<ul>
+<li>Small models simulate hundreds of thousands of steps per second, hundreds of times faster than real time.</li>
+<li>A real 12-joint robot with contacts (the Go2 standing on a floor) is still tens of thousands of steps per second —
+around 100× real time — on a single CPU core, with a plain Python loop.</li>
+<li>Bigger models with more joints and contacts are slower. Lesson <a href="06-07-performance.html">6.7</a> covers
+profiling and speed.</li>
+</ul>
+
+<p>This speed is why MuJoCo is popular for reinforcement learning: a policy can experience hours of simulated time in
+minutes. But it also means that if you want to <em>watch</em> a simulation, you have to slow it down on purpose to
+match the wall clock. That's lesson <a href="04-03-real-time.html">4.3</a>.</p>
+
+<div class="callout note"><div class="callout-title">Note</div>
+<p>The Go2 model comes from the Menagerie folder of this project
+(<code>third_party/mujoco_menagerie</code>), found relative to the script with
+<code>Path(__file__).resolve().parents[2]</code>. If you don't have that folder, you can install the official package
+with <code>pip install mujoco-menagerie</code> (chapter <a href="09-01-menagerie-intro.html">9</a> explains both). The
+<code>mj_resetDataKeyframe</code> line puts the robot in its standing pose; that's lesson
+<a href="03-07-keyframes.html">3.7</a>.</p></div>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>Your controller can only act between steps, so the timestep is also the fastest rate at which a controller in the
+simulation can change the motor commands. Look at the drone models you'll use in chapter 11: Menagerie's Skydio X2 is
+set up with <code>timestep="0.01"</code> (100 steps per simulated second). If you want to run a fast attitude loop
+inside the simulation, you may want a smaller timestep — a choice you make in the model, not in your controller.</p></div>
+
+<div class="callout ros2"><div class="callout-title">Looking ahead to ROS 2</div>
+<p>ROS 2 has the same two clocks. A simulator publishes its simulation time on the <code>/clock</code> topic, and nodes
+started with the parameter <code>use_sim_time:=true</code> use that instead of the wall clock. When you bridge MuJoCo to
+ROS 2 in <a href="14-03-bridge-node.html">lesson 14.3</a>, <code>data.time</code> is what goes on
+<code>/clock</code>.</p></div>
+
+<div class="callout advanced"><div class="callout-title">For advanced readers: mj_step1 and mj_step2</div>
+<p>Sometimes you want to compute your control from quantities MuJoCo calculates during the step (e.g. world positions
+or sensor values for the <em>current</em> state). <code>mj_step</code> can be split into two halves:
+<code>mj_step1</code> computes positions and velocity-dependent quantities; you then set <code>data.ctrl</code> (or
+apply forces); <code>mj_step2</code> computes the remaining forces, the acceleration, and integrates. The result is
+identical to setting the control and calling <code>mj_step</code>:</p>
+<pre data-file="examples/ch03/step1_step2.py"><code class="language-python">from pathlib import Path
+
+import mujoco
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "double_pendulum.xml"))
+a = mujoco.MjData(model)
+b = mujoco.MjData(model)
+key = model.key("horizontal").id
+mujoco.mj_resetDataKeyframe(model, a, key)
+mujoco.mj_resetDataKeyframe(model, b, key)
+
+for _ in range(1000):
+    # One-call version: set the control from the CURRENT state, then step
+    a.ctrl[0] = -2.0 * a.qvel[0]
+    mujoco.mj_step(model, a)
+
+    # Two-call version: positions/velocities first, then decide, then finish the step
+    mujoco.mj_step1(model, b)               # kinematics, velocities, ... (no control yet)
+    b.ctrl[0] = -2.0 * b.qvel[0]            # here you could also read b.xpos, sensors, ...
+    mujoco.mj_step2(model, b)               # forces -&gt; acceleration -&gt; integrate
+
+print("mj_step       :", a.qpos.round(6))
+print("mj_step1 + 2  :", b.qpos.round(6))</code></pre>
+<pre class="output">mj_step       : [-0.310044 -0.259949]
+mj_step1 + 2  : [-0.310044 -0.259949]</pre>
+<p>The split does not support the RK4 integrator. Most programs never need it — chapter 5's controllers just use
+<code>mj_step</code>.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>A model has <code>timestep="0.005"</code>. How many calls
+to <code>mj_step</code> do you need to simulate 2 seconds? What is <code>data.time</code> (approximately) after 10
+calls?</p>
+<details class="solution"><summary>Show Solution</summary><p>2 / 0.005 = 400 steps. After 10 calls,
+<code>data.time</code> is 10 × 0.005 = 0.05 s (with a tiny floating-point error: it actually
+prints 0.049999999999999996).</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>A program simulates 10 s of a robot in 0.2 s of wall-clock
+time. How many times faster than real time is that? If you watched it without any slowing down, what would you
+see?</p>
+<details class="solution"><summary>Show Solution</summary><p>10 / 0.2 = 50× real time. Without slowing down, the motion
+would be over almost instantly: a 10-second movement would flash past in a fifth of a second.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>What's wrong with this loop if the goal is to log exactly
+one sample per step for 2 s, and how do you fix it?</p>
+<pre data-label="snippet"><code class="language-python">heights = []
+while data.time &lt; 2.0:
+    mujoco.mj_step(model, data)
+    heights.append(data.qpos[2])</code></pre>
+<details class="solution"><summary>Show Solution</summary><p>Because of floating-point rounding, <code>data.time</code>
+may be just below 2.0 after the "last" step, so the loop can run one extra time and log one sample too many (it depends
+on the timestep). Compute the step count up front: <code>n_steps = round(2.0 / model.opt.timestep)</code> and use
+<code>for _ in range(n_steps):</code>. (Appending <code>data.qpos[2]</code> — a single number — is fine; appending
+<code>data.qpos</code> itself would not be, as lesson <a href="03-08-logging-plotting.html">3.8</a> shows.)</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

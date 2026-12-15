@@ -1,0 +1,405 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="10.3">
+<article class="lesson">
+
+<p>Forward kinematics answers "given the joints, where is the hand?". The question you actually have when you want to
+grasp something is the reverse: <strong>given where the hand should be, what joint angles put it there?</strong> That is
+<strong>inverse kinematics</strong> (IK). It is harder: there may be no solution (target out of reach), exactly one, or
+infinitely many (the Panda has 7 joints for a 6-number pose, so it can usually reach a pose with many different elbow
+positions). There is no closed-form formula for a general arm, so we solve it numerically, using the Jacobian from
+<a href="10-02-jacobians.html">lesson 10.2</a>.</p>
+
+<h2>The idea: take small steps downhill</h2>
+
+<p>Let e = x<sub>target</sub> − x(q) be the error between where the EE should be and where it is. The Jacobian says how
+the EE moves for a small joint change Δq: Δx ≈ J Δq. We want Δx = e, so we want to solve J Δq = e for Δq, apply it,
+recompute FK and repeat. Because the relationship is only <em>approximately</em> linear, each step gets us closer, and
+after a handful of iterations we're there.</p>
+
+<p>J is 3×7 (position only), so "solve J Δq = e" has infinitely many solutions. The standard choice is the one with the
+smallest joint motion, which is the pseudo-inverse Δq = J<sup>T</sup>(J J<sup>T</sup>)<sup>−1</sup> e. Near a
+singularity, J J<sup>T</sup> is almost non-invertible and Δq explodes — you saw this in the singularity plot. The fix is
+<strong>damped least squares</strong> (DLS, also called the Levenberg–Marquardt step):</p>
+
+<p style="text-align:center">Δq = J<sup>T</sup> (J J<sup>T</sup> + λ² I)<sup>−1</sup> e</p>
+
+<p>Adding λ² to the diagonal keeps the matrix invertible. Far from singularities λ barely matters (λ = 0.05 adds 0.0025
+to entries that are typically 0.1–1); near them it trades a little accuracy for bounded, well-behaved steps. Formally DLS
+minimises ‖J Δq − e‖² + λ²‖Δq‖²: "reduce the error, but don't take giant steps".</p>
+
+<h2>Position-only IK, written out</h2>
+
+<pre data-file="examples/ch10/ik_position_only.py"><code class="language-python">"""Position-only IK for the Panda, written out step by step (damped least squares)."""
+import mujoco
+import numpy as np
+
+from panda_utils import load_panda
+
+model, data = load_panda()
+site_id = model.site("ee").id
+target = np.array([0.4, 0.3, 0.3])           # where we want the end-effector (m)
+damping = 0.05                               # lambda: small = accurate, large = cautious
+jacp = np.zeros((3, model.nv))
+
+q = data.qpos.copy()                         # start from the current (home) configuration
+for it in range(100):
+    data.qpos[:] = q
+    mujoco.mj_kinematics(model, data)        # forward kinematics for this guess...
+    mujoco.mj_comPos(model, data)            # ...plus what the Jacobian needs
+    err = target - data.site_xpos[site_id]   # 3-vector: how far off are we?
+    if it % 5 == 0 or np.linalg.norm(err) &lt; 1e-4:
+        print(f"iter {it:2d}  |error| = {np.linalg.norm(err) * 1000:8.3f} mm")
+    if np.linalg.norm(err) &lt; 1e-4:           # 0.1 mm is close enough
+        break
+    mujoco.mj_jacSite(model, data, jacp, None, site_id)   # jacr not needed: pass None
+    J = jacp[:, :7]                          # only the 7 arm joints (not the fingers)
+    # dq = J^T (J J^T + lambda^2 I)^-1 err   -- solve a 3x3 system instead of inverting
+    dq = J.T @ np.linalg.solve(J @ J.T + damping**2 * np.eye(3), err)
+    q[:7] += dq
+
+np.set_printoptions(precision=3, suppress=True)
+print("solution q =", q[:7])
+print("site at    =", data.site_xpos[site_id].round(4), " target =", target)</code></pre>
+<pre class="output">iter  0  |error| =  403.431 mm
+iter  4  |error| =    0.008 mm
+solution q = [ 0.291  0.227  0.295 -1.827  0.141  1.516 -0.785]
+site at    = [0.4 0.3 0.3]  target = [0.4 0.3 0.3]</pre>
+
+<p>Four iterations from 40 cm away to 0.008 mm. Some details:</p>
+<ul>
+<li>We iterate on <code>q</code>, a copy of <code>qpos</code>, and write it into <code>data.qpos</code> only to run FK. We
+never call <code>mj_step</code>: IK is pure geometry, no physics.</li>
+<li><code>np.linalg.solve(A, e)</code> computes A<sup>−1</sup>e without forming the inverse, which is faster and more
+accurate. A is only 3×3 here.</li>
+<li>This bare version ignores joint limits; the solution happens to respect them, but nothing guarantees it. We'll fix
+that below.</li>
+</ul>
+
+<h3>Why the damping matters</h3>
+
+<p>Ask for a point the robot can't reach (1.2 m away) and compare λ = 0 (plain pseudo-inverse) with λ = 0.05:</p>
+
+<pre data-file="examples/ch10/ik_unreachable.py"><code class="language-python">"""Why the damping matters: chase an unreachable target with and without it."""
+import mujoco
+import numpy as np
+
+from panda_utils import load_panda
+
+model, data = load_panda()
+site_id = model.site("ee").id
+target = np.array([1.2, 0.0, 0.5])            # ~1.2 m away: the Panda cannot reach this
+jacp = np.zeros((3, model.nv))
+
+for damping in [0.0, 0.05]:
+    q = model.key("home").qpos.copy()
+    biggest_step = 0.0
+    for it in range(50):
+        data.qpos[:] = q
+        mujoco.mj_kinematics(model, data)
+        mujoco.mj_comPos(model, data)
+        err = target - data.site_xpos[site_id]
+        mujoco.mj_jacSite(model, data, jacp, None, site_id)
+        J = jacp[:, :7]
+        if damping == 0.0:
+            dq = np.linalg.pinv(J) @ err      # plain pseudo-inverse (no damping)
+        else:
+            dq = J.T @ np.linalg.solve(J @ J.T + damping**2 * np.eye(3), err)
+        biggest_step = max(biggest_step, np.abs(dq).max())
+        q[:7] += dq
+    print(f"damping {damping:4.2f}: final |error| = {np.linalg.norm(err):.3f} m, "
+          f"largest single joint step = {biggest_step:7.2f} rad")</code></pre>
+<pre class="output">damping 0.00: final |error| = 0.356 m, largest single joint step =   18.50 rad
+damping 0.05: final |error| = 0.306 m, largest single joint step =    2.53 rad</pre>
+
+<p>Neither can reach the target — that's impossible — but the undamped solver at one point jumps a joint by 18.5 rad (three
+full turns!) because the arm is stretched into a singularity while chasing the target. The damped solver ends up closer
+and its biggest step is seven times smaller. Many implementations also cap each step (e.g. to 0.2 rad) for extra
+safety.</p>
+
+<h2>Position and orientation</h2>
+
+<p>To grasp, the gripper must also point the right way. We stack a 3-number orientation error under the position error
+and the rotational Jacobian under the positional one, giving a 6-row problem. The orientation error is the rotation
+vector that turns the current orientation into the target one, in world coordinates — exactly the recipe you used to
+check <code>jacr</code> in lesson 10.2:</p>
+
+<pre><code class="language-python">def orientation_error(target_quat, current_quat):
+    conj, diff, err = np.zeros(4), np.zeros(4), np.zeros(3)
+    mujoco.mju_negQuat(conj, current_quat)          # inverse of the current orientation
+    mujoco.mju_mulQuat(diff, target_quat, conj)     # diff * current = target
+    mujoco.mju_quat2Vel(err, diff, 1.0)             # quaternion -&gt; axis * angle
+    return err</code></pre>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p>You'll find code that uses <code>mju_subQuat(err, target, current)</code> instead. Its result is expressed in the
+<em>current</em> (local) frame, not the world frame: the author checked that <code>R_current @ subQuat(target,
+current)</code> equals the world-frame error above. Since <code>mj_jacSite</code>'s <code>jacr</code> is in world
+coordinates, mixing a local-frame error with it makes IK converge slowly or not at all. Either rotate the
+<code>subQuat</code> result by the site's <code>xmat</code>, or use the negQuat/mulQuat/quat2Vel recipe.</p></div>
+
+<p>Putting everything together — 6-D error, damping, joint limits, an optional posture task (next section) and a private
+<code>MjData</code> so the caller's simulation is never touched — gives a reusable solver. Lessons 10.5–10.7 import
+it.</p>
+
+<pre data-file="examples/ch10/ik.py"><code class="language-python">"""Damped-least-squares inverse kinematics for a MuJoCo site (used by lessons 10.3 and 10.7).
+
+    q = solve_ik(model, data, "ee", target_pos, target_quat=None, q_posture=None)
+
+Works on a private MjData, so the simulation in `data` is never touched.
+"""
+import mujoco
+import numpy as np
+
+
+def orientation_error(target_quat, current_quat):
+    """Rotation vector (world frame) that turns current_quat into target_quat."""
+    conj, diff, err = np.zeros(4), np.zeros(4), np.zeros(3)
+    mujoco.mju_negQuat(conj, current_quat)          # inverse of the current orientation
+    mujoco.mju_mulQuat(diff, target_quat, conj)     # diff * current = target
+    mujoco.mju_quat2Vel(err, diff, 1.0)             # quaternion -&gt; axis * angle
+    return err
+
+
+def solve_ik(model, data, site_name, target_pos, target_quat=None, q_posture=None,
+             dofs=7, damping=0.05, posture_gain=0.1, tol=1e-4, max_iters=300):
+    """Return joint angles (first `dofs` qpos entries) that put the site at the target.
+
+    target_quat=None -&gt; position only. q_posture -&gt; preferred joint angles (nullspace task).
+    Assumes the first `dofs` joints are hinges with qpos index == dof index (true for the Panda).
+    """
+    scratch = mujoco.MjData(model)                  # a private copy to experiment on
+    scratch.qpos[:] = data.qpos                     # start from the current configuration
+    site_id = model.site(site_name).id
+    lo, hi = model.jnt_range[:dofs, 0], model.jnt_range[:dofs, 1]
+    jacp, jacr = np.zeros((3, model.nv)), np.zeros((3, model.nv))
+
+    for _ in range(max_iters):
+        mujoco.mj_kinematics(model, scratch)        # FK for the current guess
+        mujoco.mj_comPos(model, scratch)            # needed by mj_jacSite
+        err = target_pos - scratch.site_xpos[site_id]
+        mujoco.mj_jacSite(model, scratch, jacp, jacr, site_id)
+        J = jacp[:, :dofs]
+        if target_quat is not None:                 # stack orientation error and Jacobian
+            err = np.concatenate([err, orientation_error(target_quat, scratch.site_xquat[site_id])])
+            J = np.vstack([J, jacr[:, :dofs]])
+        # Damped least squares: dq = J^T (J J^T + lambda^2 I)^-1 err
+        JJt = J @ J.T + damping**2 * np.eye(len(err))
+        dq = J.T @ np.linalg.solve(JJt, err)
+        dq_null = np.zeros(dofs)
+        if q_posture is not None:                   # nullspace: drift toward a preferred pose
+            null = np.eye(dofs) - np.linalg.pinv(J) @ J   # moves that don't disturb the site
+            dq_null = null @ (posture_gain * (q_posture - scratch.qpos[:dofs]))
+        if np.linalg.norm(err) &lt; tol and np.linalg.norm(dq_null) &lt; tol:
+            break                                   # on target, and posture settled
+        scratch.qpos[:dofs] = np.clip(scratch.qpos[:dofs] + dq + dq_null, lo, hi)  # limits
+    return scratch.qpos[:dofs].copy(), np.linalg.norm(err)</code></pre>
+
+<p>Joint limits are handled the simple way: after each step, <code>np.clip</code> pushes any joint that went past its
+limit back onto it. The returned value is the joint solution plus the final error norm. Now ask for a point with the
+gripper pointing straight down:</p>
+
+<pre data-file="examples/ch10/ik_full_pose.py"><code class="language-python">"""IK for position AND orientation: put the gripper at a point, pointing straight down."""
+import mujoco
+import numpy as np
+
+from ik import solve_ik
+from panda_utils import load_panda
+
+model, data = load_panda()
+site_id = model.site("ee").id
+np.set_printoptions(precision=3, suppress=True)
+print("home ee quat:", data.site_xquat[site_id])
+
+target_pos = np.array([0.5, -0.25, 0.15])
+target_quat = np.array([0.0, 1.0, 0.0, 0.0])     # 180 deg about x: site z axis -&gt; world -z
+
+
+def report(label, q):
+    data.qpos[:7] = q
+    mujoco.mj_kinematics(model, data)
+    z_axis = data.site_xmat[site_id].reshape(3, 3)[:, 2]
+    tilt = np.degrees(np.arccos(np.clip(-z_axis[2], -1, 1)))   # angle from straight down
+    print(f"{label}: pos error {np.linalg.norm(target_pos - data.site_xpos[site_id]) * 1000:.3f}"
+          f" mm, gripper tilt {tilt:5.2f} deg, quat {data.site_xquat[site_id]}")
+
+
+q_pos_only, _ = solve_ik(model, data, "ee", target_pos)
+report("position only     ", q_pos_only)
+q_full, err = solve_ik(model, data, "ee", target_pos, target_quat)
+report("position + orient.", q_full)
+print("joint solution:", q_full)</code></pre>
+<pre class="output">home ee quat: [0.    0.707 0.707 0.   ]
+position only     : pos error 0.007 mm, gripper tilt 31.17 deg, quat [-0.158  0.798  0.539 -0.218]
+position + orient.: pos error 0.009 mm, gripper tilt  0.00 deg, quat [-0.  1.  0.  0.]
+joint solution: [-0.12   0.309 -0.344 -2.185  0.165  2.47   0.207]</pre>
+
+<p>The target quaternion [0, 1, 0, 0] is a 180° rotation about the x axis, which turns the site's z axis (the finger
+direction) into world −z. Position-only IK reaches the point but leaves the gripper tilted by 31°; with the orientation
+rows added, the tilt is zero. The home pose's quaternion [0, 0.707, 0.707, 0] also points down, just rotated 90° about the
+vertical — so "pointing down" is a whole family of orientations, and our target picks one of them.</p>
+
+<h2>Redundancy and the nullspace: using the 7th joint</h2>
+
+<p>The Panda has 7 joints but a pose has 6 numbers, so there is one direction of joint motion that doesn't move the
+gripper at all — you can see it on your own arm: hold your hand still on a table and move your elbow. Those joint
+motions form the <strong>nullspace</strong> of J. The matrix</p>
+
+<p style="text-align:center">N = I − J<sup>+</sup> J</p>
+
+<p>(with J<sup>+</sup> the pseudo-inverse) projects any joint motion onto that nullspace. So we can add a secondary
+objective for free: <code>dq += N @ (gain * (q_posture - q))</code> gently pulls the joints toward a preferred
+"posture" without disturbing the main task. Typical uses: stay near a comfortable pose, stay away from joint limits,
+keep the elbow up.</p>
+
+<p>Without such a task, IK has no reason to prefer one elbow position over another, and repeated solves drift. The next
+program traces a circle three times, each IK solve starting where the previous one ended:</p>
+
+<pre data-file="examples/ch10/ik_nullspace.py"><code class="language-python">"""Redundancy: the Panda has 7 joints for a 6-number pose task. Use the spare DoF wisely.
+
+Trace a circle with the gripper 3 times, chaining IK solutions (each solve starts where
+the last one ended), with and without a "posture" task in the nullspace.
+"""
+import mujoco
+import numpy as np
+
+from ik import solve_ik
+from panda_utils import load_panda
+
+model, data = load_panda()
+down = np.array([0.0, 1.0, 0.0, 0.0])                 # gripper pointing down
+start = np.array([0.65, 0.0, 0.3])
+q_ref, _ = solve_ik(model, data, "ee", start, down)   # a comfortable pose at the start point
+
+for posture in [None, q_ref]:
+    data.qpos[:7] = q_ref
+    lap_end = []
+    for lap in range(3):
+        for k in range(1, 37):                        # 36 targets, 10 degrees apart
+            a = np.radians(10 * k)
+            target = np.array([0.5 + 0.15 * np.cos(a), 0.15 * np.sin(a), 0.3])
+            q, err = solve_ik(model, data, "ee", target, down, q_posture=posture)
+            data.qpos[:7] = q
+        lap_end.append(q)                             # back at `start` after every lap
+    label = "no posture task " if posture is None else "posture = q_ref "
+    drift = [np.linalg.norm(qe - q_ref) for qe in lap_end]
+    print(f"{label} |q - q_ref| after laps 1,2,3: "
+          + ", ".join(f"{d:.3f}" for d in drift) + " rad")</code></pre>
+<pre class="output">no posture task  |q - q_ref| after laps 1,2,3: 0.256, 0.545, 0.901 rad
+posture = q_ref  |q - q_ref| after laps 1,2,3: 0.001, 0.001, 0.001 rad</pre>
+
+<p>Every lap ends at exactly the same gripper pose, yet without the posture task the joints end up 0.26, 0.55 and then 0.90
+rad (in total) away from where they started: the elbow slowly wanders, and would eventually hit a limit. With the
+posture task the configuration returns to the same place every lap. In <code>ik.py</code>, notice that the loop only stops
+when <em>both</em> the task error and the posture correction are tiny; stopping on the task error alone would leave the
+posture task no time to act.</p>
+
+<h2>Moving the real (simulated) robot with IK</h2>
+
+<p>IK gives joint angles; the Panda's position servos accept joint angles. So "go to this point" becomes: solve IK on a
+private copy, then send a minimum-jerk joint trajectory (<a href="09-03-franka-panda.html">lesson 9.3</a>) from the
+current angles to the solution. The green spheres are sites added to the world as target markers.</p>
+
+<pre data-file="examples/ch10/ik_move_panda.py"><code class="language-python">"""Use IK to drive the simulated Panda's gripper to three targets (pointing down)."""
+from pathlib import Path
+
+import imageio
+import mujoco
+import numpy as np
+
+from ik import solve_ik
+from panda_utils import panda_spec
+
+TARGETS = [np.array([0.5, -0.3, 0.2]), np.array([0.3, 0.3, 0.5]), np.array([0.6, 0.1, 0.1])]
+DOWN = np.array([0.0, 1.0, 0.0, 0.0])
+
+spec = panda_spec()
+for i, p in enumerate(TARGETS):                       # green marker spheres (visual only)
+    spec.worldbody.add_site(name=f"target{i}", pos=p, size=[0.015, 0, 0], rgba=[0, 1, 0, 0.6])
+model = spec.compile()
+data = mujoco.MjData(model)
+mujoco.mj_resetDataKeyframe(model, data, model.key("home").id)
+
+cam = mujoco.MjvCamera()
+cam.lookat[:], cam.distance, cam.azimuth, cam.elevation = [0.4, 0, 0.3], 1.7, 135, -25
+images = []
+with mujoco.Renderer(model, height=300, width=300) as renderer:
+    for p in TARGETS:
+        q_goal, ik_err = solve_ik(model, data, "ee", p, DOWN, q_posture=model.key("home").qpos[:7])
+        q_start, t0 = data.qpos[:7].copy(), data.time
+        while data.time - t0 &lt; 2.5:                   # 2 s min-jerk move + 0.5 s settle
+            s = min((data.time - t0) / 2.0, 1.0)
+            data.ctrl[:7] = q_start + (q_goal - q_start) * (10 * s**3 - 15 * s**4 + 6 * s**5)
+            mujoco.mj_step(model, data)
+        sim_err = np.linalg.norm(p - data.site("ee").xpos)
+        print(f"target {p}: IK error {ik_err * 1000:.3f} mm, simulated error {sim_err * 1000:.1f} mm")
+        renderer.update_scene(data, camera=cam)
+        images.append(renderer.render())
+out = Path(__file__).resolve().parents[2] / "site/img/ch10/ik_targets.png"
+imageio.imwrite(out, np.concatenate(images, axis=1))</code></pre>
+<pre class="output">target [ 0.5 -0.3  0.2]: IK error 0.000 mm, simulated error 7.7 mm
+target [0.3 0.3 0.5]: IK error 0.000 mm, simulated error 3.6 mm
+target [0.6 0.1 0.1]: IK error 0.000 mm, simulated error 8.8 mm</pre>
+
+<figure><img src="../img/ch10/ik_targets.png" alt="Three frames of the Panda, each with its gripper on a different small green target sphere" width="640">
+<figcaption>The Panda's TCP on each of the three targets.</figcaption></figure>
+
+<p>IK itself is exact (0.000 mm), but the simulated arm stops 4–9 mm short: that's the gravity sag of the position
+servos from lesson 9.3. IK solves geometry; getting the robot to <em>hold</em> that geometry is a control problem — the
+subject of the next lesson.</p>
+
+<div class="callout best-practice"><div class="callout-title">Best practice</div>
+<p>Always solve IK on a separate <code>MjData</code> (or a copy of <code>qpos</code>), never on the <code>data</code> you
+are simulating. Writing trial configurations into the live simulation teleports the robot, and any contacts it makes
+there produce enormous forces on the next step.</p></div>
+
+<h2>In practice: use a library</h2>
+
+<p>Our 60-line solver is fine for learning and for simple tasks. Production systems add collision avoidance, velocity
+limits, several weighted tasks at once and proper limit handling (as constraints of a small quadratic program rather than
+clipping). For MuJoCo, the go-to library is <a href="https://github.com/kevinzakka/mink">mink</a> (Kevin Zakka), a
+differential-IK library built on MuJoCo models — including Menagerie's — that does exactly this. Its companion
+<a href="https://github.com/kevinzakka/mjctrl">mjctrl</a> contains short, single-file reference implementations of
+differential IK and operational-space control for MuJoCo that are worth reading after this chapter. For the theory, see
+chapter 6 of <a href="http://hades.mech.northwestern.edu/index.php/Modern_Robotics">Modern Robotics</a>.</p>
+
+<div class="callout ros2"><div class="callout-title">Looking ahead to ROS 2</div>
+<p>In ROS 2, <a href="https://moveit.picknik.ai/">MoveIt 2</a> handles IK and motion planning: you ask for a gripper pose
+and it returns a collision-free joint trajectory. Under the hood its kinematics plugins (KDL, TRAC-IK, pick_ik…) do
+essentially what you just wrote — Jacobian-based iterations with damping and joint limits — and the trajectory then goes
+to a <code>joint_trajectory_controller</code>. Knowing the internals makes MoveIt's parameters (timeouts, tolerances,
+damping) much less mysterious.</p></div>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>A quadrotor is <em>underactuated</em> — 4 motors for 6 DoF — so you can't command an arbitrary pose: to move sideways it
+must tilt. Instead of IK, drone controllers use the fact that position determines the required tilt (differential
+flatness, lesson <a href="10-08-control-algorithms-map.html">10.8</a>). The DLS idea still shows up when a drone carries
+an arm (aerial manipulation).</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>What happens to the DLS step when λ is very large? When λ = 0?</p>
+<details class="solution"><summary>Show Solution</summary><p>Large λ: (J J<sup>T</sup> + λ² I)<sup>−1</sup> ≈ I/λ², so Δq ≈
+J<sup>T</sup> e / λ² — a small step along the gradient ("Jacobian-transpose" IK), slow but very safe. λ = 0: the plain
+pseudo-inverse — fast near the solution but violent near singularities.</p></details></div>
+<div class="question"><p><strong>Question #2</strong></p><p>Why is the target quaternion for "pointing down" not unique?</p>
+<details class="solution"><summary>Show Solution</summary><p>"Pointing down" fixes only the z axis of the gripper. Any rotation
+about the vertical axis (yaw) keeps it pointing down, so there is a one-parameter family of such orientations; you choose
+one by choosing the yaw (for a parallel gripper: the direction in which the fingers close).</p></details></div>
+<div class="question"><p><strong>Question #3</strong></p><p>Why does the IK loop call <code>mj_comPos</code> after
+<code>mj_kinematics</code>?</p>
+<details class="solution"><summary>Show Solution</summary><p>Because <code>mj_jacSite</code> needs quantities computed by
+<code>mj_comPos</code>; with only <code>mj_kinematics</code> the Jacobian would be stale (lesson 10.2).</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

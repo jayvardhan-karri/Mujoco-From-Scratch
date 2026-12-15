@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="10.x">
+<article class="lesson">
+
+<p>This chapter took you from "where is the hand?" to a robot that picks and places objects on its own, and gave you a map
+of the control methods beyond it. Everything here used MuJoCo in two roles at once: as the <em>simulated world</em> and as
+the <em>model inside the controller</em> (Jacobians, mass matrix, bias forces, inverse dynamics).</p>
+
+<h2>Chapter review</h2>
+<ul>
+<li><a href="10-01-forward-kinematics.html">10.1 Forward kinematics and end-effector sites</a>. Add a TCP site with
+<code>MjSpec</code>; <code>mj_kinematics</code>/<code>mj_forward</code> fill <code>site_xpos</code>, <code>site_xmat</code> (and in 4.1
+<code>site_xquat</code>); always recompute after changing <code>qpos</code>. FK is a chain of transforms; sampling FK maps the
+workspace.</li>
+<li><a href="10-02-jacobians.html">10.2 Jacobians</a>. v = J<sub>p</sub>q̇, ω = J<sub>r</sub>q̇ (world frame);
+<code>mj_jacSite(m, d, jacp, jacr, site_id)</code> needs <code>mj_comPos</code> (or <code>mj_forward</code>). Verified with finite
+differences. Singularities: rank loss, small singular values, exploding joint speeds.</li>
+<li><a href="10-03-inverse-kinematics.html">10.3 Inverse kinematics with damped least squares</a>.
+Δq = Jᵀ(JJᵀ + λ²I)⁻¹e, iterated on a private copy; orientation error with negQuat/mulQuat/quat2Vel (world frame);
+clip to joint limits; a nullspace posture task stops drift. Production: mink; ROS: MoveIt 2.</li>
+<li><a href="10-04-gravity-compensation.html">10.4 Joint-space control and gravity compensation</a>. Convert servos to motors
+with <code>set_to_motor()</code>; use <code>mj_step1</code>/<code>mj_step2</code>; τ = <code>qfrc_bias</code> cancels gravity;
+computed torque τ = M(q̈<sub>d</sub> + K<sub>p</sub>e + K<sub>d</sub>ė) + c with <code>mj_fullM(m, d, M)</code>;
+<code>mj_inverse</code>; <code>gravcomp</code> and <code>actuatorgravcomp</code> attributes.</li>
+<li><a href="10-05-impedance-control.html">10.5 Operational-space and impedance control</a>. τ = JᵀF; impedance
+F = K(x<sub>d</sub> − x) − Dẋ gives predictable contact forces (K·Δx); OSC uses Λ = (JM⁻¹Jᵀ)⁻¹ and J̇q̇ for accurate tracking.</li>
+<li><a href="10-06-grippers.html">10.6 Grippers and grasping</a>. Panda: tendon + joint equality + one servo (0…255);
+squeeze = kp × gap; max load ≈ μ·2N/g. Friction mixing uses the max unless <code>priority</code> decides; <code>condim</code> 4
+and an elliptic cone resist twisting. The 2F-85 is a constraint-closed linkage.</li>
+<li><a href="10-07-pick-and-place.html">10.7 Project: pick and place</a>. A state machine with IK-planned minimum-jerk moves,
+grasp checks, retries and a success test.</li>
+<li><a href="10-08-control-algorithms-map.html">10.8 A map of famous control algorithms</a>. PID to RL, with what to learn
+first for drones (cascaded PID, LQR, geometric, MPC) and for manipulation (IK, computed torque, OSC/impedance).</li>
+</ul>
+
+<h2>Glossary</h2>
+<table>
+<tr><th>Term</th><th>Meaning</th></tr>
+<tr><td>end-effector (EE), TCP</td><td>The tool at the end of the arm; the tool centre point is the point you control (between the fingertips).</td></tr>
+<tr><td>forward kinematics</td><td>Joint angles → pose of a frame (site, body).</td></tr>
+<tr><td>Jacobian</td><td>Matrix mapping joint velocities to frame velocities; its transpose maps forces to torques.</td></tr>
+<tr><td>singularity</td><td>Configuration where the Jacobian loses rank; some motions become impossible.</td></tr>
+<tr><td>manipulability</td><td>√det(JJᵀ): how far a configuration is from singular.</td></tr>
+<tr><td>inverse kinematics</td><td>Desired pose → joint angles (here by iterative damped least squares).</td></tr>
+<tr><td>nullspace</td><td>Joint motions that don't move the task; used for secondary goals in redundant robots.</td></tr>
+<tr><td>mass matrix M(q)</td><td>Joint-space inertia; <code>mj_fullM</code>.</td></tr>
+<tr><td>bias force</td><td>Gravity + Coriolis/centrifugal, <code>data.qfrc_bias</code>.</td></tr>
+<tr><td>computed torque</td><td>Control that cancels the model dynamics and imposes linear error dynamics.</td></tr>
+<tr><td>impedance control</td><td>Making the EE behave like a chosen spring-damper.</td></tr>
+<tr><td>OSC, Λ</td><td>Operational-space control; Λ is the task-space mass matrix.</td></tr>
+<tr><td>condim, priority, cone</td><td>Contact dimensionality, which geom's parameters win, friction-cone model.</td></tr>
+<tr><td>state machine</td><td>Program structure of states with entry actions and transition conditions.</td></tr>
+</table>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+
+<div class="question"><p><strong>Question #1</strong></p><p>What's wrong with this IK loop, and what symptom would you see?</p>
+<pre><code class="language-python">for it in range(100):
+    data.qpos[:7] = q
+    mujoco.mj_kinematics(model, data)
+    err = target - data.site_xpos[site_id]
+    mujoco.mj_jacSite(model, data, jacp, None, site_id)
+    q += np.linalg.pinv(jacp[:, :7]) @ err</code></pre>
+<details class="solution"><summary>Show Solution</summary><p>Three problems. (1) No <code>mj_comPos</code> after
+<code>mj_kinematics</code>, so the Jacobian is stale — convergence is slow or fails. (2) <code>q</code> presumably has 9
+entries (<code>nq</code>) while the step has 7 — NumPy raises a shape error unless you write <code>q[:7] +=</code>. (3) Undamped
+pseudo-inverse: near singular poses or for unreachable targets the steps explode. Add <code>mj_comPos</code>, slice
+<code>q[:7]</code>, use DLS, clip to joint limits.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>You run a gravity-compensated torque controller and the arm slowly
+drifts upward. Name two possible causes.</p>
+<details class="solution"><summary>Show Solution</summary><p>Gravity counted twice — for example the model has
+<code>gravcomp="1"</code> on its bodies <em>and</em> you add <code>qfrc_bias</code> (which still contains gravity); or the
+controller's model is heavier than the simulated one (wrong payload/mass). Also possible: using <code>qfrc_bias</code> from a
+stale step at high speed (use <code>mj_step1</code>/<code>mj_step2</code>).</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>An impedance controller with K = 800 N/m holds a sponge against a
+table. The target is 2.5 cm below the table surface. What normal force do you expect, and how would you double it?</p>
+<details class="solution"><summary>Show Solution</summary><p>About 800 × 0.025 = 20 N. Double it by doubling K or by moving the
+target to 5 cm below the surface.</p></details></div>
+
+<div class="question"><p><strong>Question #4</strong></p><p>In the pick-and-place project, why is the cube's friction (μ) not the
+same as the value you put on the cube's geom, unless you also set <code>priority</code>?</p>
+<details class="solution"><summary>Show Solution</summary><p>With equal priorities MuJoCo combines friction with
+<code>fricmix</code> (default: element-wise maximum), so the fingers' friction of 1.0 wins over a lower cube value.</p></details></div>
+
+<div class="question"><p><strong>Question #5 (programming)</strong></p><p>Use <code>solve_ik</code> from <code>ik.py</code> to put the
+Panda's TCP at (0.3, 0.45, 0.4) with the gripper pointing horizontally along world +y. Build the target quaternion with
+<code>mju_axisAngle2Quat</code> and verify the site's z axis.</p>
+<details class="solution"><summary>Show Solution</summary>
+<pre data-file="examples/ch10/ex_ik_sideways.py"><code class="language-python">"""Exercise solution: IK with the gripper pointing horizontally along world +y."""
+import mujoco
+import numpy as np
+
+from ik import solve_ik
+from panda_utils import load_panda
+
+model, data = load_panda()
+# Rotate -90 deg about x: the site's z axis (0,0,1) is carried onto world +y (0,1,0).
+quat = np.zeros(4)
+mujoco.mju_axisAngle2Quat(quat, np.array([1.0, 0, 0]), -np.pi / 2)
+target = np.array([0.3, 0.45, 0.4])
+
+q, err = solve_ik(model, data, "ee", target, quat, q_posture=model.key("home").qpos[:7])
+data.qpos[:7] = q
+mujoco.mj_kinematics(model, data)
+print("target quat    :", quat.round(4))
+print("residual error :", round(err, 6))
+print("site position  :", data.site("ee").xpos.round(4))
+print("site z axis    :", data.site("ee").xmat.reshape(3, 3)[:, 2].round(4))</code></pre>
+<pre class="output">target quat    : [ 0.7071 -0.7071 -0.     -0.    ]
+residual error : 0.0
+site position  : [0.3  0.45 0.4 ]
+site z axis    : [ 0.  1. -0.]</pre>
+<p>A rotation of −90° about x maps (0, 0, 1) to (0, 1, 0). Check with the right-hand rule: a positive rotation about x turns
++y toward +z, so +z goes to −y; the negative rotation sends +z to +y.</p>
+</details></div>
+
+<div class="question"><p><strong>Question #6 (programming)</strong></p><p>Computed-torque control was perfect in lesson 10.4
+because the controller's model was exact. Make the controller believe all masses are 0.8× and 1.2× the true values
+(scale M and <code>qfrc_bias</code>) and compare the tracking errors. What kind of error remains at the end, and which
+classic fix would remove it?</p>
+<details class="solution"><summary>Show Solution</summary>
+<pre data-file="examples/ch10/ex_ct_model_error.py"><code class="language-python">"""Exercise solution: computed-torque control when the controller's model is 20 % wrong."""
+import mujoco
+import numpy as np
+
+from panda_utils import load_panda
+
+model, data = load_panda(torque=True)
+HOME = model.key("home").qpos[:7].copy()
+GOAL = np.array([0.6, 0.5, -0.3, -1.6, 0.4, 2.0, 0.0])
+T, KP, KD = 1.5, 100.0, 20.0
+M = np.zeros((model.nv, model.nv))
+
+for scale in [1.0, 0.8, 1.2]:            # the controller believes masses are scale x true
+    mujoco.mj_resetDataKeyframe(model, data, model.key("home").id)
+    worst = 0.0
+    while data.time &lt; 2.5:
+        mujoco.mj_step1(model, data)
+        s = min(data.time / T, 1.0)
+        d = GOAL - HOME
+        q_d = HOME + d * (10 * s**3 - 15 * s**4 + 6 * s**5)
+        qd_d = d * (30 * s**2 - 60 * s**3 + 30 * s**4) / T if data.time &lt; T else 0 * d
+        qdd_d = d * (60 * s - 180 * s**2 + 120 * s**3) / T**2 if data.time &lt; T else 0 * d
+        e, e_dot = q_d - data.qpos[:7], qd_d - data.qvel[:7]
+        mujoco.mj_fullM(model, data, M)
+        tau = scale * (M[:7, :7] @ (qdd_d + KP * e + KD * e_dot) + data.qfrc_bias[:7])
+        data.ctrl[:7] = tau - data.qfrc_passive[:7]
+        mujoco.mj_step2(model, data)
+        worst = max(worst, np.abs(e).max())
+    print(f"model scale {scale:.1f}: max error {worst:.4f} rad, "
+          f"final error {np.abs(e).max():.5f} rad")</code></pre>
+<pre class="output">model scale 1.0: max error 0.0002 rad, final error 0.00000 rad
+model scale 0.8: max error 0.0410 rad, final error 0.03606 rad
+model scale 1.2: max error 0.0272 rad, final error 0.02183 rad</pre>
+<p>With a wrong model the errors grow by two orders of magnitude, and — more importantly — a <em>steady-state</em> error remains
+(0.036 rad at 0.8×): the gravity estimate is wrong, and the remaining PD terms (whose effective stiffness is also scaled)
+must hold the difference through an error. An integral term (PID) or online estimation of the payload/model
+(adaptive control) removes it. This is why real computed-torque controllers still include integral action or robust
+terms.</p>
+</details></div>
+</div>
+
+</article>
+</body>
+</html>

@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="1.x">
+<article class="lesson">
+
+<p>Chapter 1 gave you the toolkit that every later lesson assumes: enough Python to read MuJoCo code, NumPy arrays and
+the view/copy rules, vectors and matrices, coordinate frames, rotations, and plotting. Here is the recap, a glossary and
+a quiz.</p>
+
+<h2>Chapter review</h2>
+
+<ul>
+<li><a href="01-01-python-refresher.html">1.1 — Python refresher</a>: scripts vs the REPL (<code>help()</code>,
+<code>dir()</code>), imports and aliases, functions with defaults, <code>for</code>/<code>while</code>, f-string format specs
+(<code>{x:.3f}</code>, <code>{x:8.3f}</code>), lists/tuples/dicts, classes–objects–attributes–methods (that's all
+<code>model.opt.timestep</code> is), <code>with</code> for automatic clean-up, <code>pathlib.Path</code> and
+<code>if __name__ == "__main__":</code>.</li>
+<li><a href="01-02-numpy-arrays.html">1.2 — NumPy arrays</a>: <code>shape</code>, <code>dtype</code> (MuJoCo uses
+<code>float64</code>), indexing <code>m[r, c]</code>, slicing <code>m[:, 1]</code>, elementwise maths, reductions, masks.
+MuJoCo arrays: <code>data.qpos</code> (14 numbers for two free bodies), <code>data.xpos</code> (nbody × 3, row 0 = world),
+<code>model.body_mass</code>.</li>
+<li><a href="01-03-views-vs-copies.html">1.3 — Views vs copies</a>: slices are views, <code>.copy()</code> is a copy,
+<code>b = a</code> is just a second name. MuJoCo arrays view live C memory: <strong>copy anything you store</strong>.
+Write controls with <code>data.ctrl[:] = u</code>; whole-attribute assignment also copies in, but rebinding a local name
+does nothing.</li>
+<li><a href="01-04-vectors-matrices.html">1.4 — Vectors and matrices</a>: norm, unit vectors, dot product (angles,
+components), cross product (right-hand rule, torque r × F), <code>@</code> vs <code>*</code>, transpose,
+<code>np.linalg.solve</code>, broadcasting rules.</li>
+<li><a href="01-05-coordinate-frames.html">1.5 — Coordinate frames</a>: world vs body frames, z-up, right-handed,
+x red / y green / z blue. Body → world: <code>R @ p + t</code>; world → body: <code>R.T @ (p - t)</code>; 4×4
+homogeneous transforms; <code>data.xpos</code> and <code>data.xmat.reshape(3, 3)</code>.</li>
+<li><a href="01-06-rotations.html">1.6 — Rotations</a>: rotation matrices (Rᵀ = R⁻¹, order matters), Euler angles
+(conventions, intrinsic vs extrinsic, gimbal lock), axis-angle, quaternions <strong>[w, x, y, z]</strong> in MuJoCo, the
+<code>mju_*</code> helpers, SciPy's [x, y, z, w] default and <code>scalar_first=True</code>, ROS's (x, y, z, w) messages.</li>
+<li><a href="01-07-plotting.html">1.7 — Plotting</a>: <code>fig, ax = plt.subplots()</code>, <code>ax.plot</code>,
+labels with units, legends, subplots, <code>savefig</code> before <code>show</code>, logging a simulation into lists
+(with copies) and plotting afterwards.</li>
+</ul>
+
+<h2>Glossary</h2>
+
+<table>
+<tr><th>Term</th><th>Meaning</th></tr>
+<tr><td>REPL</td><td>Python's interactive prompt (<code>&gt;&gt;&gt;</code>).</td></tr>
+<tr><td>Class / object / attribute / method</td><td>Blueprint / a thing built from it / a value on it (<code>obj.x</code>) / a function on it (<code>obj.f()</code>).</td></tr>
+<tr><td>Context manager</td><td>An object used with <code>with</code> that releases its resource automatically.</td></tr>
+<tr><td>Shape / dtype</td><td>An array's size along each dimension / its element type.</td></tr>
+<tr><td>View</td><td>An array that shares memory with another array (e.g. a slice).</td></tr>
+<tr><td>Copy</td><td>An array with its own memory (<code>.copy()</code>, fancy indexing).</td></tr>
+<tr><td>Broadcasting</td><td>NumPy's rule for combining arrays of different but compatible shapes.</td></tr>
+<tr><td>Norm</td><td>The length of a vector.</td></tr>
+<tr><td>Dot / cross product</td><td>Scalar |a||b|cos θ / perpendicular vector with length |a||b|sin θ.</td></tr>
+<tr><td>Coordinate frame</td><td>An origin plus three perpendicular axes.</td></tr>
+<tr><td>Homogeneous transform</td><td>4×4 matrix combining rotation R and translation t.</td></tr>
+<tr><td>Rotation matrix</td><td>3×3 orthonormal matrix, columns = the body's axes in world coordinates.</td></tr>
+<tr><td>Euler angles</td><td>Three successive rotations about axes, e.g. yaw–pitch–roll.</td></tr>
+<tr><td>Intrinsic / extrinsic</td><td>Rotations about the moving body axes / about the fixed world axes.</td></tr>
+<tr><td>Gimbal lock</td><td>Loss of one degree of freedom in Euler angles when the middle angle is ±90°.</td></tr>
+<tr><td>Quaternion</td><td>Four numbers [w, x, y, z] (MuJoCo order) encoding a rotation; q and −q are equal.</td></tr>
+<tr><td>Phase portrait</td><td>Plot of velocity against position.</td></tr>
+</table>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+
+<div class="question"><p><strong>Question #1</strong></p><p>What does this print?</p>
+<pre><code class="language-python">import numpy as np
+a = np.arange(6.0)
+b = a[::2]
+b *= 10
+c = a[a &gt; 15]
+c[:] = -1
+print(a, b.shape, c)</code></pre>
+<details class="solution"><summary>Show Solution</summary><p><code>[ 0.  1. 20.  3. 40.  5.] (3,) [-1. -1.]</code>.
+<code>a[::2]</code> (every second element) is a basic slice, so a view: multiplying it in place changes elements 0, 2, 4
+of <code>a</code> to 0, 20, 40. <code>a[a &gt; 15]</code> is a boolean mask, so a copy holding [20, 40]; setting it to −1
+doesn't touch <code>a</code>.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>Which of these shape pairs can be added with broadcasting,
+and what is the result's shape? (a) <code>(5, 3) + (3,)</code> (b) <code>(5, 3) + (5,)</code> (c)
+<code>(5, 3) + (5, 1)</code> (d) <code>(4, 1) + (1, 3)</code></p>
+<details class="solution"><summary>Show Solution</summary><p>(a) yes → (5, 3). (b) no: compared from the right, 3 vs 5.
+(c) yes → (5, 3). (d) yes → (4, 3): both sides stretch.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>A body's rotation matrix is <code>R</code> and its
+position <code>t</code>. A goal is at world point <code>g</code>. Write the expression for the goal in the body frame.
+Then: why is <code>np.linalg.inv(R)</code> unnecessary?</p>
+<details class="solution"><summary>Show Solution</summary><p><code>R.T @ (g - t)</code>. A rotation matrix is
+orthonormal, so its inverse equals its transpose — cheaper and numerically cleaner than <code>inv</code>.</p></details></div>
+
+<div class="question"><p><strong>Question #4</strong></p><p>What's wrong with this code, which should rotate
+<code>v</code> by <code>R</code>?</p>
+<pre><code class="language-python">v_rot = R * v</code></pre>
+<details class="solution"><summary>Show Solution</summary><p><code>*</code> is elementwise multiplication (broadcast
+across rows), not a matrix product. It runs without error and gives a wrong (3×3!) result. Use
+<code>R @ v</code>.</p></details></div>
+
+<div class="question"><p><strong>Question #5</strong></p><p>MuJoCo reports a body quaternion
+<code>[0.7071, 0, 0.7071, 0]</code>. Describe the rotation, and give the same quaternion in ROS
+<code>geometry_msgs</code> order.</p>
+<details class="solution"><summary>Show Solution</summary><p>w = cos(θ/2) = 0.7071 → θ = 90°; the vector part points
+along +y. So: <strong>90° about the y axis</strong> (pitch). ROS order (x, y, z, w) = <code>(0, 0.7071, 0, 0.7071)</code>.</p></details></div>
+
+<div class="question"><p><strong>Question #6 (programming)</strong></p><p>Drop a 1 kg ball of radius 0.1 m from
+1 m onto a floor. Log its position and velocity (as arrays) at every step for 1 s, and plot height and vertical velocity
+in two stacked subplots sharing the time axis. Print the lowest height reached.</p>
+<details class="solution"><summary>Show Solution</summary>
+<pre data-file="examples/ch01/quiz_log_and_plot.py"><code class="language-python"># Chapter 1 quiz: drop a ball on a floor, log position and velocity, plot both.
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import mujoco
+import numpy as np
+
+OUT = Path(__file__).resolve().parents[2] / "site" / "img" / "ch01" / "quiz_drop.png"
+
+XML = """
+&lt;mujoco&gt;
+  &lt;worldbody&gt;
+    &lt;geom type="plane" size="2 2 0.1"/&gt;
+    &lt;body name="ball" pos="0 0 1"&gt;
+      &lt;freejoint/&gt;
+      &lt;geom type="sphere" size="0.1" mass="1"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;
+"""
+model = mujoco.MjModel.from_xml_string(XML)
+data = mujoco.MjData(model)
+
+times, positions, velocities = [], [], []
+for _ in range(500):                          # 1 s
+    mujoco.mj_step(model, data)
+    times.append(data.time)
+    positions.append(data.qpos[0:3].copy())   # copy: qpos[0:3] is a view!
+    velocities.append(data.qvel[0:3].copy())
+positions = np.array(positions)               # shape (500, 3)
+velocities = np.array(velocities)
+
+fig, axes = plt.subplots(2, 1, sharex=True, figsize=(6, 5))
+axes[0].plot(times, positions[:, 2])
+axes[0].axhline(0.1, color="gray", linestyle="--", label="radius (touching)")
+axes[0].set(ylabel="height z (m)", title="Ball dropped on a floor")
+axes[0].legend()
+axes[1].plot(times, velocities[:, 2], color="tab:orange")
+axes[1].set(xlabel="time (s)", ylabel="vertical velocity (m/s)")
+for ax in axes:
+    ax.grid(True, alpha=0.3)
+fig.tight_layout()
+fig.savefig(OUT, dpi=110)
+print(f"positions {positions.shape}, lowest z = {positions[:, 2].min():.4f} m, "
+      f"fastest fall = {velocities[:, 2].min():.3f} m/s; saved {OUT.name}")</code></pre>
+<pre class="output">positions (500, 3), lowest z = 0.0727 m, fastest fall = -4.199 m/s; saved quiz_drop.png</pre>
+<figure><img src="../img/ch01/quiz_drop.png" alt="Two stacked plots: height falls from 1 m to about 0.07 m at 0.43 s and settles at 0.1 m; vertical velocity decreases linearly to about -4.2 m/s, jumps back up through a small positive bounce and settles at zero" width="560"></figure>
+<p>Note the <code>.copy()</code> calls: without them both arrays would contain 500 identical rows. Interesting
+physics, too: during the 4.2 m/s impact the ball momentarily sinks to 0.073 m — almost 3 cm into the floor — before
+the soft contact pushes it back to rest near 0.1 m. How "soft" a contact is can be tuned
+(<a href="06-04-solref-solimp.html">lesson 6.4</a>).</p></details></div>
+
+<div class="question"><p><strong>Question #7 (programming)</strong></p><p>Write two functions,
+<code>world_to_body(data, body_name, p_world)</code> and <code>body_to_world(data, body_name, p_body)</code>, using
+<code>data.body(name).xpos</code> and <code>.xmat</code>. Test them on a drone at (1, 1, 2) yawed 90°, with a goal at
+(1, 4, 2).</p>
+<details class="solution"><summary>Show Solution</summary>
+<pre data-file="examples/ch01/quiz_world_to_body.py"><code class="language-python"># Chapter 1 quiz: express a world point in a body's frame (and back), using MuJoCo's xpos/xmat.
+import mujoco
+import numpy as np
+
+
+def world_to_body(data, body_name, p_world):
+    body = data.body(body_name)
+    R = body.xmat.reshape(3, 3)
+    return R.T @ (np.asarray(p_world) - body.xpos)
+
+
+def body_to_world(data, body_name, p_body):
+    body = data.body(body_name)
+    R = body.xmat.reshape(3, 3)
+    return R @ np.asarray(p_body) + body.xpos
+
+
+XML = """
+&lt;mujoco&gt;
+  &lt;worldbody&gt;
+    &lt;body name="drone" pos="1 1 2" euler="0 0 90"&gt;
+      &lt;freejoint/&gt;
+      &lt;geom type="box" size="0.1 0.1 0.02"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;
+"""
+model = mujoco.MjModel.from_xml_string(XML)
+data = mujoco.MjData(model)
+mujoco.mj_forward(model, data)
+
+goal = np.array([1.0, 4.0, 2.0])               # 3 m along world +y from the drone
+g_body = world_to_body(data, "drone", goal)
+print("goal in drone frame:", g_body.round(6) + 0.0)   # the drone faces +y, so: straight ahead
+print("and back to world  :", body_to_world(data, "drone", g_body).round(6) + 0.0)</code></pre>
+<pre class="output">goal in drone frame: [3. 0. 0.]
+and back to world  : [1. 4. 2.]</pre>
+<p>The drone faces world +y, and the goal is 3 m along +y, so in the drone's frame the goal is 3 m straight ahead:
+(3, 0, 0). Converting back recovers the world point. (<code>+ 0.0</code> just hides negative zeros in the printout.)</p></details></div>
+
+<div class="question"><p><strong>Question #8 (programming)</strong></p><p>In a world without gravity
+(<code>&lt;option gravity="0 0 0"/&gt;</code>), give a free body an angular velocity of 1 rad/s about z
+(hint: a free joint's <code>qvel</code> is [vx, vy, vz, ωx, ωy, ωz]). After 1 s, read its quaternion from
+<code>qpos</code>, convert it to a yaw angle with SciPy, and also print it in ROS order.</p>
+<details class="solution"><summary>Show Solution</summary>
+<pre data-file="examples/ch01/quiz_spinning_yaw.py"><code class="language-python"># Chapter 1 quiz: spin a body about z at 1 rad/s (no gravity) and read its yaw from the quaternion.
+import mujoco
+import numpy as np
+from scipy.spatial.transform import Rotation
+
+XML = """
+&lt;mujoco&gt;
+  &lt;option gravity="0 0 0"/&gt;
+  &lt;worldbody&gt;
+    &lt;body name="drone"&gt;
+      &lt;freejoint/&gt;
+      &lt;geom type="box" size="0.1 0.1 0.02"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;
+"""
+model = mujoco.MjModel.from_xml_string(XML)
+data = mujoco.MjData(model)
+data.qvel[5] = 1.0                       # free joint qvel = [vx, vy, vz, wx, wy, wz]; wz = 1 rad/s
+
+for _ in range(500):                     # 1 s
+    mujoco.mj_step(model, data)
+
+q = data.qpos[3:7]                                       # MuJoCo [w, x, y, z]
+yaw = Rotation.from_quat(q, scalar_first=True).as_euler("ZYX", degrees=True)[0]
+x, y, z, w = q[1], q[2], q[3], q[0]                      # ROS order (x, y, z, w)
+print(f"quaternion [w,x,y,z] = {q.round(4)}")
+print(f"ROS Quaternion       = x={x:.4f} y={y:.4f} z={z:.4f} w={w:.4f}")
+print(f"yaw after {data.time:.1f} s = {yaw:.2f} deg (expected {np.degrees(1.0):.2f})")</code></pre>
+<pre class="output">quaternion [w,x,y,z] = [0.8776 0.     0.     0.4794]
+ROS Quaternion       = x=0.0000 y=0.0000 z=0.4794 w=0.8776
+yaw after 1.0 s = 57.30 deg (expected 57.30)</pre>
+<p>1 rad/s for 1 s is 1 rad = 57.30°, and the quaternion is [cos 0.5, 0, 0, sin 0.5] = [0.8776, 0, 0, 0.4794] — exactly
+the axis-angle formula from lesson 1.6. The SciPy call uses <code>scalar_first=True</code> because the quaternion came
+from MuJoCo.</p></details></div>
+</div>
+
+<p>With Python, NumPy and 3D math in place, you're ready for the real thing: <a href="02-01-mjcf-xml-primer.html">chapter
+2</a> teaches MuJoCo's XML model format, one element at a time.</p>
+
+</article>
+</body>
+</html>

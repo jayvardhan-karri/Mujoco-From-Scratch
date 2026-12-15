@@ -1,0 +1,343 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="15.3">
+<article class="lesson">
+
+<p>Most MuJoCo code and models on GitHub today were written for some 3.x release. The great majority run unchanged on
+MuJoCo 4.1 — but some lines fail, a few behave differently, and a few XML attributes no longer exist. This lesson is a
+practical porting guide: how to upgrade an environment safely, a checklist of every change you are likely to hit, and
+the <em>real</em> error messages that old code produces under 4.1, so you can recognise them instantly.</p>
+
+<h2>Upgrading an environment</h2>
+<p>For a <strong>new</strong> project, create a fresh venv and <code>pip install mujoco</code> (lesson
+<a href="00-05-venv-and-install.html">0.5</a>). For an <strong>existing</strong> venv that has MuJoCo 3.x, follow the
+procedure from the 4.0 changelog — because files moved from the old <code>mujoco</code> package into
+<code>mujoco-core</code>, a plain upgrade can leave <code>import mujoco</code> broken:</p>
+<pre><code class="language-powershell">python --version                       # must be 3.11 or newer for MuJoCo 4
+python -m pip uninstall -y mujoco
+python -m pip install mujoco
+python -c "import mujoco; print(mujoco.__version__)"</code></pre>
+<p>If you already upgraded without uninstalling and <code>import mujoco</code> fails, the changelog's repair command is
+<code>python -m pip install --force-reinstall --no-deps mujoco mujoco-core mujoco-studio</code>. Also upgrade the
+companions that pin MuJoCo versions (<code>mujoco-mjx</code>, <code>mujoco-warp</code>, <code>dm_control</code>) to
+releases built for 4.x.</p>
+
+<div class="callout best-practice"><div class="callout-title">Best practice</div>
+<p>Before upgrading a project, record a few "golden" trajectories with the old version (for example
+<code>qpos</code> every 100 steps for 5 seconds from a fixed initial state, saved with <code>np.save</code>). After the
+upgrade, rerun and compare. Small differences are normal (4.x changed solvers, collision code and RK4); large ones point
+you at the change that matters for your model.</p></div>
+
+<h2>The porting checklist</h2>
+<table>
+<tr><th>Old (3.x or earlier)</th><th>New (4.1)</th><th>Since</th></tr>
+<tr><td><code>&lt;composite type="cable" .../&gt;</code>, <code>cable</code> plugin</td><td>1D <code>&lt;flexcomp dim="1" ...&gt;</code> + <code>&lt;elasticity&gt;</code></td><td>4.0</td></tr>
+<tr><td>per-geom/flex <code>solmix="..."</code></td><td>global <code>&lt;option solmix="average|series"/&gt;</code></td><td>4.1</td></tr>
+<tr><td><code>&lt;camera orthographic="true"/&gt;</code></td><td><code>&lt;camera projection="orthographic"/&gt;</code></td><td>3.5</td></tr>
+<tr><td><code>mj_fullM(m, dst, d.qM)</code></td><td><code>mujoco.mj_fullM(model, data, M)</code>, <code>M</code> shape (nv, nv)</td><td>3.10</td></tr>
+<tr><td><code>data.qM</code></td><td><code>mj_fullM</code> (dense) or <code>data.M</code> (sparse CSR); <code>mj_mulM</code> for M·v</td><td>3.11</td></tr>
+<tr><td><code>mjv_moveCamera(m, action, dx, dy, scn, cam)</code></td><td><code>mjv_moveCamera(m, action, dx, dy, cam)</code></td><td>3.11</td></tr>
+<tr><td><code>dcmotor input="position"/"velocity"</code></td><td><code>input="pos"</code> / <code>"vel"</code>, gains in torque space (multiply by K/R)</td><td>3.12</td></tr>
+<tr><td><code>spec.add_mesh(file="link.stl")</code> (auto-named <code>link</code>)</td><td><code>spec.add_mesh(name="link", file="link.stl")</code></td><td>3.16</td></tr>
+<tr><td><code>from_xml_string(xml, assets_dict)</code></td><td><code>mujoco.MjVfs()</code> + <code>vfs=</code> argument (dict still works but is deprecated)</td><td>3.8.1</td></tr>
+<tr><td><code>&lt;compiler settotalmass="..."/&gt;</code></td><td>scale masses, or <code>mj_setTotalmass</code> + <code>mj_setConst</code> (warning in 4.1)</td><td>3.16</td></tr>
+<tr><td><code>&lt;statistic meaninertia="..."/&gt;</code></td><td>remove it — it no longer affects simulation (warning in 4.1)</td><td>3.17</td></tr>
+<tr><td>same file <code>&lt;include&gt;</code>d twice</td><td>include it once</td><td>4.0</td></tr>
+<tr><td><code>mjContact.H</code></td><td>removed</td><td>4.1</td></tr>
+<tr><td>textures in formats other than PNG/KTX</td><td>convert to PNG</td><td>3.12</td></tr>
+<tr><td>Python 3.10</td><td>Python ≥ 3.11</td><td>4.0</td></tr>
+</table>
+<p>And behaviour changes that produce no error but different numbers: RK4 is now truly 4th-order for ball and free
+joints (4.0); spatial-tendon <code>sidesite</code> uses a new rule (4.0); cables with <code>springlength="0 L"</code> are
+pull-only (4.1); flex elastic constants were corrected (4.0); <code>bvactive</code> defaults to false (3.12);
+<code>visual/headlight active</code> defaults to <code>auto</code> (4.0). The changelog gives a "Migration" recipe for
+each.</p>
+
+<h2>Old Python code under 4.1: the real errors</h2>
+<p>This program runs four typical 3.x-era snippets, prints the first line of the error each produces under 4.1, then
+runs the fix:</p>
+<pre data-file="examples/ch15/old_api_errors.py"><code class="language-python">"""Run typical MuJoCo 3.x Python code under 4.1 and show what breaks + the fix."""
+import mujoco
+import numpy as np
+
+model = mujoco.MjModel.from_xml_string(
+    "&lt;mujoco&gt;&lt;worldbody&gt;&lt;body&gt;&lt;freejoint/&gt;&lt;geom size='.1'/&gt;&lt;/body&gt;&lt;/worldbody&gt;&lt;/mujoco&gt;")
+data = mujoco.MjData(model)
+mujoco.mj_forward(model, data)
+M = np.zeros((model.nv, model.nv))
+cam, scn = mujoco.MjvCamera(), mujoco.MjvScene(model, maxgeom=100)
+
+
+def try_old(label, old, new):
+    try:
+        old()
+        print(f"{label}: old code still works")
+    except Exception as e:
+        print(f"{label}:\n  old -&gt; {type(e).__name__}: {str(e).splitlines()[0]}")
+    print("  new -&gt;", new())
+
+
+try_old("1. data.qM (removed in 3.11)",
+        lambda: data.qM,
+        lambda: f"mj_fullM gives dense M, M[0,0] = {(mujoco.mj_fullM(model, data, M), M[0, 0])[1]:.3f}")
+try_old("2. mj_fullM(m, dst, qM) (changed in 3.10)",
+        lambda: mujoco.mj_fullM(model, M, data.M),
+        lambda: "mujoco.mj_fullM(model, data, M) -&gt; OK")
+try_old("3. mjv_moveCamera(..., scn, cam) (changed in 3.11)",
+        lambda: mujoco.mjv_moveCamera(model, mujoco.mjtMouse.mjMOUSE_ZOOM, 0, 0.1, scn, cam),
+        lambda: (mujoco.mjv_moveCamera(model, mujoco.mjtMouse.mjMOUSE_ZOOM, 0, 0.1, cam),
+                 f"distance now {cam.distance:.3f}")[1])
+
+
+def unnamed_mesh():
+    spec = mujoco.MjSpec()
+    spec.add_mesh(file="box.obj")              # 3.x: mesh was silently named 'box'
+    spec.worldbody.add_geom(type=mujoco.mjtGeom.mjGEOM_MESH, meshname="box")
+    with mujoco.MjVfs() as vfs:
+        vfs["box.obj"] = b"v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\nf 1 3 2\nf 1 2 4\nf 1 4 3\nf 2 3 4\n"
+        return spec.compile(vfs)
+
+
+def named_mesh():
+    spec = mujoco.MjSpec()
+    spec.add_mesh(name="box", file="box.obj")  # 4.x: always give assets a name
+    spec.worldbody.add_geom(type=mujoco.mjtGeom.mjGEOM_MESH, meshname="box")
+    with mujoco.MjVfs() as vfs:
+        vfs["box.obj"] = b"v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\nf 1 3 2\nf 1 2 4\nf 1 4 3\nf 2 3 4\n"
+        return f"compiled, nmesh = {spec.compile(vfs).nmesh}"
+
+
+try_old("4. MjSpec.add_mesh(file=...) without a name (changed in 3.16)", unnamed_mesh, named_mesh)</code></pre>
+<pre class="output">1. data.qM (removed in 3.11):
+  old -&gt; AttributeError: 'mujoco._structs.MjData' object has no attribute 'qM'
+  new -&gt; mj_fullM gives dense M, M[0,0] = 4.189
+2. mj_fullM(m, dst, qM) (changed in 3.10):
+  old -&gt; TypeError: mj_fullM(): incompatible function arguments. The following argument types are supported:
+  new -&gt; mujoco.mj_fullM(model, data, M) -&gt; OK
+3. mjv_moveCamera(..., scn, cam) (changed in 3.11):
+  old -&gt; TypeError: mjv_moveCamera(): incompatible function arguments. The following argument types are supported:
+  new -&gt; distance now 1.736
+4. MjSpec.add_mesh(file=...) without a name (changed in 3.16):
+  old -&gt; ValueError: Error: mesh with file 'box.obj' has no name: an asset is named after its file only by the XML parser, set its name explicitly
+  new -&gt; compiled, nmesh = 1</pre>
+<p>Notice the shapes of these messages. An <code>AttributeError ... has no attribute</code> on <code>MjData</code> or
+<code>MjModel</code> means a field was removed or renamed. A <code>TypeError: ... incompatible function arguments</code>
+means a function's signature changed — the full message (not just the first line) lists the signature that
+<em>is</em> supported, which tells you the new argument order. An MjSpec <code>ValueError</code> is a compile error whose
+text usually says exactly what to do.</p>
+
+<div class="callout tip"><div class="callout-title">Tip</div>
+<p>To use the sparse mass matrix directly instead of densifying it with <code>mj_fullM</code>: <code>data.M</code> holds
+the non-zeros in CSR order, with the row structure in <code>model.M_rownnz</code>, <code>model.M_rowadr</code> and
+<code>model.M_colind</code>. For most uses — multiplying by a vector — just call
+<code>mujoco.mj_mulM(model, data, res, vec)</code>.</p></div>
+
+<h2>Old XML under 4.1: the real errors</h2>
+<pre data-file="examples/ch15/old_xml_errors.py"><code class="language-python">"""Load typical MuJoCo 3.x XML under 4.1: the exact error messages, and the 4.x spelling."""
+import mujoco
+
+W = "&lt;mujoco&gt;&lt;worldbody&gt;{}&lt;/worldbody&gt;{}&lt;/mujoco&gt;"
+J = "&lt;body&gt;&lt;joint name='j'/&gt;&lt;geom size='.1'/&gt;&lt;/body&gt;"
+CASES = [
+    ("camera orthographic (renamed in 3.5)",
+     W.format("&lt;camera orthographic='true'/&gt;", ""),
+     W.format("&lt;camera projection='orthographic'/&gt;", "")),
+    ("per-geom solmix (removed in 4.1)",
+     W.format("&lt;geom size='.1' solmix='0.5'/&gt;", ""),
+     "&lt;mujoco&gt;&lt;option solmix='average'/&gt;&lt;worldbody&gt;&lt;geom size='.1'/&gt;&lt;/worldbody&gt;&lt;/mujoco&gt;"),
+    ("composite cable (removed in 4.0)",
+     W.format("&lt;composite type='cable' count='10 1 1'/&gt;", ""),
+     W.format("&lt;flexcomp name='rope' type='grid' dim='1' count='10 1 1' spacing='.05 1 1' "
+              "radius='.01' mass='.1'&gt;&lt;edge equality='true'/&gt;&lt;/flexcomp&gt;", "")),
+    ("dcmotor input='position' (redesigned in 3.12)",
+     W.format(J, "&lt;actuator&gt;&lt;dcmotor joint='j' input='position' motorconst='.05' resistance='2'/&gt;&lt;/actuator&gt;"),
+     W.format(J, "&lt;actuator&gt;&lt;dcmotor joint='j' input='pos' motorconst='.05' resistance='2'/&gt;&lt;/actuator&gt;")),
+]
+
+for label, old_xml, new_xml in CASES:
+    print(label)
+    try:
+        mujoco.MjModel.from_xml_string(old_xml)
+        print("  old -&gt; still loads")
+    except ValueError as e:
+        print("  old -&gt;", " | ".join(line for line in str(e).splitlines() if line))
+    model = mujoco.MjModel.from_xml_string(new_xml)
+    print(f"  new -&gt; loads (nbody={model.nbody}, nu={model.nu})")
+
+print("include the same file twice (error since 4.0)")
+with mujoco.MjVfs() as vfs:
+    vfs["part.xml"] = b"&lt;mujoco&gt;&lt;worldbody&gt;&lt;geom size='.1'/&gt;&lt;/worldbody&gt;&lt;/mujoco&gt;"
+    vfs["main.xml"] = b"&lt;mujoco&gt;&lt;include file='part.xml'/&gt;&lt;include file='./part.xml'/&gt;&lt;/mujoco&gt;"
+    try:
+        mujoco.MjModel.from_xml_path("main.xml", vfs=vfs)
+    except ValueError as e:
+        print("  old -&gt;", " | ".join(line for line in str(e).splitlines() if line))</code></pre>
+<pre class="output">camera orthographic (renamed in 3.5)
+  old -&gt; XML Error: Schema violation: unrecognized attribute: 'orthographic' | Element 'camera', line 1
+  new -&gt; loads (nbody=1, nu=0)
+per-geom solmix (removed in 4.1)
+  old -&gt; XML Error: Schema violation: unrecognized attribute: 'solmix' | Element 'geom', line 1
+  new -&gt; loads (nbody=1, nu=0)
+composite cable (removed in 4.0)
+  old -&gt; XML Error: Schema violation: unrecognized element | Element 'composite', line 1
+  new -&gt; loads (nbody=11, nu=0)
+dcmotor input='position' (redesigned in 3.12)
+  old -&gt; XML Error: invalid keyword: 'position' | Element 'dcmotor', line 1
+  new -&gt; loads (nbody=2, nu=1)
+include the same file twice (error since 4.0)
+  old -&gt; XML Error: File 'part.xml' already included | Element 'include', line 1</pre>
+<p>"Schema violation: unrecognized attribute" or "unrecognized element" plus the element name and line number is how
+4.x reports anything removed or renamed in MJCF. "invalid keyword" means the attribute exists but the value is no
+longer allowed.</p>
+
+<h3>From <code>composite</code> to <code>flexcomp</code></h3>
+<p>The biggest model-level port is ropes and cables. A 3.x cable</p>
+<pre><code class="language-xml">&lt;composite type="cable" curve="s" count="41 1 1" size="1" initial="none"&gt;
+  &lt;plugin plugin="mujoco.elasticity.cable"&gt; ... &lt;/plugin&gt;
+  &lt;geom type="capsule" size=".005"/&gt;
+&lt;/composite&gt;</code></pre>
+<p>becomes, following the 4.0 migration notes, a 1D <code>flexcomp</code>: <code>count</code> and <code>spacing</code> (or
+<code>type="direct"</code> with explicit points) define the vertices; the capsule radius becomes the flexcomp
+<code>radius</code>; the plugin's <code>bend</code>/<code>twist</code> become
+<code>&lt;elasticity young="..." shear="..."/&gt;</code>; <code>initial="none"</code> becomes
+<code>&lt;pin id="0 1"/&gt;</code>; and <code>&lt;edge equality="true"/&gt;</code> keeps the rope inextensible. The minimal
+version used in <code>old_xml_errors.py</code>:</p>
+<pre><code class="language-xml">&lt;flexcomp name="rope" type="grid" dim="1" count="10 1 1" spacing=".05 1 1" radius=".01" mass=".1"&gt;
+  &lt;edge equality="true"/&gt;
+&lt;/flexcomp&gt;</code></pre>
+<p>Rod elasticity requires <code>integrator="discrete"</code> (or Euler/RK4), not <code>implicit</code>/<code>implicitfast</code>,
+and the body and joint names differ from the old <code>B_first</code>/<code>B_last</code> scheme — update code that looks
+them up. Check the flexcomp section of the <a href="https://mujoco.readthedocs.io/en/latest/XMLreference.html">XML
+reference</a> for the elasticity attributes.</p>
+
+<h2>Assets from memory: MjVfs</h2>
+<p>Code that generates meshes or textures on the fly (or ships models inside a Python package) used to pass a dict of
+file names to bytes. The 4.x way is a virtual file system:</p>
+<pre data-file="examples/ch15/vfs_assets.py"><code class="language-python">"""Loading XML + assets from memory: the 4.x way (MjVfs) instead of the old assets dict."""
+import mujoco
+
+XML = """
+&lt;mujoco&gt;
+  &lt;asset&gt;&lt;mesh name="tetra" file="tetra.obj"/&gt;&lt;/asset&gt;
+  &lt;worldbody&gt;&lt;body&gt;&lt;freejoint/&gt;&lt;geom type="mesh" mesh="tetra"/&gt;&lt;/body&gt;&lt;/worldbody&gt;
+&lt;/mujoco&gt;
+"""
+OBJ = b"v 0 0 0\nv .1 0 0\nv 0 .1 0\nv 0 0 .1\nf 1 3 2\nf 1 2 4\nf 1 4 3\nf 2 3 4\n"
+
+# Old (3.x tutorials):  mujoco.MjModel.from_xml_string(XML, {"tetra.obj": OBJ})   # deprecated since 3.8.1
+with mujoco.MjVfs() as vfs:             # a 'virtual file system' that lives in memory
+    vfs["tetra.obj"] = OBJ
+    model = mujoco.MjModel.from_xml_string(XML, vfs=vfs)
+print("loaded from memory: nmesh =", model.nmesh, " mesh vertices =", model.mesh_vertnum[0])</code></pre>
+<pre class="output">loaded from memory: nmesh = 1  mesh vertices = 4</pre>
+<p><code>with mujoco.MjVfs() as vfs:</code> is a <em>context manager</em> (the <code>with</code> statement from lesson
+<a href="04-06-offscreen-renderer.html">4.6</a>): the virtual files exist inside the block and are freed after it. The
+same <code>vfs=</code> argument works for <code>from_xml_path</code> and <code>MjSpec.compile(vfs)</code>.</p>
+
+<h2>Deprecated, not yet removed</h2>
+<p>Two compiler-level attributes still load in 4.1 but print a warning — a hint that a future release will reject
+them:</p>
+<pre data-file="examples/ch15/deprecation_warnings.py"><code class="language-python">"""Attributes deprecated in late 3.x still load in 4.1, but MuJoCo prints a warning."""
+import sys
+
+import mujoco
+
+sys.stdout.reconfigure(line_buffering=True)  # keep Python prints in order with MuJoCo's C output
+BODY = "&lt;worldbody&gt;&lt;body&gt;&lt;freejoint/&gt;&lt;geom size='.1'/&gt;&lt;/body&gt;&lt;/worldbody&gt;"
+
+print("1) &lt;compiler settotalmass='2'/&gt;")
+model = mujoco.MjModel.from_xml_string(f"&lt;mujoco&gt;&lt;compiler settotalmass='2'/&gt;{BODY}&lt;/mujoco&gt;")
+print("   total mass:", round(model.body_subtreemass[0], 3))
+
+print("2) &lt;statistic meaninertia='1'/&gt;")
+mujoco.MjModel.from_xml_string(f"&lt;mujoco&gt;&lt;statistic meaninertia='1'/&gt;{BODY}&lt;/mujoco&gt;")
+
+print("3) the 4.x way: scale masses after compiling")
+model = mujoco.MjModel.from_xml_string(f"&lt;mujoco&gt;{BODY}&lt;/mujoco&gt;")
+mujoco.mj_setTotalmass(model, 2.0)            # rescales body_mass and inertias
+mujoco.mj_setConst(model, mujoco.MjData(model))  # recomputes derived constants (subtree masses...)
+print("   total mass:", round(model.body_subtreemass[0], 3))</code></pre>
+<pre class="output">1) &lt;compiler settotalmass='2'/&gt;
+   total mass: 2.0
+2) &lt;statistic meaninertia='1'/&gt;
+3) the 4.x way: scale masses after compiling
+   total mass: 2.0
+WARNING: compiler attribute 'settotalmass' is deprecated and will be removed in a future release: scale the masses and densities in the model, or call mj_setTotalmass and mj_setConst on the compiled model
+
+WARNING: statistic attribute 'meaninertia' is deprecated and will be removed in a future release: it does not affect simulation</pre>
+<p>The warning text is printed by the C library, not raised as a Python exception, so it appears in your terminal even
+though the program continues. Treat such warnings as to-do items.</p>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p><code>mj_setTotalmass</code> rescales <code>body_mass</code> and inertias, but derived quantities such as
+<code>body_subtreemass</code> keep their old values until you call <code>mj_setConst</code>. Without it, the program above
+would report the old total mass (4.189 kg) — no error, just a stale number.</p></div>
+
+<h2>A porting procedure</h2>
+<ol>
+<li>Note the MuJoCo version the project was written for (lesson <a href="15-04-older-tutorials.html">15.4</a>) and skim
+the changelog's breaking changes between that version and 4.1.</li>
+<li>Record golden trajectories with the old version if you can.</li>
+<li>Fresh venv with Python 3.12 and <code>pip install mujoco</code>.</li>
+<li>Load every model: fix schema errors with the checklist.</li>
+<li>Run the code: fix <code>AttributeError</code>/<code>TypeError</code>s with the checklist.</li>
+<li>Watch the terminal for <code>WARNING:</code> lines and fix deprecations.</li>
+<li>Compare trajectories; investigate large differences (integrator, tendons, flex, contacts).</li>
+</ol>
+
+<div class="callout ros2"><div class="callout-title">Looking ahead to ROS 2</div>
+<p>Porting goes both ways on a ROS machine: models for mujoco_ros2_control must still load in MuJoCo 3.12 (lesson
+<a href="14-05-ros2-control.html">14.5</a>). The checklist above, read backwards, tells you which 4.x features to avoid
+in those files (<code>fricmix</code>, <code>solmix</code> options, fisheye cameras, <code>springyield</code>, ...).</p></div>
+
+<h2>Summary</h2>
+<ul>
+<li>Upgrade existing envs with <code>pip uninstall -y mujoco</code> then <code>pip install mujoco</code>; Python ≥ 3.11.</li>
+<li>Python API ports: <code>data.qM</code> → <code>mj_fullM(model, data, M)</code>/<code>data.M</code>;
+<code>mjv_moveCamera</code> without the scene; named MjSpec assets; <code>MjVfs</code> instead of assets dicts.</li>
+<li>XML ports: <code>orthographic</code> → <code>projection</code>; <code>composite</code> → <code>flexcomp</code>;
+per-geom <code>solmix</code> → global option; <code>dcmotor input="pos"</code>; no duplicate includes.</li>
+<li>Error shapes: "Schema violation" (XML removed/renamed), "invalid keyword" (value changed), "incompatible function
+arguments" (signature changed), "has no attribute" (field removed).</li>
+</ul>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>What is wrong with this 3.x code under 4.1, and what is the
+fix?</p>
+<pre><code class="language-python">M = np.zeros((model.nv, model.nv))
+mujoco.mj_fullM(model, M, data.qM)</code></pre>
+<details class="solution"><summary>Show Solution</summary><p>Two removals at once: <code>data.qM</code> no longer exists
+(<code>AttributeError</code>), and <code>mj_fullM</code> now takes <code>(model, data, dst)</code>. Write
+<code>mujoco.mj_fullM(model, data, M)</code>.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>You get <code>XML Error: Schema violation: unrecognized
+attribute: 'solmix'</code> for a <code>&lt;geom&gt;</code>. What changed, and what is the closest 4.1 equivalent?</p>
+<details class="solution"><summary>Show Solution</summary><p>Per-geom <code>solmix</code> was removed in 4.1. Delete it from the
+geoms; if you need control over how <code>solref</code>/<code>solimp</code> combine, set the global
+<code>&lt;option solmix="average"/&gt;</code> (default) or <code>"series"</code>. Contact <code>priority</code> is the way to make
+one geom's parameters win outright.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>After upgrading a 3.x venv with <code>pip install -U
+mujoco</code>, <code>import mujoco</code> fails. What do you run?</p>
+<details class="solution"><summary>Show Solution</summary><p><code>python -m pip install --force-reinstall --no-deps mujoco
+mujoco-core mujoco-studio</code> (or uninstall <code>mujoco</code> and install again). Better still: a fresh venv.</p></details></div>
+
+<div class="question"><p><strong>Question #4</strong></p><p>A model uses <code>integrator="RK4"</code> and a free-flying
+drone. After porting, the trajectory differs slightly from the 3.x recording. Bug?</p>
+<details class="solution"><summary>Show Solution</summary><p>Probably not. In 4.0, RK4 became truly 4th-order for the
+orientation of ball and free joints (before, it was only 2nd-order for them), so the new trajectory is <em>more</em>
+accurate. Check that the difference shrinks when you reduce the timestep.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

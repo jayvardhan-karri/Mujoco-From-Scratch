@@ -1,0 +1,215 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="8.x">
+<article class="lesson">
+
+<h2>Chapter review</h2>
+
+<p>This chapter was about everything that makes a world more than primitives on a plane: external files and how
+they are found, combined and converted.</p>
+
+<ul>
+<li><a href="08-01-meshes.html">8.1 — Meshes: STL and OBJ files.</a> A mesh is vertices + triangles (STL, OBJ, MSH), in
+<em>metres</em> — watch out for millimetre CAD exports (<code>scale</code>). Declare meshes in <code>&lt;asset&gt;</code> with
+<code>meshdir</code>; MJCF names them after the file, but MjSpec requires explicit names (since 3.16). Mass comes from volume ×
+density; use <code>inertia="exact"</code> for concave, watertight meshes (the default <code>legacy</code> over-counts). MuJoCo
+re-centres meshes, and <strong>collides with their convex hull</strong>. <code>MjVfs</code> loads assets from memory.</li>
+<li><a href="08-02-collision-visual.html">8.2 — Collision meshes vs visual meshes.</a> Give parts detailed visual geoms
+(<code>contype=0 conaffinity=0</code>, group 2, no mass) and simple convex collision geoms (group 3). Menagerie's
+<code>visual</code>/<code>collision</code> default classes are the template; the Panda draws ~397k vertices but collides with
+~3.3k. Toggle groups in the viewer or with <code>MjvOption.geomgroup</code>.</li>
+<li><a href="08-03-heightfields.html">8.3 — Heightfield terrain.</a> <code>size = (rx, ry, top, base)</code>; data is
+normalised to 0…1. Sources: a grayscale PNG (top of image = +y), XML <code>elevation</code> (first row = +y), or
+<code>model.hfield_data</code> at run time (row 0 = −y, you normalise, physics updates without recompiling; the viewer needs
+<code>update_hfield</code>).</li>
+<li><a href="08-04-include.html">8.4 — Splitting models into files with include.</a> <code>&lt;include&gt;</code> pastes a
+file's children in place; paths are relative to the main file. Menagerie pattern: <code>robot.xml</code> + <code>scene.xml</code>
+in the same folder. Meshes of included files in other folders are not found; attach specs instead. Including the same file
+twice is an error in MuJoCo 4.</li>
+<li><a href="08-05-urdf.html">8.5 — Loading URDF files.</a> The normal loaders read URDF. Static links are fused, visuals
+discarded, effort limits become <code>actuatorfrcrange</code>, and there are no actuators. The
+<code>&lt;mujoco&gt;&lt;compiler .../&gt;&lt;/mujoco&gt;</code> tag changes import settings (<code>discardvisual</code>,
+<code>fusestatic</code>, <code>meshdir</code>, <code>strippath</code> for <code>package://</code>). Convert once, add actuators,
+sensors, a world and contact exclusions, save MJCF.</li>
+<li><a href="08-06-arena-project.html">8.6 — Project: a reusable arena.</a> A hand-written world with its own assets
+and cameras, plus <code>make_arena(robot, prefix, pos, yaw, n_random_boxes, seed)</code> that attaches any robot spec and
+adds seeded random obstacles. World, robot and experiment stay separate.</li>
+</ul>
+
+<h2>Glossary</h2>
+<table>
+<tr><th>Term</th><th>Meaning</th></tr>
+<tr><td>Mesh</td><td>A shape made of triangles (vertices + faces), loaded from STL/OBJ/MSH or given as data.</td></tr>
+<tr><td>Watertight</td><td>A closed mesh surface without holes; required for exact volume and inertia.</td></tr>
+<tr><td>Convex hull</td><td>The smallest convex shape containing a mesh ("shrink-wrapped"); what MuJoCo uses for mesh collisions.</td></tr>
+<tr><td>Convex decomposition</td><td>Splitting a concave shape into several convex pieces (e.g. with CoACD or V-HACD).</td></tr>
+<tr><td><code>meshdir</code> / <code>texturedir</code> / <code>assetdir</code></td><td>Compiler attributes giving the folders for asset files.</td></tr>
+<tr><td>Geom group</td><td>A label 0–5 that decides whether a geom is drawn (0–2 visible by default); no effect on physics.</td></tr>
+<tr><td>Visual / collision geom</td><td>Drawn-only geom vs. contact-making geom; the Menagerie convention puts them in groups 2 and 3.</td></tr>
+<tr><td>Heightfield (hfield)</td><td>A grid of heights forming solid terrain, sized by <code>(rx, ry, top, base)</code>.</td></tr>
+<tr><td>MjVfs</td><td>A virtual file system: file names mapped to bytes in memory, accepted by all loaders via <code>vfs=</code>.</td></tr>
+<tr><td><code>&lt;include&gt;</code></td><td>Parser-level copy-paste of another XML file's contents.</td></tr>
+<tr><td>URDF</td><td>Unified Robot Description Format, ROS's robot XML: links, joints, visuals, collisions, inertials.</td></tr>
+<tr><td>xacro</td><td>A macro language that generates URDF; run <code>xacro</code> first, then load the URDF.</td></tr>
+<tr><td><code>fusestatic</code> / <code>discardvisual</code></td><td>Compiler options (on by default for URDF): merge joint-less bodies into their parents / drop visual-only geoms.</td></tr>
+<tr><td>Arena</td><td>A reusable world file without robots, into which experiments attach robots.</td></tr>
+</table>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+
+<div class="question"><p><strong>Question #1</strong></p><p>A gripper finger is modelled as a single U-shaped mesh geom.
+The gripper can't grasp a pen: the pen is pushed away before the fingers close. Explain the cause and the fix.</p>
+<details class="solution"><summary>Show Solution</summary><p>Mesh collisions use the convex hull, which fills in the U, so
+the pen touches an invisible surface. Make the mesh visual-only (<code>contype="0" conaffinity="0"</code>, group 2) and model
+the contact surfaces with several convex collision geoms (boxes, or convex pieces from a decomposition) in group 3.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>What does this print, and why?</p>
+<pre><code class="language-python">spec = mujoco.MjSpec()
+spec.add_texture(file="wood.png", type=mujoco.mjtTexture.mjTEXTURE_2D)
+spec.compile()</code></pre>
+<details class="solution"><summary>Show Solution</summary><p>It raises a <code>ValueError</code> before even reading the
+file: assets added with MjSpec must be named (MuJoCo 3.16+); only the XML parser names assets after their files. Use
+<code>add_texture(name="wood", file="wood.png", ...)</code>.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>You write <code>elevation="0 0 0 0 1 0 0 0 0"</code> for a
+3×3 hfield and set <code>model.hfield_data</code> to the same nine numbers in another model. Do the two terrains look the
+same? And what if you change the values to <code>2</code> instead of <code>1</code>?</p>
+<details class="solution"><summary>Show Solution</summary><p>They look the same, because the only bump is in the middle
+row, which is the same in both row orders. (A bump in the first row would appear on opposite edges: XML/PNG are map order,
+<code>hfield_data</code> is stored from −y.) With 2 instead of 1, the XML version looks identical (the compiler normalises
+to 0…1), but writing 2 directly into <code>hfield_data</code> makes the bump twice as high as <code>size[2]</code>, because
+run-time data is not normalised for you.</p></details></div>
+
+<div class="question"><p><strong>Question #4</strong></p><p>Which of these work, and why?</p>
+<ol type="a">
+<li><code>scene.xml</code> includes <code>robot.xml</code> from the same folder, and <code>robot.xml</code> sets
+<code>meshdir="assets"</code>.</li>
+<li><code>worlds/scene.xml</code> includes <code>../robots/arm/arm.xml</code>, which sets <code>meshdir="assets"</code>.</li>
+<li><code>worlds/scene.xml</code> is loaded as a spec, and <code>robots/arm/arm.xml</code> is loaded as another spec and attached.</li>
+</ol>
+<details class="solution"><summary>Show Solution</summary><p>(a) works — the Menagerie pattern. (b) usually fails: the
+include pastes the arm's <code>meshdir</code> and file names into the scene, so mesh paths are no longer interpreted
+relative to the arm's folder. (c) works: each spec resolves its asset paths relative to its own file.</p></details></div>
+
+<div class="question"><p><strong>Question #5</strong></p><p>Name four things you typically have to add or fix after
+loading a URDF into MuJoCo.</p>
+<details class="solution"><summary>Show Solution</summary><p>Any four of: actuators (URDF has none); sensors; a world
+(floor, lights); contact exclusions for overlapping collision shapes; visual meshes (<code>discardvisual="false"</code>);
+mesh paths (<code>package://</code> → <code>meshdir</code> + <code>strippath</code>); unsupported mesh formats (DAE → OBJ/STL);
+simpler collision geometry; armature/damping tuning; a home keyframe.</p></details></div>
+
+<div class="question"><p><strong>Question #6</strong></p><p>Exercise: write a function <code>hex_prism_obj(a, h)</code>
+that returns the OBJ text of a regular hexagonal prism (side length <code>a</code>, height <code>h</code>, base at
+<code>z = 0</code>). Load it <em>through an MjVfs</em> (no file on disk) with <code>inertia="exact"</code>, check the mass
+against the formula (area of a regular hexagon = 3√3/2·a²), drop it on a floor and print its resting height.</p>
+<details class="solution"><summary>Show Solution</summary>
+<pre data-file="examples/ch08/exercise_hex_prism.py"><code class="language-python">"""Chapter 8 exercise solution: a hexagonal prism mesh generated as OBJ text, loaded through MjVfs."""
+import mujoco
+import numpy as np
+
+
+def hex_prism_obj(a, h):
+    """OBJ text for a regular hexagonal prism: side length a, height h, base on z = 0."""
+    lines = []
+    for z in (0.0, h):                                   # vertices 1-6 bottom, 7-12 top
+        for k in range(6):
+            angle = np.radians(60 * k)
+            lines.append(f"v {a * np.cos(angle):.6f} {a * np.sin(angle):.6f} {z}")
+    lines.append("f 6 5 4 3 2 1")                        # bottom, seen from below: counter-clockwise
+    lines.append("f 7 8 9 10 11 12")                     # top, seen from above
+    for k in range(6):                                   # six rectangular sides
+        n = (k + 1) % 6
+        lines.append(f"f {k + 1} {n + 1} {n + 7} {k + 7}")
+    return "\n".join(lines) + "\n"
+
+
+a, h = 0.05, 0.03
+XML = """
+&lt;mujoco&gt;
+  &lt;asset&gt;&lt;mesh name="hex" file="hex.obj" inertia="exact"/&gt;&lt;/asset&gt;
+  &lt;worldbody&gt;
+    &lt;geom type="plane" size="1 1 0.1"/&gt;
+    &lt;body name="nut" pos="0 0 0.5"&gt;&lt;freejoint/&gt;&lt;geom type="mesh" mesh="hex"/&gt;&lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;
+"""
+with mujoco.MjVfs() as vfs:
+    vfs["hex.obj"] = hex_prism_obj(a, h).encode()
+    model = mujoco.MjModel.from_xml_string(XML, vfs=vfs)
+
+expected = 1000 * (3 * np.sqrt(3) / 2 * a**2) * h        # density x hexagon area x height
+print(f"mass from MuJoCo: {model.body('nut').mass[0]:.4f} kg, by hand: {expected:.4f} kg")
+data = mujoco.MjData(model)
+while data.time &lt; 1.0:
+    mujoco.mj_step(model, data)
+print(f"at rest: body frame z = {data.body('nut').xpos[2]:.4f} m (the file's origin, the bottom face),"
+      f" centre of mass z = {data.body('nut').xipos[2]:.4f} m (h/2 = {h / 2})")</code></pre>
+<pre class="output">mass from MuJoCo: 0.1949 kg, by hand: 0.1949 kg
+at rest: body frame z = -0.0001 m (the file's origin, the bottom face), centre of mass z = 0.0149 m (h/2 = 0.015)</pre>
+<p>The faces must be listed counter-clockwise as seen from outside: the bottom face is therefore written 6 5 4 3 2 1.
+Note the two heights: <code>xpos</code> is the <em>body frame</em>, which sits where the mesh file's origin was (the bottom
+face), while <code>xipos</code> is the centre of mass, h/2 above it — another face of "MuJoCo re-centres your mesh".</p>
+</details></div>
+
+<div class="question"><p><strong>Question #7</strong></p><p>Exercise: use <code>make_arena</code> from lesson 8.6 to build
+an arena with two copies of the rover (<code>include_demo/rover/rover.xml</code>): a red one with prefix <code>red/</code> at
+(−1.5, −0.3) facing +x, and a blue one with prefix <code>blue/</code> at (1.5, −0.3) facing −x, plus 4 random boxes
+(seed 7). Drive both forward for 1.5 s and print the distance between them before and after. Render a top view.</p>
+<details class="solution"><summary>Show Solution</summary>
+<pre data-file="examples/ch08/exercise_two_rovers.py"><code class="language-python">"""Chapter 8 exercise solution: two rovers facing each other in a randomised arena."""
+from pathlib import Path
+
+import mujoco
+import numpy as np
+from make_arena import make_arena
+from snapshot import snapshot, IMG_DIR
+
+ROVER_XML = Path(__file__).parent / "include_demo" / "rover" / "rover.xml"
+
+red = mujoco.MjSpec.from_file(str(ROVER_XML))
+red.geom("chassis").rgba = [0.9, 0.1, 0.1, 1]                     # edit before attaching
+blue = mujoco.MjSpec.from_file(str(ROVER_XML))
+blue.geom("chassis").rgba = [0.2, 0.4, 0.9, 1]
+arena = make_arena(red, prefix="red/", pos=(-1.5, -0.3, 0), yaw=0, n_random_boxes=4, seed=7)
+arena.attach(blue, prefix="blue/", frame=arena.worldbody.add_frame(pos=[1.5, -0.3, 0], euler=[0, 0, 180]))
+
+model = arena.compile()
+data = mujoco.MjData(model)
+print("actuators:", [model.actuator(i).name for i in range(model.nu)])
+
+mujoco.mj_forward(model, data)                                   # compute xpos before reading it
+data.ctrl[:] = 8.0                                               # everyone forward
+start = np.linalg.norm(data.body("red/rover").xpos - data.body("blue/rover").xpos)
+while data.time &lt; 1.5:
+    mujoco.mj_step(model, data)
+gap = np.linalg.norm(data.body("red/rover").xpos - data.body("blue/rover").xpos)
+print(f"distance between rovers: {start:.2f} m -&gt; {gap:.2f} m")
+snapshot(model, data, IMG_DIR / "ch08" / "exercise_two_rovers.png", lookat=[0, 0, 0], distance=7.6,
+         azimuth=90, elevation=-90, width=480, height=480, orthographic=True)</code></pre>
+<pre class="output">actuators: ['red/left', 'red/right', 'blue/left', 'blue/right']
+distance between rovers: 3.00 m -&gt; 1.73 m</pre>
+<figure><img src="../img/ch08/exercise_two_rovers.png" alt="Top view of the arena with a red and a blue rover facing each other near the middle" width="480">
+<figcaption>Red and blue rovers after 1.5 s, approaching each other.</figcaption></figure>
+<p><code>make_arena</code> attaches the first robot; the second is attached to the returned spec with its own frame and
+prefix. Colours are changed on each robot spec <em>before</em> attaching (afterwards you would use
+<code>arena.geom("blue/chassis")</code>). The <code>mj_forward</code> call matters: right after creating <code>MjData</code>,
+<code>xpos</code> is still all zeros until positions are computed, and the "before" distance would print as 0.</p>
+</details></div>
+
+</div>
+
+<p>With assets, meshes, terrain and an arena in hand, chapter 9 brings in real robots from MuJoCo Menagerie — and
+<a href="09-04-robots-in-arena.html">lesson 9.4</a> drops them into this arena.</p>
+
+</article>
+</body>
+</html>

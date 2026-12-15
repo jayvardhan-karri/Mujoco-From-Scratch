@@ -1,0 +1,580 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="16.1">
+<article class="lesson">
+
+<p>In lesson <a href="13-05-gpu-sim.html">13.5</a> you ran MJX and MuJoCo Warp and saw a laptop GPU step millions of
+simulation steps per second. You could <em>run</em> those scripts; this chapter is about understanding and writing
+them yourself — and about building models that run well on a GPU. It starts here, with the mental model: what a GPU
+simulator actually does with your <code>MjModel</code>, why the first step takes seconds, why everything is 32-bit, why
+copying data is the enemy, and when a GPU is not the right tool at all. Every claim comes with a small measurement on
+the course laptop (RTX 3050 Ti, 4 GB).</p>
+
+<h2>One model, many worlds</h2>
+
+<p>On the CPU, one <code>MjModel</code> and one <code>MjData</code> make one simulation (lesson
+<a href="03-01-mjmodel-mjdata.html">3.1</a>). If you want 4,096 drones, you create 4,096 <code>MjData</code> and step
+them one after the other — or spread them over your CPU's 16 threads, which is what <code>mujoco.rollout</code> (lesson
+13.5) and <code>mujoco.batch.Batch</code> (below) do.</p>
+
+<p>A GPU simulator turns this around. All worlds share <strong>one model</strong> (same bodies, same geoms, same
+parameters — read-only) and have their <strong>own state</strong> (qpos, qvel, ctrl, contacts…). The work of one
+<code>mj_step</code> is split into stages — kinematics, collision detection, building constraints, the solver,
+integration — and each stage is a <strong>kernel</strong>: a function the GPU runs on thousands of threads at the
+same time, typically one thread per world (or per world and body, per world and contact…). All worlds go through
+the same kernels in the same order. They advance in <strong>lockstep</strong>.</p>
+
+<figure>
+<svg viewBox="0 0 680 410" width="680" role="img" aria-label="Diagram: on the CPU one core steps world 0, world 1, world 2 one after another; on the GPU a shared read-only model feeds kernels that each process all worlds at once, and the next kernel starts only when the slowest world of the previous one is done" style="max-width:100%;height:auto;font-family:inherit;color:var(--text)">
+<style>
+.g1b{fill:var(--bg-elev);stroke:var(--border);stroke-width:1.5}
+.g1c{fill:var(--accent-soft);stroke:var(--accent);stroke-width:1.5}
+.g1t{fill:currentColor;font-size:13px;font-weight:600}
+.g1s{fill:var(--text-soft);font-size:11px}
+.g1a{stroke:var(--text-soft);stroke-width:1.5;fill:none;marker-end:url(#g1arr)}
+.g1d{stroke:var(--accent);stroke-width:1.5;stroke-dasharray:4 3;fill:none}
+</style>
+<defs><marker id="g1arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--text-soft)"/></marker></defs>
+<!-- CPU panel -->
+<text class="g1t" x="15" y="20">CPU: one world after another</text>
+<text class="g1s" x="15" y="37">one core (16 threads = 16 rows like this)</text>
+<rect class="g1c" x="15" y="50" width="70" height="34" rx="5"/><text class="g1s" x="24" y="71">world 0</text>
+<rect class="g1b" x="90" y="50" width="70" height="34" rx="5"/><text class="g1s" x="99" y="71">world 1</text>
+<rect class="g1c" x="165" y="50" width="45" height="34" rx="5"/><text class="g1s" x="170" y="71">w 2</text>
+<rect class="g1b" x="215" y="50" width="90" height="34" rx="5"/><text class="g1s" x="224" y="71">world 3 …</text>
+<path class="g1a" d="M15 100 L305 100"/><text class="g1s" x="250" y="116">time</text>
+<text class="g1s" x="15" y="140">Each world runs the whole mj_step,</text>
+<text class="g1s" x="15" y="156">with its own branches: a world without</text>
+<text class="g1s" x="15" y="172">contacts finishes early, a world with</text>
+<text class="g1s" x="15" y="188">many contacts takes longer.</text>
+<text class="g1s" x="15" y="214">Fast per world (float64, ~µs per step),</text>
+<text class="g1s" x="15" y="230">but only as parallel as your cores.</text>
+<!-- GPU panel -->
+<text class="g1t" x="345" y="20">GPU: one kernel = all worlds at once</text>
+<rect class="g1c" x="345" y="30" width="320" height="34" rx="5"/><text class="g1t" x="355" y="52">Model (shared, read-only)</text>
+<text class="g1s" x="565" y="52">masses, geoms…</text>
+<path class="g1a" d="M505 66 L505 80"/>
+<text class="g1s" x="345" y="96">kernel: kinematics</text>
+<g><rect class="g1b" x="460" y="84" width="40" height="18" rx="3"/><rect class="g1b" x="505" y="84" width="40" height="18" rx="3"/><rect class="g1b" x="550" y="84" width="40" height="18" rx="3"/><rect class="g1b" x="595" y="84" width="40" height="18" rx="3"/><text class="g1s" x="640" y="97">…</text></g>
+<text class="g1s" x="345" y="126">kernel: collision</text>
+<g><rect class="g1b" x="460" y="114" width="40" height="18" rx="3"/><rect class="g1b" x="505" y="114" width="40" height="18" rx="3"/><rect class="g1b" x="550" y="114" width="40" height="18" rx="3"/><rect class="g1b" x="595" y="114" width="40" height="18" rx="3"/><text class="g1s" x="640" y="127">…</text></g>
+<text class="g1s" x="345" y="156">kernel: solver</text>
+<text class="g1s" x="345" y="170">(iterations)</text>
+<g><rect class="g1b" x="460" y="144" width="40" height="18" rx="3"/><rect class="g1b" x="505" y="144" width="40" height="40" rx="3"/><rect class="g1b" x="550" y="144" width="40" height="24" rx="3"/><rect class="g1c" x="595" y="144" width="40" height="62" rx="3"/><text class="g1s" x="640" y="157">…</text></g>
+<path class="g1d" d="M455 210 L660 210"/><text class="g1s" x="430" y="225">next kernel waits for the slowest world</text>
+<text class="g1s" x="345" y="246">kernel: integrate</text>
+<g><rect class="g1b" x="460" y="234" width="40" height="18" rx="3"/><rect class="g1b" x="505" y="234" width="40" height="18" rx="3"/><rect class="g1b" x="550" y="234" width="40" height="18" rx="3"/><rect class="g1b" x="595" y="234" width="40" height="18" rx="3"/><text class="g1s" x="640" y="247">…</text></g>
+<text class="g1s" x="466" y="270">w0</text><text class="g1s" x="511" y="270">w1</text><text class="g1s" x="556" y="270">w2</text><text class="g1s" x="601" y="270">w3</text>
+<!-- data layout -->
+<text class="g1t" x="15" y="300">Data: every array gets a leading world dimension</text>
+<rect class="g1b" x="15" y="310" width="300" height="88" rx="6"/>
+<text class="g1s" x="27" y="330">CPU MjData.qpos: (nq,) = (7,), float64</text>
+<text class="g1s" x="27" y="352">Warp data.qpos: (nworld, nq), float32</text>
+<text class="g1s" x="27" y="374">MJX vmapped qpos: (nworld, nq), float32</text>
+<text class="g1s" x="27" y="392">row i = world i; model fields shared: (1, …)</text>
+<rect class="g1b" x="345" y="310" width="320" height="88" rx="6"/>
+<text class="g1t" x="357" y="330">One GPU step costs about</text>
+<text class="g1s" x="357" y="350">a fixed launch/latency part (tens of kernels)</text>
+<text class="g1s" x="357" y="368">+ work × worlds ÷ (thousands of GPU cores)</text>
+<text class="g1s" x="357" y="388">→ few worlds: slow;  many worlds: very fast</text>
+</svg>
+<figcaption>CPU simulation runs each world through the whole step; GPU simulation runs each stage of the step for all
+worlds at once, in lockstep.</figcaption></figure>
+
+<p>Two consequences follow directly from the picture, and they shape the rest of this chapter:</p>
+<ul>
+<li><strong>The model is the same for every world.</strong> Every world has the same geoms, the same candidate
+collision pairs and the same array sizes. You can give worlds different <em>values</em> (masses, friction, gains —
+"domain randomization", lessons 16.5 and 16.8), but not a different structure.</li>
+<li><strong>The batch moves at the pace of its slowest world.</strong> If one world has 30 contacts and needs 50 solver
+iterations, every other world waits. GPU-friendly models (lessons
+<a href="16-02-anatomy-of-mjx-models.html">16.2</a> and <a href="16-04-gpu-friendly-models.html">16.4</a>) are about
+making the worst world cheap.</li>
+</ul>
+
+<h2>What a batch looks like in memory</h2>
+
+<p>Let's look at real shapes. This script makes 4,096 worlds of the GPU-friendly quadrotor from lesson 16.4 in MuJoCo
+Warp and in MJX. (It uses the GPU, so run it through the course's lock script:
+<code>.venv\Scripts\python.exe tools\run_heavy.py examples\ch16\data_layout.py</code>.)</p>
+
+<pre data-file="examples/ch16/data_layout.py"><code class="language-python"># check_site: skip   (uses the GPU; run it with tools/run_heavy.py)
+"""Lesson 16.1: what "one model, many worlds" looks like in memory, in MuJoCo Warp and in MJX."""
+from pathlib import Path
+
+import jax
+import jax.numpy as jnp
+import mujoco
+import warp as wp
+
+wp.config.log_level = wp.LOG_WARNING     # no line per compiled GPU module
+import mujoco_warp as mjw  # noqa: E402
+from mujoco import mjx  # noqa: E402
+
+XML = Path(__file__).resolve().parent / "quadrotor_gpu.xml"
+NWORLD = 4096
+m = mujoco.MjModel.from_xml_path(str(XML))
+d = mujoco.MjData(m)
+print(f"CPU   MjData.qpos       {d.qpos.shape}  {d.qpos.dtype}   (one world)")
+
+# MuJoCo Warp: one Model shared by all worlds, one Data whose arrays start with the world index
+mw = mjw.put_model(m)
+dw = mjw.make_data(m, nworld=NWORLD, nconmax=8, njmax=32)
+print(f"Warp  data.qpos         {dw.qpos.shape}  {dw.qpos.dtype.__name__}  on {dw.qpos.device}")
+print(f"Warp  data.ctrl         {dw.ctrl.shape}")
+print(f"Warp  data.sensordata   {dw.sensordata.shape}")
+print(f"Warp  model.body_mass   {mw.body_mass.shape}   &lt;- leading 1: shared by every world")
+mw_dr = mjw.put_model(m, batch_sizes={"body_mass": NWORLD})
+print(f"Warp  model.body_mass   {mw_dr.body_mass.shape}   &lt;- with batch_sizes: one row per world")
+
+# MJX: the same idea, but the batch dimension is added by jax.vmap
+mx = mjx.put_model(m)
+batch = jax.vmap(lambda i: mjx.make_data(mx))(jnp.arange(NWORLD))
+print(f"MJX   batch.qpos        {batch.qpos.shape}  {batch.qpos.dtype}  on {batch.qpos.devices()}")
+print(f"MJX   model.body_mass   {mx.body_mass.shape}   &lt;- not batched unless you vmap over it")</code></pre>
+
+<pre class="output">CPU   MjData.qpos       (7,)  float64   (one world)
+Warp  data.qpos         (4096, 7)  float32  on cuda:0
+Warp  data.ctrl         (4096, 4)
+Warp  data.sensordata   (4096, 17)
+Warp  model.body_mass   (1, 2)   &lt;- leading 1: shared by every world
+Warp  model.body_mass   (4096, 2)   &lt;- with batch_sizes: one row per world
+MJX   batch.qpos        (4096, 7)  float32  on {CpuDevice(id=0)}
+MJX   model.body_mass   (2,)   &lt;- not batched unless you vmap over it</pre>
+
+<p>What you see:</p>
+<ul>
+<li>MuJoCo Warp's <code>make_data</code> allocates <strong>one</strong> <code>Data</code> object for all worlds. Every
+state array has the world index first: <code>qpos</code> is 4096 × 7, <code>sensordata</code> 4096 × 17. Row
+<code>i</code> is world <code>i</code>. The arrays live in GPU memory (<code>cuda:0</code>) and are 32-bit floats.</li>
+<li>The <code>Model</code> is shared. Model arrays have a leading dimension of 1, which Warp reads as "the same for every
+world". With <code>put_model(m, batch_sizes={"body_mass": 4096})</code> that dimension becomes 4096: one mass per
+world. (Warp actually indexes <code>field[world % size]</code>, so a batch of 8 masses would be cycled over the
+worlds.)</li>
+<li>MJX has no separate batched Data type. You write the code for one world and <code>jax.vmap</code> adds the leading
+dimension — here to the output of <code>make_data</code>. The model stays unbatched unless you vmap over it too.</li>
+<li>There is no <code>data.joint("root")</code> named access on the GPU: you index arrays (<code>dw.qpos[:, 2]</code> is
+the height of every drone). <code>model.joint("root").qposadr</code> on the CPU model tells you which column.</li>
+</ul>
+
+<h2>Kernels and compilation: why the first step is slow</h2>
+
+<p>MuJoCo Warp is written in Python, but its functions are decorated with <code>@wp.kernel</code>. The first time a
+kernel is needed, NVIDIA Warp translates it to CUDA C++, compiles it to GPU machine code and stores the result in a
+kernel cache on disk (the path is printed when Warp starts, e.g.
+<code>C:\Users\you\AppData\Local\NVIDIA\warp\Cache\1.20.0</code>). Many kernels are generated per model — specialized
+for its geom pairs, its <code>ls_iterations</code>, its cone type — so a new model often means new kernels. JAX does the
+same at a different level: <code>jax.jit</code> traces your Python function once into a graph, and the XLA compiler
+turns the whole graph into machine code. A JAX program is compiled again whenever an input <em>shape</em> changes — a
+different <code>nworld</code>, for example.</p>
+
+<p><code>gpu_costs.py</code> measures this for MuJoCo Warp. It runs a child process twice with a fresh, empty kernel
+cache: the first run compiles everything, the second loads from the cache. Each run also times a normal step, the same
+step replayed as a <strong>CUDA graph</strong>, and a step with a controller written in NumPy on the CPU.</p>
+
+<pre data-file="examples/ch16/gpu_costs.py"><code class="language-python"># check_site: skip   (compiles GPU kernels from scratch: about a minute; run it with tools/run_heavy.py)
+"""Lesson 16.1: where the time goes on a GPU -- compiling, launching and copying.
+
+Runs a child process twice with a brand-new, empty Warp kernel cache:
+  run 1 = cold cache (every GPU kernel is compiled), run 2 = warm cache (kernels are loaded from disk).
+Each child times, for the GPU quadrotor with 4096 worlds:
+  the first mjw.step, a normal mjw.step, one CUDA-graph launch, and one step with a controller
+  running on the CPU (copy state GPU -&gt; CPU, compute ctrl with NumPy, copy ctrl CPU -&gt; GPU).
+"""
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+XML = Path(__file__).resolve().parent / "quadrotor_gpu.xml"
+NWORLD = 4096
+
+
+def child(cache_dir):
+    t0 = time.perf_counter()
+    import mujoco
+    import numpy as np
+    import warp as wp
+    wp.config.kernel_cache_dir = cache_dir          # must be set before Warp initialises
+    wp.config.log_level = wp.LOG_WARNING            # no line per compiled kernel module
+    import mujoco_warp as mjw
+
+    def timed(fn, n=1, repeat=1):
+        """Average time of one fn() call; best of `repeat` tries (the GPU may be shared)."""
+        best = float("inf")
+        for _ in range(repeat):
+            wp.synchronize()
+            t = time.perf_counter()
+            for _ in range(n):
+                fn()
+            wp.synchronize()
+            best = min(best, (time.perf_counter() - t) / n)
+        return best
+
+    m = mujoco.MjModel.from_xml_path(str(XML))
+    mw = mjw.put_model(m)
+    dw = mjw.make_data(m, nworld=NWORLD, nconmax=8, njmax=32)
+    mjw.reset_data_keyframe(mw, dw, 0)
+    print(f"  import + put_model + make_data : {time.perf_counter() - t0:7.2f} s")
+    print(f"  first mjw.step                 : {timed(lambda: mjw.step(mw, dw)):7.2f} s")
+    print(f"  later mjw.step (Python launch) : {timed(lambda: mjw.step(mw, dw), 100, 5) * 1e3:7.3f} ms")
+    with wp.ScopedCapture() as cap:
+        mjw.step(mw, dw)
+    print(f"  CUDA graph launch of one step  : {timed(lambda: wp.capture_launch(cap.graph), 100, 5) * 1e3:7.3f} ms")
+
+    def cpu_controller():
+        z = dw.qpos.numpy()[:, 2]                   # GPU -&gt; CPU copy (waits for the GPU to finish)
+        vz = dw.qvel.numpy()[:, 2]
+        thrust = 2.2416 + 2.0 * (1.0 - z) - 1.0 * vz  # a PD altitude controller in NumPy, all worlds
+        dw.ctrl.assign(np.repeat(thrust[:, None], 4, axis=1).astype(np.float32))  # CPU -&gt; GPU copy
+
+    def step_with_cpu_controller():
+        cpu_controller()
+        wp.capture_launch(cap.graph)
+    print(f"  controller on the CPU alone    : {timed(cpu_controller, 100, 5) * 1e3:7.3f} ms")
+    print(f"  graph step + CPU controller    : {timed(step_with_cpu_controller, 100, 5) * 1e3:7.3f} ms")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--child":
+        child(sys.argv[2])
+    else:
+        print(f"model: {XML.name}, nworld = {NWORLD}")
+        with tempfile.TemporaryDirectory() as cache:
+            for label in ("run 1: empty kernel cache (cold)", "run 2: same cache again (warm)"):
+                print(label)
+                subprocess.run([sys.executable, __file__, "--child", cache], check=True)</code></pre>
+
+<pre class="output">model: quadrotor_gpu.xml, nworld = 4096
+run 1: empty kernel cache (cold)
+  import + put_model + make_data :    5.44 s
+  first mjw.step                 :   16.24 s
+  later mjw.step (Python launch) :   8.235 ms
+  CUDA graph launch of one step  :   0.854 ms
+  controller on the CPU alone    :   0.403 ms
+  graph step + CPU controller    :   1.272 ms
+run 2: same cache again (warm)
+  import + put_model + make_data :    5.43 s
+  first mjw.step                 :    0.56 s
+  later mjw.step (Python launch) :   8.165 ms
+  CUDA graph launch of one step  :   0.815 ms
+  controller on the CPU alone    :   0.384 ms
+  graph step + CPU controller    :   1.202 ms</pre>
+
+<p>Reading it:</p>
+<ul>
+<li><strong>Compilation.</strong> With an empty cache, the first step took 16.2 s: Warp compiled several dozen kernel
+modules, even for this small drone with only primitive colliders. The second process found them in the cache and
+needed 0.56 s to load them. That is the "slow first step" you saw in lesson 13.5.</li>
+<li><strong>Launch overhead.</strong> A normal <code>mjw.step</code> called from Python took about 8 ms. One step
+launches dozens of kernels one after the other, and every launch goes through Python and the CUDA driver. Recorded once
+with <code>wp.ScopedCapture()</code> as a CUDA graph and replayed with <code>wp.capture_launch</code>, the same step —
+physics for all 4,096 drones included — took about 0.82 ms, ten times faster. This is why every fast MuJoCo Warp
+loop in this chapter uses a graph.</li>
+</ul>
+<p>(Timings are the best of 5 repetitions of 100 steps; expect them to vary by 10–20 % between runs.)</p>
+
+<div class="callout tip"><div class="callout-title">Tip</div><p>Because of the kernel cache, time your GPU programs on
+their second run, and never time the first <code>step</code> call in a script. Delete the cache
+(<code>wp.clear_kernel_cache()</code>, or the folder) after upgrading <code>mujoco-warp</code> or
+<code>warp-lang</code>, as the MuJoCo Warp docs recommend. Models with many convex collision pairs compile much longer
+than this drone: in lesson 13.5 the full Go2 took minutes the first time.</p></div>
+
+<h2>float32 instead of float64</h2>
+
+<p>CPU MuJoCo computes in 64-bit floats (<code>float64</code>, about 16 significant digits). MuJoCo Warp computes in
+32-bit floats (<code>float32</code>, about 7 digits), and so does MJX by default — GPUs are many times faster at 32-bit
+arithmetic and the arrays take half the memory. Seven digits sound like plenty, until you look at what they mean for a
+simulator:</p>
+
+<pre data-file="examples/ch16/float32_vs_float64.py"><code class="language-python">"""Lesson 16.1: what changes when a simulator computes in float32 (GPU) instead of float64 (CPU MuJoCo)."""
+import numpy as np
+
+# 1) How finely can each type resolve a position? (the gap to the next representable number)
+for x in (1.0, 100.0, 10_000.0):
+    print(f"near {x:&gt;8,.0f} m: float64 step = {np.spacing(np.float64(x)):.1e} m,"
+          f"  float32 step = {np.spacing(np.float32(x)):.1e} m")
+
+# 2) Small increments vanish: a 1 micrometre move at 100 m from the origin
+x32, x64 = np.float32(100.0), np.float64(100.0)
+print("100 m + 1 um, float32:", x32 + np.float32(1e-6) - x32, " float64:", x64 + 1e-6 - x64)
+
+# 3) Rounding errors accumulate: add the timestep 0.002 s one million times (2000 s of simulated time)
+t32, t64 = np.float32(0.0), 0.0
+dt32 = np.float32(0.002)
+for _ in range(1_000_000):
+    t32 += dt32
+    t64 += 0.002
+print(f"time after 1e6 steps: float32 = {t32:.4f} s, float64 = {t64:.10f} s (exact: 2000)")</code></pre>
+
+<pre class="output">near        1 m: float64 step = 2.2e-16 m,  float32 step = 1.2e-07 m
+near      100 m: float64 step = 1.4e-14 m,  float32 step = 7.6e-06 m
+near   10,000 m: float64 step = 1.8e-12 m,  float32 step = 9.8e-04 m
+100 m + 1 um, float32: 0.0  float64: 9.999999974752427e-07
+time after 1e6 steps: float32 = 1982.2831 s, float64 = 1999.9999999665 s (exact: 2000)</pre>
+
+<ul>
+<li>A position near 100 m can only change in steps of about 8 µm in float32; a 1 µm move simply disappears. Keep
+your worlds near the origin — a drone swarm should not fly kilometres away from <code>(0, 0, 0)</code>.</li>
+<li>Rounding errors accumulate. Adding the 2 ms timestep a million times gives 1982 s instead of 2000 s. MuJoCo Warp's
+<code>data.time</code> is a float32 too, so in very long runs don't trust it as a clock; RL episodes are short and
+reset it.</li>
+<li>Results differ from the CPU after a few steps, by about the size of float32 rounding, and contacts or chaotic
+motions amplify that. "GPU and CPU agree" therefore means "agree within a tolerance" — lesson
+<a href="16-06-verify-gpu-vs-cpu.html">16.6</a> is about choosing it. On the CPU, JAX can switch to float64 with
+<code>jax.config.update("jax_enable_x64", True)</code>, useful when you debug MJX against MuJoCo.</li>
+</ul>
+
+<div class="callout mj4"><div class="callout-title">MuJoCo 4 note</div><p>MuJoCo Warp also clamps the solver
+<code>tolerance</code> to at least 1e-6 (float32 cannot do much better), and its
+documentation warns that solver settings, collision detection and very small friction values can be sensitive to the
+lower precision. Models tuned carefully on the CPU may need small adjustments.</p></div>
+
+<h2>Host and device: copies are the bottleneck</h2>
+
+<p>The CPU and its RAM are the <strong>host</strong>; the GPU and its memory are the <strong>device</strong>. They are
+connected by the PCIe bus, which is fast for large transfers but has a high fixed cost per transfer, and every transfer
+also forces the CPU to wait until the GPU has finished its queued work (a <em>synchronization</em>). In the last line
+of each <code>gpu_costs.py</code> run, the GPU still did the same physics, but every step the script copied
+<code>qpos</code> and <code>qvel</code> to the host with <code>.numpy()</code>, computed thrusts with NumPy and
+copied them back with <code>.assign()</code>.</p>
+
+<p>The controller alone — two small copies to the host, a few NumPy operations, one copy back — took about 0.39 ms,
+almost half of the 0.82 ms the GPU needed for the physics of all 4,096 drones. Together: 1.2 ms per step. The round
+trip made every step about 50 % slower, for arrays of only 4,096 × 7 numbers. It is not the bytes that cost, it is the waiting:
+<code>.numpy()</code> blocks until the GPU has finished, the GPU sits idle while NumPy computes, and
+<code>assign</code> adds another transfer before the next step can start. With a neural-network policy on the CPU
+instead of three lines of NumPy, it gets much worse.</p>
+
+<p>The rule for fast GPU simulation follows: <strong>keep the loop on the device</strong>. Observations, rewards,
+resets and ideally the policy network itself should be computed by GPU code (Warp kernels, JAX, or PyTorch on CUDA)
+reading the simulator's arrays directly; copy to the host only what you need to log or plot, and only every so often.
+Lesson <a href="16-05-batched-scripts.html">16.5</a> shows how to write such loops.</p>
+
+<h2>Three ways to simulate many worlds</h2>
+
+<table>
+<tr><th></th><th>CPU MuJoCo (<code>rollout</code>, <code>batch</code>)</th><th>MJX (JAX)</th><th>MuJoCo Warp</th></tr>
+<tr><td>Runs on</td><td>CPU threads</td><td>CPU, GPU, TPU (GPU: Linux/WSL2 only)</td><td>NVIDIA GPU (native on Windows here)</td></tr>
+<tr><td>Precision</td><td>float64</td><td>float32 (float64 optional)</td><td>float32</td></tr>
+<tr><td>Code style</td><td>normal MuJoCo, named access</td><td>pure functions, immutable data, <code>jit</code>/<code>vmap</code></td><td>batched arrays updated in place, CUDA graphs</td></tr>
+<tr><td>Compilation</td><td>none</td><td>XLA, per function and input shape</td><td>Warp kernels, cached on disk</td></tr>
+<tr><td>Gradients</td><td>finite differences</td><td>yes, <code>jax.grad</code></td><td>no</td></tr>
+<tr><td>Features</td><td>everything</td><td>most; fewest (lesson 16.3)</td><td>almost everything (lesson 16.3)</td></tr>
+<tr><td>Contacts</td><td>cheap, only real contacts cost</td><td>every candidate pair costs every step</td><td>real contacts + a broad-phase test per pair</td></tr>
+<tr><td>Best for</td><td>tens to hundreds of worlds, debugging, any model</td><td>differentiable sim, JAX/Brax pipelines, TPUs</td><td>thousands of worlds, contact-rich RL</td></tr>
+</table>
+
+<p><code>mujoco.batch.Batch</code> is new in recent MuJoCo versions and deserves a sentence: it keeps
+<code>nsim</code> simulations of one model on a CPU thread pool, with live <code>(nsim, …)</code> NumPy views of their
+state — the CPU counterpart of a GPU Data object:</p>
+
+<pre data-label="mujoco.batch in four lines (adapted from its docstring)"><code class="language-python">batch = Batch(model, nsim=1024, nthread=8)
+qpos, ctrl = batch.bind("qpos"), batch.bind("ctrl")   # live (nsim, nq) and (nsim, nu) arrays
+ctrl[:] = policy(qpos)
+batch.step()                                         # every simulation advances one step</code></pre>
+
+<h2>When does the GPU win?</h2>
+
+<p>The last experiment sweeps <code>nworld</code> from 1 to 4,096 and compares three ways of stepping that many
+worlds: one CPU thread with <code>mj_step</code> in a loop (its speed doesn't depend on the number of worlds),
+<code>mujoco.batch.Batch</code> on all 16 CPU threads, and MuJoCo Warp with a CUDA graph. Two models: the GPU
+quadrotor hovering (no contacts) and the full Go2 collapsing onto the floor (many contacts, many convex pairs).</p>
+
+<pre data-file="examples/ch16/nworld_sweep.py"><code class="language-python"># check_site: skip   (GPU benchmark, ~2-4 minutes; run it with tools/run_heavy.py)
+"""Lesson 16.1: throughput (simulation steps per second) versus the number of worlds.
+
+Two models: the GPU-friendly quadrotor of lesson 16.4 hovering in the air (no contacts) and the
+full Unitree Go2 collapsing onto the floor with zero torque (many contacts, many convex pairs).
+For each nworld we time three ways of stepping nworld independent copies:
+  CPU 1 thread : plain mj_step in a Python loop, one world after the other
+  CPU batch    : mujoco.batch.Batch on all CPU threads, one batch.step() call per step
+  GPU Warp     : MuJoCo Warp, one CUDA-graph launch steps all worlds at once
+Saves site/img/ch16/nworld_sweep.png.
+"""
+import os
+import time
+from pathlib import Path
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+import mujoco  # noqa: E402
+import numpy as np  # noqa: E402
+import warp as wp  # noqa: E402
+
+wp.config.log_level = wp.LOG_WARNING
+import mujoco_warp as mjw  # noqa: E402
+from mujoco.batch import Batch  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[2]
+MODELS = {"quadrotor_gpu (no contacts)": (ROOT / "examples/ch16/quadrotor_gpu.xml", 8, 32, 4096),
+          "Go2 full model (contacts)": (ROOT / "third_party/mujoco_menagerie/unitree_go2/scene.xml", 32, 192, 2048)}
+NWORLDS = [1, 4, 16, 64, 256, 1024, 2048, 4096]
+NTHREAD = os.cpu_count()
+
+
+def cpu_one_thread(m, nsteps=2000):
+    d = mujoco.MjData(m)
+    mujoco.mj_resetDataKeyframe(m, d, 0)
+    t0 = time.perf_counter()
+    for _ in range(nsteps):
+        mujoco.mj_step(m, d)
+    return nsteps / (time.perf_counter() - t0)       # does not depend on nworld: worlds run one by one
+
+
+def cpu_batch(m, nworld, nsteps):
+    batch = Batch(m, nsim=nworld, nthread=NTHREAD)    # nworld simulations on a CPU thread pool
+    batch.reset(keyframe=0)
+    batch.step()                                       # warm-up
+    t0 = time.perf_counter()
+    for _ in range(nsteps):
+        batch.step()                                   # every simulation advances one step
+    return nworld * nsteps / (time.perf_counter() - t0)
+
+
+def gpu_warp(m, nworld, nconmax, njmax, nsteps=200):
+    mw = mjw.put_model(m)
+    dw = mjw.make_data(m, nworld=nworld, nconmax=nconmax, njmax=njmax)
+    mjw.reset_data_keyframe(mw, dw, 0)
+    mjw.step(mw, dw)                                   # compiles / loads the kernels
+    with wp.ScopedCapture() as capture:                # record one step as a CUDA graph
+        mjw.step(mw, dw)
+    wp.synchronize()
+    t0 = time.perf_counter()
+    for _ in range(nsteps):
+        wp.capture_launch(capture.graph)
+    wp.synchronize()                                   # wait until the GPU has really finished
+    return nworld * nsteps / (time.perf_counter() - t0)
+
+
+fig, axes = plt.subplots(1, 2, figsize=(7.6, 3.4), dpi=110, sharey=True)
+print(f"GPU: {wp.get_device('cuda:0').name}, CPU threads: {NTHREAD}")
+for ax, (name, (path, nconmax, njmax, maxworld)) in zip(axes, MODELS.items()):
+    m = mujoco.MjModel.from_xml_path(str(path))
+    one = cpu_one_thread(m)
+    print(f"\n{name}   CPU 1 thread: {one:,.0f} steps/s")
+    print(f"{'nworld':&gt;7s} {'CPU batch':&gt;14s} {'GPU Warp':&gt;14s}   GPU/CPU")
+    rows = []
+    for nworld in [n for n in NWORLDS if n &lt;= maxworld]:
+        cpu = cpu_batch(m, nworld, nsteps=max(20, 20000 // nworld))
+        gpu = gpu_warp(m, nworld, nconmax, njmax)
+        rows.append((nworld, cpu, gpu))
+        print(f"{nworld:7d} {cpu:14,.0f} {gpu:14,.0f}   {gpu / cpu:6.2f}x")
+    n, cpu, gpu = np.array(rows).T
+    ax.loglog(n, np.full_like(n, one), "k--", label="CPU, 1 thread")
+    ax.loglog(n, cpu, "o-", label=f"CPU Batch, {NTHREAD} threads")
+    ax.loglog(n, gpu, "s-", label="GPU, MuJoCo Warp")
+    ax.set_title(name, fontsize=9)
+    ax.set_xlabel("number of worlds (nworld)")
+    ax.grid(True, which="both", alpha=0.3)
+axes[0].set_ylabel("simulation steps per second")
+axes[0].legend(fontsize=8)
+fig.tight_layout()
+out = ROOT / "site/img/ch16/nworld_sweep.png"
+fig.savefig(out)
+print("\nsaved", out.relative_to(ROOT))
+print(f"peak GPU memory used by Warp arrays: {wp.get_mempool_used_mem_high('cuda:0') / 2**20:.0f} MiB")</code></pre>
+
+<pre class="output">GPU: NVIDIA GeForce RTX 3050 Ti Laptop GPU, CPU threads: 16
+
+quadrotor_gpu (no contacts)   CPU 1 thread: 250,608 steps/s
+ nworld      CPU batch       GPU Warp   GPU/CPU
+      1        132,073          2,445     0.02x
+      4        423,677         10,075     0.02x
+     16        498,552         45,120     0.09x
+     64      1,465,176        199,360     0.14x
+    256      1,926,019        668,744     0.35x
+   1024      1,646,660      2,356,645     1.43x
+   2048      2,014,846      3,857,491     1.91x
+   4096      1,793,475      4,939,576     2.75x
+
+Go2 full model (contacts)   CPU 1 thread: 35,567 steps/s
+ nworld      CPU batch       GPU Warp   GPU/CPU
+      1         13,200          1,349     0.10x
+      4         96,799          6,825     0.07x
+     16        195,691         30,691     0.16x
+     64        227,619        112,630     0.49x
+    256        373,432        253,238     0.68x
+   1024        380,556        334,864     0.88x
+   2048        320,228        358,786     1.12x
+
+saved site\img\ch16\nworld_sweep.png
+peak GPU memory used by Warp arrays: 521 MiB</pre>
+
+<figure><img src="../img/ch16/nworld_sweep.png" alt="Log-log plot of simulation steps per second versus number of worlds for one CPU thread, CPU batch on 16 threads and MuJoCo Warp, for the quadrotor and for the Go2" width="660"><figcaption>Throughput against the number of worlds (both axes logarithmic).</figcaption></figure>
+
+<p>Three things to read from the plot:</p>
+<ul>
+<li><strong>The GPU line first rises in proportion to <code>nworld</code>.</strong> Four times the worlds, four times
+the steps per second — because one GPU step takes about the same time whatever the number of worlds: 0.4 ms for 1
+drone (2,445 steps/s), still only 0.43 ms for 1,024 drones (1,024 / 2.36 M). That fixed cost is the dozens of kernels
+per step, each with its launch latency. With one world, the GPU is 100 times slower than a single CPU thread.</li>
+<li><strong>Then it bends.</strong> From 2,048 to 4,096 drones the step time grows from 0.53 to 0.83 ms: the GPU's
+cores are starting to be busy. 4,096 drones still give 4.9 M steps/s, and the arrays used only 521 MiB of GPU
+memory.</li>
+<li><strong>The CPU batch line flattens</strong> once all 16 threads are busy, at roughly 1.6–2.0 M steps/s for the
+drone and 0.32–0.38 M for the Go2 (CPU numbers vary by ±20 % between runs).</li>
+<li><strong>They cross between 256 and 1,024 worlds for the drone</strong>: the GPU is 1.4× faster at 1,024, 1.9× at
+2,048 and 2.75× at 4,096. The contact-heavy Go2, with its convex pairs, is harder for the GPU: it only overtakes the
+CPU at 2,048 worlds (1.1×). These match lesson 13.5's measurements (X2 drone 4.2 M steps/s and Go2 0.41 M at 2,048
+worlds).</li>
+</ul>
+
+<p>So, when does each win? <strong>The CPU wins</strong> with few worlds (below roughly a thousand on this laptop),
+for contact-heavy models full of convex or mesh pairs, when you need float64 or a feature the GPU backends lack, and
+whenever you are debugging. <strong>The GPU wins</strong> with thousands of worlds of a model with cheap contacts — and
+only if the rest of the loop (observations, rewards, policy) stays on the GPU too.</p>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div><p>For your drone experiments this gives a
+simple rule. Developing a controller, debugging a reward, a handful of environments: stay on the CPU, it is faster and
+easier. Training PPO with thousands of drones in parallel: MuJoCo Warp, with physics, observations and the policy all
+on the GPU — that is the RL course's setup, and lesson 16.8's project.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>In MuJoCo Warp, what is the shape of
+<code>data.ctrl</code> for 2,048 Go2 robots (12 actuators), and of <code>model.body_mass</code> if you didn't pass
+<code>batch_sizes</code>?</p>
+<details class="solution"><summary>Show Solution</summary><p><code>data.ctrl</code> is (2048, 12): one row per world.
+<code>model.body_mass</code> is (1, nbody): the leading 1 means one value shared by all worlds.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>Your script calls <code>mjw.step</code> once and measures
+16 s. Then you time 100 more steps and get 8 ms each. Explain.</p>
+<details class="solution"><summary>Show Solution</summary><p>The first call compiles (or loads from the disk cache)
+the GPU kernels the model needs. Later calls only launch them. Always time after a warm-up step.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>Why does a GPU simulator use float32, and name two
+practical consequences for a drone simulation.</p>
+<details class="solution"><summary>Show Solution</summary><p>GPUs are much faster at 32-bit arithmetic and the arrays
+use half the memory. Consequences: positions far from the origin lose resolution (about 8 µm at 100 m), so keep the
+drones near the origin; results drift from the float64 CPU simulation, so GPU–CPU comparisons need tolerances; and
+<code>data.time</code> accumulates rounding error over very long runs.</p></details></div>
+
+<div class="question"><p><strong>Question #4</strong></p><p>A friend runs MuJoCo Warp with 64 worlds and finds it
+slower than the CPU. Is MuJoCo Warp broken?</p>
+<details class="solution"><summary>Show Solution</summary><p>No. A GPU step has a fixed cost (dozens of kernel
+launches and their latency) whatever the number of worlds, so with 64 worlds most of the GPU is idle. The sweep in this
+lesson shows the GPU overtaking 16 CPU threads only at around a thousand worlds or more for this laptop. Use more worlds,
+or the CPU.</p></details></div>
+
+<div class="question"><p><strong>Question #5</strong></p><p>What is wrong with this training loop, performance-wise?
+<code>for t in range(T): mjw.step(m, d); obs = d.qpos.numpy(); act = policy(obs); d.ctrl.assign(act)</code></p>
+<details class="solution"><summary>Show Solution</summary><p>Every step copies the state to the host and the action
+back, and each copy forces the CPU to wait for the GPU. The physics is fast, the round trips are not. Keep the
+observation, the policy and the action on the GPU (for example PyTorch on CUDA reading Warp arrays without copies), and
+capture the step as a CUDA graph.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

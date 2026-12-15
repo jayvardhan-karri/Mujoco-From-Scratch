@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="10.8">
+<article class="lesson">
+
+<p>You've now written PD controllers, gravity compensation, computed torque, impedance and operational-space control.
+Those are a handful of points on a big map. Your control classes, papers and the drone and RL communities will throw
+dozens of names at you: LQR, MPC, iLQR, MPPI, geometric control, minimum snap, whole-body control… This lesson is that
+map. For each family you get the intuition in one paragraph, when it is the right tool, where it appears in this course,
+and one or two links to go deeper. It isn't a substitute for a course — it is a guide for choosing what to learn next.</p>
+
+<h2>Your priorities</h2>
+
+<table>
+<tr><th>If you work on…</th><th>Learn these first</th></tr>
+<tr><td><strong>Drones</strong></td><td>Cascaded PID → LQR → geometric SE(3) control → MPC (plus
+minimum-snap trajectories)</td></tr>
+<tr><td><strong>Manipulation</strong></td><td>IK → computed torque → OSC / impedance control</td></tr>
+<tr><td><strong>Learning-based control</strong></td><td>RL, with MPC / sampling-based planning as the model-based
+counterpart</td></tr>
+</table>
+
+<h2>Three free textbooks</h2>
+<ul>
+<li><strong>Åström &amp; Murray, <em>Feedback Systems</em></strong> — <a href="https://fbswiki.org">fbswiki.org</a>. Classical and
+state-space control for engineers: PID, stability, frequency response, state feedback. The friendliest starting point.</li>
+<li><strong>Lynch &amp; Park, <em>Modern Robotics</em></strong> —
+<a href="http://hades.mech.northwestern.edu/index.php/Modern_Robotics">book page with free PDF and videos</a>. Kinematics,
+Jacobians, dynamics, motion planning and robot control: the textbook companion to chapters 9–10.</li>
+<li><strong>Tedrake, <em>Underactuated Robotics</em></strong> — <a href="https://underactuated.mit.edu">underactuated.mit.edu</a>.
+Optimal control, LQR, trajectory optimization, MPC and learning for robots that can't simply cancel their dynamics —
+which includes quadrotors.</li>
+</ul>
+
+<h2>Feedback on errors</h2>
+
+<h3>PID (with anti-windup)</h3>
+<p><strong>Intuition.</strong> Push in proportion to the error (P), resist the rate of change of the error (D, a damper), and
+accumulate the error over time to remove whatever steady offset is left (I). The integral is what fixes gravity sag when
+you <em>don't</em> have a model. <strong>Anti-windup</strong>: when the actuator saturates, the integral keeps growing while
+nothing moves, then causes a big overshoot; you stop integrating (or bleed it off) while saturated.
+<strong>When:</strong> almost every low-level loop in the world — motor currents, joint servos, drone rates. Model-free,
+three numbers to tune. <strong>In this course:</strong> PD in <a href="05-03-pd-controller.html">5.3</a>, Menagerie's
+position servos are PD (9.3), hover in <a href="11-03-hover.html">11.3</a>.
+<strong>Links:</strong> <a href="https://fbswiki.org">Feedback Systems</a> (PID chapter),
+<a href="https://en.wikipedia.org/wiki/Integral_windup">integral windup</a>.</p>
+
+<h3>Cascaded PID ★ drones</h3>
+<p><strong>Intuition.</strong> Nest loops from slow to fast: a position loop outputs a desired velocity, a velocity loop outputs
+a desired acceleration (i.e. a tilt and a thrust), an attitude loop outputs desired body rates, and a rate loop outputs
+motor torques. Each inner loop must be several times faster than the one around it, so the outer loop can treat it as
+"instant". <strong>When:</strong> the standard architecture of essentially every open-source flight controller.
+<strong>In this course:</strong> <a href="11-04-attitude-mixer.html">11.4</a> (attitude + mixer) and
+<a href="11-05-position-waypoints.html">11.5</a> (position). <strong>Links:</strong>
+<a href="https://docs.px4.io/main/en/flight_stack/controller_diagrams.html">PX4 controller diagrams</a>,
+<a href="https://docs.px4.io/main/en/config_mc/pid_tuning_guide_multicopter.html">PX4 multicopter PID tuning guide</a>.</p>
+
+<h2>Model-based feedback</h2>
+
+<h3>LQR (linear-quadratic regulator) ★ drones</h3>
+<p><strong>Intuition.</strong> Linearise the dynamics around an operating point (e.g. hover): ẋ = Ax + Bu. Write what you care
+about as a cost ∫(xᵀQx + uᵀRu)dt — Q says which errors matter, R how expensive control effort is. LQR gives the
+<em>optimal</em> gain matrix K for u = −Kx by solving a Riccati equation (one SciPy call:
+<code>scipy.linalg.solve_continuous_are</code> or <code>solve_discrete_are</code>). Instead of tuning a dozen PID gains you tune
+"how much do I care", and coupling between axes is handled automatically. <strong>When:</strong> any system that spends its
+time near one operating point: hover, balancing, a humanoid standing. <strong>MuJoCo:</strong> <code>mjd_transitionFD</code>
+computes the A and B matrices of a MuJoCo model by finite differences. <strong>Links:</strong> the official
+<a href="https://github.com/google-deepmind/mujoco/blob/main/python/LQR.ipynb">MuJoCo LQR notebook</a> (balances a humanoid on
+one foot; <a href="https://colab.research.google.com/github/google-deepmind/mujoco/blob/main/python/LQR.ipynb">open in
+Colab</a>), <a href="https://underactuated.mit.edu/lqr.html">Underactuated Robotics, LQR chapter</a>.</p>
+
+<h3>Computed torque (inverse-dynamics control) ★ manipulation</h3>
+<p><strong>Intuition.</strong> Use the model to cancel the nonlinear dynamics, τ = M(q)(q̈<sub>d</sub> + K<sub>p</sub>e +
+K<sub>d</sub>ė) + c(q, q̇), leaving a linear, decoupled error system you can tune like a textbook mass-spring-damper.
+<strong>When:</strong> fully actuated robots (arms) with a decent dynamic model and torque control.
+<strong>In this course:</strong> <a href="10-04-gravity-compensation.html">10.4</a> (and its 10.x exercise on model errors).
+<strong>Link:</strong> <a href="http://hades.mech.northwestern.edu/index.php/Modern_Robotics">Modern Robotics</a>, chapter 11.</p>
+
+<h3>Operational-space control (OSC) ★ manipulation</h3>
+<p><strong>Intuition.</strong> Computed torque for the hand instead of the joints: use the task-space mass matrix
+Λ = (JM⁻¹Jᵀ)⁻¹ so the end-effector behaves like a unit mass on a spring you design, and use leftover DoFs in the nullspace.
+<strong>When:</strong> torque-controlled arms doing Cartesian tasks; the base of most "whole-body" controllers.
+<strong>In this course:</strong> <a href="10-05-impedance-control.html">10.5</a>. <strong>Links:</strong> Khatib 1987,
+<a href="https://doi.org/10.1109/JRA.1987.1087068">IEEE J. Robotics and Automation</a>;
+<a href="https://github.com/kevinzakka/mjctrl">mjctrl</a> (minimal MuJoCo implementation).</p>
+
+<h3>Impedance and admittance control ★ manipulation</h3>
+<p><strong>Intuition.</strong> Don't control position or force — control the <em>relationship</em> between them: the robot
+behaves like a spring-damper around a target (impedance: measure motion, output force; admittance: measure force, output
+motion). <strong>When:</strong> any contact task: wiping, insertion, polishing, working next to people. Impedance needs torque
+control; admittance works on stiff position-controlled industrial arms with a force sensor. <strong>In this course:</strong>
+<a href="10-05-impedance-control.html">10.5</a> (pushing against a wall). <strong>Link:</strong> Hogan 1985,
+<a href="https://doi.org/10.1115/1.3140702">"Impedance Control: An Approach to Manipulation"</a>.</p>
+
+<h3>Geometric control on SE(3) ★ drones</h3>
+<p><strong>Intuition.</strong> A quadrotor's attitude lives on the rotation group, not in a vector space; Euler angles have
+singularities and quaternions have a double cover. Geometric controllers define attitude errors directly on rotation
+matrices (e<sub>R</sub> = ½(R<sub>d</sub>ᵀR − RᵀR<sub>d</sub>)<sup>∨</sup>) and come with stability proofs for almost all
+orientations — so they handle flips and aggressive manoeuvres that small-angle PID cannot. Structurally it is still a
+cascade: position error → desired thrust vector → desired attitude → torques (with an ω × Jω computed-torque term).
+<strong>When:</strong> agile drone flight, research quadrotor controllers. <strong>In this course:</strong> the attitude
+controller of chapter 11 is a good place to try it after PID. <strong>Links:</strong> Lee, Leok &amp; McClamroch (2010),
+<a href="https://doi.org/10.1109/CDC.2010.5717652">"Geometric tracking control of a quadrotor UAV on SE(3)"</a> (IEEE CDC) and
+the extended version on <a href="https://arxiv.org/abs/1003.2005">arXiv:1003.2005</a>.</p>
+
+<h3>Differential flatness and minimum-snap trajectories ★ drones</h3>
+<p><strong>Intuition.</strong> For a quadrotor, if you know the position trajectory (and yaw) and its derivatives up to the
+fourth (snap), you can compute <em>everything</em> else — attitude, thrust, body rates, motor commands — algebraically.
+These "flat outputs" turn planning into fitting smooth polynomials through waypoints; minimising snap gives trajectories
+that are easy on the motors (the drone cousin of the minimum-jerk profile in 9.3). Feed the derived accelerations and
+rates forward into a geometric or cascaded controller. <strong>When:</strong> planning fast, smooth drone flights through
+gates and waypoints. <strong>In this course:</strong> <a href="11-09-obstacle-course.html">11.9</a> is a natural place to
+try it. <strong>Link:</strong> Mellinger &amp; Kumar (2011),
+<a href="https://doi.org/10.1109/ICRA.2011.5980409">"Minimum snap trajectory generation and control for quadrotors"</a>
+(ICRA).</p>
+
+<h2>Optimisation-based control</h2>
+
+<h3>MPC (model predictive control) ★ drones</h3>
+<p><strong>Intuition.</strong> At every control step, use the model to plan the best sequence of controls over a short future
+horizon (say 1 s), subject to limits (thrust, joint ranges, obstacles), apply only the first control, then re-plan from
+the new state. Re-planning gives feedback; the horizon gives foresight; constraints are handled explicitly — something
+PID and LQR can't do. <strong>When:</strong> when constraints matter (actuator saturation, keep-out zones), for agile drones,
+legged locomotion, autonomous driving; cost is computation. <strong>Links:</strong>
+<a href="https://en.wikipedia.org/wiki/Model_predictive_control">overview</a>, and
+<a href="https://underactuated.mit.edu/trajopt.html">Underactuated Robotics, trajectory optimization</a> (the optimisation
+inside MPC).</p>
+
+<h3>iLQR / iLQG / DDP</h3>
+<p><strong>Intuition.</strong> Trajectory optimisation for nonlinear systems by repeated LQR: linearise the dynamics around the
+current trajectory guess, solve an LQR-like problem backwards in time for an improved control sequence, roll it forward,
+repeat. DDP (differential dynamic programming) uses second-order expansions; iLQR first-order; iLQG adds noise
+handling. They return not just a trajectory but also feedback gains along it. <strong>When:</strong> as the solver inside MPC
+for smooth problems, and for offline motion generation (a humanoid getting up). <strong>Links:</strong>
+<a href="https://underactuated.mit.edu/trajopt.html">Underactuated Robotics, trajectory optimization</a>;
+<a href="https://github.com/google-deepmind/mujoco_mpc">MuJoCo MPC</a> ships an iLQG planner.</p>
+
+<h3>Sampling-based MPC: MPPI and predictive sampling</h3>
+<p><strong>Intuition.</strong> Skip derivatives: sample hundreds of noisy control sequences, simulate each one with the model,
+and average them weighted by how good their cost was (MPPI), or simply keep the best (predictive sampling). Works with
+contacts and non-smooth costs, parallelises perfectly — a great fit for a fast simulator like MuJoCo, or many copies on a
+GPU. <strong>When:</strong> contact-rich or hard-to-differentiate tasks; quick prototyping of behaviours.
+<strong>Links:</strong> Williams et al., <a href="https://arxiv.org/abs/1707.02342">Information-theoretic MPC</a> (MPPI);
+Howell et al., <a href="https://arxiv.org/abs/2212.00541">Predictive Sampling: Real-time Behaviour Synthesis with
+MuJoCo</a>.</p>
+
+<h3>MuJoCo MPC (MJPC)</h3>
+<p><strong>What it is.</strong> DeepMind's open-source tool for real-time predictive control on MuJoCo models, with a GUI where
+you edit the cost terms and watch the robot re-plan live. It includes iLQG, gradient-descent and predictive-sampling
+planners and a collection of example tasks on different robots. <strong>When:</strong> to explore what MPC can do on
+your own model before writing one. <strong>Link:</strong>
+<a href="https://github.com/google-deepmind/mujoco_mpc">github.com/google-deepmind/mujoco_mpc</a>.</p>
+
+<h3>Whole-body control (WBC)</h3>
+<p><strong>Intuition.</strong> A humanoid or a legged manipulator must satisfy many tasks at once — keep balance, keep the feet
+planted, reach with the hand, look at the target — subject to torque limits and friction cones. WBC writes each task as
+a desired acceleration (OSC-style), then solves a small quadratic program every control step for the joint torques and
+contact forces that satisfy them by priority. <strong>When:</strong> humanoids, quadrupeds with arms, mobile manipulators.
+<strong>Links:</strong> the <a href="https://github.com/stack-of-tasks/tsid">TSID</a> library (task-space inverse dynamics),
+and Khatib's OSC paper above, which WBC generalises.</p>
+
+<h2>Learning-based control</h2>
+
+<h3>Reinforcement learning (RL)</h3>
+<p><strong>Intuition.</strong> Instead of designing the controller, define a reward and let an algorithm improve a neural-network
+policy by trial and error in simulation — millions of trials, which is why fast simulators like MuJoCo (and MJX / MuJoCo
+Warp on GPUs) matter so much. Policies can handle contact-rich, high-dimensional problems (legged locomotion, dexterous
+hands) where hand-designed controllers struggle; the costs are sample efficiency, reward design and the sim-to-real gap.
+In practice RL often sits <em>on top of</em> classical loops: a policy outputs joint targets for PD servos, or attitude
+commands for a drone's rate controller. <strong>In this course:</strong> chapter 13, starting with
+<a href="13-01-rl-in-one-page.html">13.1</a>. <strong>Links:</strong> <a href="https://spinningup.openai.com">Spinning Up in Deep
+RL</a>, Sutton &amp; Barto, <a href="http://incompleteideas.net/book/the-book-2nd.html">Reinforcement Learning: An
+Introduction</a> (free).</p>
+
+<h2>How the pieces fit</h2>
+
+<p>Real systems stack these methods in layers, slow and smart at the top, fast and simple at the bottom:</p>
+
+<table>
+<tr><th>Layer</th><th>Rate</th><th>Arm example</th><th>Drone example</th></tr>
+<tr><td>Task / mission logic</td><td>1–10 Hz</td><td>state machine (10.7), behaviour tree</td><td>mission modes, waypoints</td></tr>
+<tr><td>Planning</td><td>1–50 Hz</td><td>IK, MoveIt, MPC, RL policy</td><td>min-snap, MPC, RL policy</td></tr>
+<tr><td>Model-based control</td><td>100–1000 Hz</td><td>computed torque, OSC, impedance</td><td>geometric / LQR attitude &amp; position</td></tr>
+<tr><td>Low-level loops</td><td>1–10 kHz</td><td>joint PD / current loops</td><td>body-rate PID, ESC motor control</td></tr>
+</table>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div>
+<p>There is no "best" controller — there are layers and trade-offs. Model-free methods (PID) are robust but need tuning and
+can't plan; model-based methods (computed torque, LQR, OSC) are precise if the model is right; optimisation-based methods
+(MPC) handle constraints at a computational cost; learning handles complexity at a data cost. MuJoCo is useful at every
+layer: as the plant you test on, and as the model inside the controller (M, qfrc_bias, Jacobians, derivatives,
+rollouts).</p></div>
+
+<div class="callout ros2"><div class="callout-title">Looking ahead to ROS 2</div>
+<p>In ROS 2 these layers map onto packages: ros2_control controllers (joint PID, joint trajectory, admittance) at the bottom,
+MoveIt 2 for planning, and PX4 (via its ROS 2 bridge) for the whole drone stack. Knowing the algorithms lets you choose
+and tune those packages instead of treating them as black boxes.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>Your drone hovers 5 cm below its target altitude in steady state,
+with a PD altitude controller. Which term fixes it, and what problem must you guard against?</p>
+<details class="solution"><summary>Show Solution</summary><p>An integral term (or a better gravity feed-forward, m·g). Guard
+against integral windup — e.g. while the motors are saturated during take-off — with anti-windup (clamp or stop
+integrating when saturated).</p></details></div>
+<div class="question"><p><strong>Question #2</strong></p><p>Which method would you pick to make a drone fly a fast,
+smooth route through 10 gates, and which to make it follow that route?</p>
+<details class="solution"><summary>Show Solution</summary><p>Minimum-snap polynomial trajectories (using differential
+flatness) for the route; a geometric SE(3) or cascaded controller with the trajectory's accelerations as feed-forward to
+follow it. MPC is the alternative if you need constraints such as thrust limits or obstacle margins.</p></details></div>
+<div class="question"><p><strong>Question #3</strong></p><p>Why does LQR need an operating point, while MPC with a nonlinear
+model does not?</p>
+<details class="solution"><summary>Show Solution</summary><p>LQR's guarantees come from a <em>linear</em> model, valid only near
+the point you linearised about (e.g. hover). Nonlinear MPC re-solves an optimisation with the full model at every step from
+the current state, so it is not tied to one operating point (at a much higher computational cost).</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

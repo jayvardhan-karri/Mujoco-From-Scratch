@@ -1,0 +1,340 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="7.3">
+<article class="lesson">
+
+<p>Building from an empty spec is great for generated worlds, but most of the time you start from a model that
+already exists: one you wrote in XML, or a robot someone else made. In this lesson you load XML into a spec, find
+elements by name, change or delete them, and compile again. Then you use that skill for something you'll need for
+reinforcement learning: <strong>domain randomization</strong>.</p>
+
+<h2>Loading XML into a spec</h2>
+
+<p>There are two constructors, mirroring the two <code>MjModel</code> loaders you know:</p>
+
+<table>
+<tr><th>Gives an <code>MjModel</code> (lesson 3.1)</th><th>Gives an editable <code>MjSpec</code></th></tr>
+<tr><td><code>mujoco.MjModel.from_xml_path(path)</code></td><td><code>mujoco.MjSpec.from_file(path)</code></td></tr>
+<tr><td><code>mujoco.MjModel.from_xml_string(xml)</code></td><td><code>mujoco.MjSpec.from_string(xml)</code></td></tr>
+</table>
+
+<p>Both are called on the <em>class</em> (<code>mujoco.MjSpec.from_file(...)</code>), not on an existing spec, and they
+return a new spec. Our example model is a small table scene saved next to the script:</p>
+
+<pre data-file="examples/ch07/tabletop.xml"><code class="language-xml">&lt;mujoco model="tabletop"&gt;
+  &lt;worldbody&gt;
+    &lt;light pos="0 -0.5 3" dir="0 0.2 -1"/&gt;
+    &lt;geom name="floor" type="plane" size="2 2 0.1" rgba="0.8 0.85 0.9 1"/&gt;
+    &lt;body name="table" pos="0 0 0.4"&gt;
+      &lt;geom name="top" type="box" size="0.5 0.4 0.02" rgba="0.6 0.4 0.2 1"/&gt;
+      &lt;geom name="leg" type="cylinder" pos="0 0 -0.2" size="0.05 0.2" rgba="0.3 0.3 0.3 1"/&gt;
+    &lt;/body&gt;
+    &lt;body name="block" pos="0 0 0.48"&gt;
+      &lt;freejoint/&gt;
+      &lt;geom name="block_geom" type="box" size="0.05 0.05 0.05" rgba="0.8 0.2 0.2 1"/&gt;
+    &lt;/body&gt;
+    &lt;body name="ball" pos="0.25 0 0.5"&gt;
+      &lt;freejoint/&gt;
+      &lt;geom name="ball_geom" type="sphere" size="0.04" rgba="0.2 0.4 0.9 1"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;</code></pre>
+
+<h2>Find, change, delete, recompile</h2>
+
+<pre data-file="examples/ch07/edit_load_modify.py"><code class="language-python">"""Load an XML file into a spec, find elements, change and delete them, recompile."""
+from pathlib import Path
+
+import mujoco
+
+spec = mujoco.MjSpec.from_file(str(Path(__file__).parent / "tabletop.xml"))
+model = spec.compile()
+print("before:", model.nbody, "bodies,", model.ngeom, "geoms,",
+      f"block mass = {model.body('block').mass[0]:.3f} kg")
+print("bodies in spec:", [body.name for body in spec.bodies])
+
+# Find elements by name ...
+block_geom = spec.geom("block_geom")
+print("found:", block_geom.name, "in body", block_geom.parent.name, "size", block_geom.size)
+
+# ... and change them
+block_geom.size = [0.08, 0.08, 0.04]     # wider, flatter
+block_geom.mass = 2.0                    # explicit mass overrides density
+block_geom.rgba = [0.1, 0.7, 0.2, 1]     # green
+spec.body("block").pos[2] = 0.47         # sit on the table
+
+# Delete a whole body (with its joint and geom) and a single geom
+spec.delete(spec.body("ball"))
+spec.delete(spec.geom("leg"))
+print("spec.body('ball') is now:", spec.body("ball"))
+
+# The old model did not change - it is a separate compiled object
+print("old model still has", model.nbody, "bodies")
+
+model = spec.compile()
+print("after: ", model.nbody, "bodies,", model.ngeom, "geoms,",
+      f"block mass = {model.body('block').mass[0]:.3f} kg")</code></pre>
+<pre class="output">before: 4 bodies, 5 geoms, block mass = 1.000 kg
+bodies in spec: ['world', 'table', 'block', 'ball']
+found: block_geom in body block size [0.05 0.05 0.05]
+spec.body('ball') is now: None
+old model still has 4 bodies
+after:  3 bodies, 3 geoms, block mass = 2.000 kg</pre>
+
+<p>Step by step:</p>
+
+<ol>
+<li><strong>Finding.</strong> <code>spec.geom("block_geom")</code> returns the geom element with that name, and
+<code>spec.body(...)</code>, <code>spec.joint(...)</code>, <code>spec.site(...)</code>, <code>spec.actuator(...)</code>,
+<code>spec.sensor(...)</code>, <code>spec.material(...)</code>, <code>spec.mesh(...)</code> work the same way. If nothing has
+that name you get <code>None</code> (not an error — check for it!). The plural properties <code>spec.bodies</code>,
+<code>spec.geoms</code>, <code>spec.joints</code>, <code>spec.actuators</code>… give lists of <em>all</em> elements of
+a kind; note that <code>spec.bodies</code> includes the world body.</li>
+<li><strong>Changing.</strong> The found element is the same kind of object <code>add_geom</code> returned in
+<a href="07-02-mjspec-basics.html">lesson 7.2</a>, so you set attributes the same way. Setting <code>mass</code> on a geom
+overrides the density-based mass, exactly like <code>mass="2"</code> in XML (<a href="02-07-mass-inertia.html">lesson 2.7</a>).</li>
+<li><strong>Deleting.</strong> <code>spec.delete(element)</code> removes an element. Deleting a body removes everything
+inside it — child bodies, joints, geoms, sites — and anything that refers to them, such as an actuator on one of its
+joints. Afterwards <code>spec.body("ball")</code> returns <code>None</code>.</li>
+<li><strong>Recompiling.</strong> <code>spec.compile()</code> gives a brand-new <code>MjModel</code>. Three bodies (world,
+table, block) and three geoms (floor, table top, block) remain, and the block now weighs 2 kg.</li>
+</ol>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p>Editing a spec <strong>never changes a model you already compiled</strong>. Look at the output line "old model still
+has 4 bodies": the old <code>MjModel</code> is an independent object. If you edit the spec but keep simulating the old
+<code>model</code> and <code>data</code>, your change silently does nothing. After editing, always compile again and
+create a new <code>MjData</code> (or use <code>recompile</code>, below).</p></div>
+
+<p>Here are a few more ways to navigate a spec. You won't need them every day, but they are good to know when you
+explore a model you didn't write:</p>
+
+<table>
+<tr><th>Code</th><th>Gives</th></tr>
+<tr><td><code>body.geoms</code>, <code>body.joints</code>, <code>body.sites</code>, <code>body.bodies</code></td><td>Direct children of one body</td></tr>
+<tr><td><code>body.find_all(mujoco.mjtObj.mjOBJ_GEOM)</code></td><td>All geoms in the whole subtree below <code>body</code></td></tr>
+<tr><td><code>element.parent</code></td><td>The body that contains a geom/joint/site/body</td></tr>
+<tr><td><code>spec.copy()</code></td><td>An independent deep copy of the whole spec</td></tr>
+<tr><td><code>data.bind(spec.body("block")).xpos</code></td><td>A compiled quantity for a spec element (the model must come from the current spec)</td></tr>
+</table>
+
+<h2>Changing the world while it runs: <code>recompile</code></h2>
+
+<p><code>compile()</code> gives you a fresh model, and a fresh <code>MjData</code> starts at time zero with everything at
+its initial position. Sometimes you want to change the structure <em>during</em> a simulation — add an obstacle,
+drop an object — without losing where everything currently is. That's what
+<code>spec.recompile(model, data)</code> does:</p>
+
+<pre data-file="examples/ch07/edit_recompile_state.py"><code class="language-python">"""Add a body in the middle of a simulation with spec.recompile (state is kept)."""
+import mujoco
+
+XML = """
+&lt;mujoco&gt;
+  &lt;worldbody&gt;
+    &lt;geom type="plane" size="2 2 0.1"/&gt;
+    &lt;body name="ball" pos="0 0 1"&gt;
+      &lt;freejoint name="ball_free"/&gt;
+      &lt;geom size="0.1"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;
+"""
+spec = mujoco.MjSpec.from_string(XML)
+model = spec.compile()
+data = mujoco.MjData(model)
+
+while data.time &lt; 0.3:
+    mujoco.mj_step(model, data)
+print(f"t={data.time:.2f}  ball z={data.joint('ball_free').qpos[2]:.3f}  vz={data.qvel[2]:.3f}  nq={model.nq}")
+
+# Change the structure: drop a box into the running world
+box = spec.worldbody.add_body(name="box", pos=[0.5, 0, 1.0])
+box.add_freejoint()
+box.add_geom(type=mujoco.mjtGeom.mjGEOM_BOX, size=[0.1, 0.1, 0.1])
+
+model, data = spec.recompile(model, data)       # returns NEW model and data
+print(f"t={data.time:.2f}  ball z={data.joint('ball_free').qpos[2]:.3f}  vz={data.qvel[2]:.3f}  nq={model.nq}")
+print("box starts at", data.qpos[7:10])
+
+while data.time &lt; 0.6:
+    mujoco.mj_step(model, data)
+print(f"t={data.time:.2f}  ball z={data.joint('ball_free').qpos[2]:.3f}  box z={data.qpos[9]:.3f}")</code></pre>
+<pre class="output">t=0.30  ball z=0.556  vz=-2.943  nq=7
+t=0.30  ball z=0.556  vz=-2.943  nq=14
+box starts at [0.5 0.  1. ]
+t=0.60  ball z=0.100  box z=0.556</pre>
+
+<p>Before the recompile the ball was falling at 2.943 m/s at height 0.556 m. After it, the new model has
+<code>nq = 14</code> (two free joints), but the time, the ball's position and its velocity were carried over. The new box
+starts from the position written in its spec. Later the box falls exactly like the ball did (0.556 m after 0.3 s).</p>
+
+<div class="callout mj4"><div class="callout-title">MuJoCo 4 note</div>
+<p>In Python, <code>recompile</code> <strong>returns a new <code>(model, data)</code> pair</strong> rather than editing the
+objects you passed in (the C function works in place; Python returns new objects to avoid dangling references). Always
+write <code>model, data = spec.recompile(model, data)</code>. Some older examples call it and ignore the result — the
+old objects are then simply unchanged.</p></div>
+
+<div class="callout note"><div class="callout-title">Note</div>
+<p>If a viewer is showing the old model (<code>launch_passive</code>, <a href="04-02-passive-viewer.html">lesson 4.2</a>),
+it keeps showing the old one; the viewer cannot swap models under its feet. The simplest approach is to close the viewer and open
+a new one with the new model and data.</p></div>
+
+<h2>Domain randomization</h2>
+
+<p>A controller tuned on one perfect model often fails on the real robot, because the real mass, friction or motor
+strength are a little different. <strong>Domain randomization</strong> means training or testing on many slightly
+different versions of the model, so the controller cannot rely on any exact value. With a spec, making those versions
+is a loop.</p>
+
+<p>Our test model is a box resting on a 20° slope (<code>examples/ch07/slope.xml</code>). Physics says it starts sliding
+when the friction coefficient is below tan(20°) ≈ 0.364. We make six variants with random mass and friction:</p>
+
+<pre data-file="examples/ch07/domain_randomization.py"><code class="language-python">"""Domain randomization: N copies of a model with random mass and friction."""
+from pathlib import Path
+
+import mujoco
+import numpy as np
+
+base = mujoco.MjSpec.from_file(str(Path(__file__).parent / "slope.xml"))
+rng = np.random.default_rng(seed=42)       # seeded: same "random" variants every run
+
+print("variant   mass  friction  slid (m)")
+for i in range(6):
+    spec = base.copy()                      # never edit the base spec itself
+    geom = spec.geom("box_geom")
+    geom.mass = rng.uniform(0.5, 2.0)
+    geom.friction[0] = rng.uniform(0.1, 0.6)    # sliding friction coefficient
+
+    model = spec.compile()
+    data = mujoco.MjData(model)
+    start = data.joint("box_free").qpos[:3].copy()
+    while data.time &lt; 1.0:
+        mujoco.mj_step(model, data)
+    slid = np.linalg.norm(data.joint("box_free").qpos[:3] - start)
+    print(f"{i:7d} {geom.mass:6.2f} {geom.friction[0]:9.2f} {slid:9.3f}")
+
+print(f"tan(20 deg) = {np.tan(np.radians(20)):.3f}")</code></pre>
+<pre class="output">variant   mass  friction  slid (m)
+      0   1.66      0.32     0.206
+      1   1.79      0.45     0.004
+      2   0.64      0.59     0.003
+      3   1.64      0.49     0.003
+      4   0.69      0.33     0.179
+      5   1.06      0.56     0.003
+tan(20 deg) = 0.364</pre>
+
+<ul>
+<li><code>np.random.default_rng(seed=42)</code> is NumPy's random generator. Giving it a <strong>seed</strong> makes
+the "random" numbers the same on every run, so you get exactly this table. Use a different seed (or none) for different
+variants.</li>
+<li><code>base.copy()</code> makes an independent copy, so each variant starts from the original values instead of
+piling changes on top of each other.</li>
+<li><code>geom.friction</code> has three numbers (sliding, torsional, rolling, <a href="06-03-friction.html">lesson 6.3</a>);
+we only randomize the first. The slope has friction 0.1, and MuJoCo uses the larger of the two geoms' values by default,
+so the box's value is the one that counts.</li>
+<li>Only the two variants with friction below 0.364 slide. The others creep a few millimetres while the contact
+settles. Notice that <strong>mass made no difference</strong>: friction force and gravity both scale with mass. A quick
+check for variant 0: <i>a</i> = <i>g</i>(sin 20° − 0.32·cos 20°) ≈ 0.40 m/s², so in 1 s it slides ½·0.40·1² ≈ 0.20 m. The
+simulation says 0.206 m.</li>
+</ul>
+
+<h3>The faster alternative: edit the compiled model</h3>
+
+<p>Recompiling is cheap for tiny models (about 0.6 ms for this one on the author's PC), but a robot with many meshes
+takes much longer: compiling Menagerie's Franka Panda scene took about 67 ms, the time of roughly 2,700 simulation
+steps of the same robot. When you only change <em>numbers</em> that live in <code>MjModel</code> arrays — friction, mass,
+damping, gear, gains — you can skip the spec and write into the model directly
+(the arrays of <a href="03-01-mjmodel-mjdata.html">lesson 3.1</a>):</p>
+
+<pre data-file="examples/ch07/domain_randomization_model.py"><code class="language-python">"""The fast alternative: compile once, then change numbers in MjModel directly."""
+import time
+from pathlib import Path
+
+import mujoco
+import numpy as np
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "slope.xml"))
+data = mujoco.MjData(model)
+geom_id = model.geom("box_geom").id
+rng = np.random.default_rng(seed=7)
+
+tic = time.perf_counter()
+for i in range(4):
+    model.geom_friction[geom_id, 0] = rng.uniform(0.1, 0.6)  # a parameter change only
+    mujoco.mj_resetData(model, data)                          # back to the initial state
+    start = data.qpos[:3].copy()
+    while data.time &lt; 1.0:
+        mujoco.mj_step(model, data)
+    slid = np.linalg.norm(data.qpos[:3] - start)
+    print(f"friction {model.geom_friction[geom_id, 0]:.2f} -&gt; slid {slid:.3f} m")
+print(f"4 episodes took {time.perf_counter() - tic:.3f} s, with no recompiling")</code></pre>
+<pre class="output">friction 0.41 -&gt; slid 0.004 m
+friction 0.55 -&gt; slid 0.003 m
+friction 0.49 -&gt; slid 0.003 m
+friction 0.21 -&gt; slid 0.699 m
+4 episodes took 0.011 s, with no recompiling</pre>
+
+<p>(Timings depend on your machine.) The friction is changed in place and <code>mj_resetData</code> starts a new
+"episode" from the initial state.</p>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div>
+<p>Two tools, two jobs. <strong>Change numbers</strong> (friction, gains, damping, a mass) → write into
+<code>MjModel</code> arrays, no recompiling. <strong>Change structure or anything derived from geometry</strong> (add or
+remove bodies, change a geom's size, which also changes its mass and inertia) → edit the spec and compile. If you set
+<code>model.geom_size</code> directly, the collision shape changes but the body's mass and inertia do <em>not</em> follow —
+the compiler is what computes those.</p></div>
+
+<div class="callout tip"><div class="callout-title">Tip</div>
+<p>If you change <code>model.body_mass</code> directly, change <code>model.body_inertia</code> by the same factor too,
+otherwise the body gets an inconsistent (and possibly unphysical) inertia.</p></div>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>For a drone, the classic randomization list is: total mass (battery, payload), inertia, motor thrust coefficient
+(actuator <code>gear</code>), motor time constant, and drag. The first two are best done with a spec (change the
+payload geom and recompile once per episode or once per batch of episodes); thrust and drag are plain numbers you can
+write into <code>model.actuator_gear</code> and friends between episodes.</p></div>
+
+<div class="callout note"><div class="callout-title">Note — the bridge to RL</div>
+<p>In <a href="13-03-custom-env.html">lesson 13.3</a> you will write a Gymnasium environment. Its <code>reset()</code>
+method is the natural place for randomization: pick new parameters, write them into the model (or recompile), reset
+the data. GPU simulators (<a href="13-05-gpu-sim.html">lesson 13.5</a>) take this further by simulating thousands of
+randomized worlds at once.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>What's wrong with this code? It runs without errors, but
+the ball never gets bigger.</p>
+<pre><code class="language-python">spec = mujoco.MjSpec.from_file("tabletop.xml")
+model = spec.compile()
+data = mujoco.MjData(model)
+spec.geom("ball_geom").size[0] = 0.1
+for _ in range(1000):
+    mujoco.mj_step(model, data)</code></pre>
+<details class="solution"><summary>Show Solution</summary><p>The spec was edited after the model was compiled, and the
+loop keeps stepping the old model. Compile again (and make a new <code>MjData</code>) after the edit, or use
+<code>model, data = spec.recompile(model, data)</code> if you want to keep the current state.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>You want to try 1,000 different values of joint damping on a
+Menagerie arm. Spec + compile, or direct model edits? And for 1,000 different link lengths?</p>
+<details class="solution"><summary>Show Solution</summary><p>Damping is a plain number in <code>model.dof_damping</code>:
+edit the model directly, no recompiling. Link lengths change body positions, geom sizes, masses and inertias, so edit
+the spec and compile each variant.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>What does <code>spec.body("Block")</code> return for the
+table scene, and why?</p>
+<details class="solution"><summary>Show Solution</summary><p><code>None</code>. Names are case-sensitive; the body is
+called <code>"block"</code>. Lookups return <code>None</code> instead of raising, so a typo shows up later as
+<code>AttributeError: 'NoneType' object has no attribute ...</code>.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

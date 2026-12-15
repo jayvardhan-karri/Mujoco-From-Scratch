@@ -1,0 +1,125 @@
+<!-- A ~1 kg X-configuration quadrotor, built from scratch in lesson 11.2.
+     Body frame: x = forward, y = left, z = up.  Rotor numbering (seen from above):
+       1 = front-right (CCW)   2 = front-left (CW)
+       3 = rear-left   (CCW)   4 = rear-right (CW)
+     Each motor is a thrust actuator on a site: ctrl = desired thrust in newtons. -->
+<mujoco model="quadrotor">
+  <compiler autolimits="true"/>
+
+  <option timestep="0.002" integrator="implicitfast"/>
+
+  <visual>
+    <global offwidth="1280" offheight="720" azimuth="-130" elevation="-20"/>
+    <headlight ambient="0.35 0.35 0.35" diffuse="0.6 0.6 0.6" specular="0 0 0"/>
+    <quality shadowsize="4096"/>
+  </visual>
+
+  <default>
+    <default class="quad">
+      <geom contype="1" conaffinity="1" rgba="0.15 0.15 0.17 1"/>
+      <site group="5"/>
+      <!-- thrust in N; first-order motor lag with time constant 20 ms -->
+      <general dyntype="filterexact" dynprm="0.02" ctrlrange="0 6"/>
+      <default class="prop">
+        <!-- propeller discs: visual only, no collisions, no mass -->
+        <geom type="cylinder" size="0.1 0.002" mass="0" contype="0" conaffinity="0" group="1"/>
+      </default>
+      <default class="arm">
+        <geom type="capsule" size="0.008" mass="0.03" rgba="0.2 0.2 0.22 1"/>
+      </default>
+      <default class="motor">
+        <geom type="cylinder" size="0.016 0.012" mass="0.05" rgba="0.6 0.6 0.65 1"/>
+      </default>
+      <default class="leg">
+        <geom type="capsule" size="0.005" mass="0.01" rgba="0.1 0.1 0.1 1"/>
+      </default>
+    </default>
+  </default>
+
+  <asset>
+    <texture type="skybox" builtin="gradient" rgb1="0.45 0.65 0.9" rgb2="0.1 0.15 0.25" width="512" height="3072"/>
+    <texture type="2d" name="grid" builtin="checker" mark="edge" rgb1="0.32 0.42 0.3" rgb2="0.27 0.36 0.25"
+             markrgb="0.8 0.8 0.8" width="300" height="300"/>
+    <material name="ground" texture="grid" texuniform="true" texrepeat="2 2" reflectance="0.05"/>
+    <material name="pad" rgba="0.85 0.55 0.1 1"/>
+  </asset>
+
+  <worldbody>
+    <light pos="0 0 6" dir="0 0 -1" directional="true" diffuse="0.6 0.6 0.6" castshadow="true"/>
+    <geom name="floor" type="plane" size="0 0 0.05" material="ground"/>
+    <geom name="pad" type="cylinder" size="0.3 0.001" material="pad" contype="0" conaffinity="0"/>
+    <camera name="side" pos="1.6 -1.6 1.5" xyaxes="1 1 0 -0.3 0.3 0.9"/>
+
+    <body name="quad" pos="0 0 0.075" childclass="quad">
+      <freejoint name="root"/>
+
+      <!-- central hub (flight controller, ESCs) and battery underneath -->
+      <geom name="hub" type="box" size="0.06 0.045 0.02" mass="0.35"/>
+      <geom name="battery" type="box" size="0.05 0.025 0.015" pos="0 0 -0.035" mass="0.2" rgba="0.15 0.3 0.6 1"/>
+      <!-- small red/green "nose" markers so you can tell front from back -->
+      <geom name="nose" type="box" size="0.01 0.03 0.006" pos="0.06 0 0.02" mass="0.002" rgba="0.9 0.1 0.1 1"/>
+      <geom name="tail" type="box" size="0.01 0.03 0.006" pos="-0.06 0 0.02" mass="0.002" rgba="0.1 0.8 0.2 1"/>
+
+      <!-- four arms at 45 degrees (X configuration), arm length 0.184 m -->
+      <geom name="arm1" class="arm" fromto="0 0 0  0.13 -0.13 0"/>
+      <geom name="arm2" class="arm" fromto="0 0 0  0.13  0.13 0"/>
+      <geom name="arm3" class="arm" fromto="0 0 0 -0.13  0.13 0"/>
+      <geom name="arm4" class="arm" fromto="0 0 0 -0.13 -0.13 0"/>
+
+      <!-- motors -->
+      <geom name="motor1" class="motor" pos=" 0.13 -0.13 0.006"/>
+      <geom name="motor2" class="motor" pos=" 0.13  0.13 0.006"/>
+      <geom name="motor3" class="motor" pos="-0.13  0.13 0.006"/>
+      <geom name="motor4" class="motor" pos="-0.13 -0.13 0.006"/>
+
+      <!-- propellers (front ones orange, rear ones grey) -->
+      <geom name="prop1" class="prop" pos=" 0.13 -0.13 0.02" rgba="1 0.5 0.1 0.45"/>
+      <geom name="prop2" class="prop" pos=" 0.13  0.13 0.02" rgba="1 0.5 0.1 0.45"/>
+      <geom name="prop3" class="prop" pos="-0.13  0.13 0.02" rgba="0.7 0.7 0.75 0.45"/>
+      <geom name="prop4" class="prop" pos="-0.13 -0.13 0.02" rgba="0.7 0.7 0.75 0.45"/>
+
+      <!-- landing legs -->
+      <geom name="leg_fl" class="leg" fromto=" 0.04  0.035 -0.02  0.06  0.06 -0.07"/>
+      <geom name="leg_fr" class="leg" fromto=" 0.04 -0.035 -0.02  0.06 -0.06 -0.07"/>
+      <geom name="leg_rl" class="leg" fromto="-0.04  0.035 -0.02 -0.06  0.06 -0.07"/>
+      <geom name="leg_rr" class="leg" fromto="-0.04 -0.035 -0.02 -0.06 -0.06 -0.07"/>
+
+      <!-- sites: where thrust acts, where the IMU sits, where the rangefinder looks from -->
+      <site name="rotor1" pos=" 0.13 -0.13 0.02"/>
+      <site name="rotor2" pos=" 0.13  0.13 0.02"/>
+      <site name="rotor3" pos="-0.13  0.13 0.02"/>
+      <site name="rotor4" pos="-0.13 -0.13 0.02"/>
+      <site name="imu" pos="0 0 0"/>
+      <site name="range" pos="0 0 -0.05" quat="0 1 0 0"/>
+
+      <!-- cameras: first-person (looks forward, tilted 15 deg down), downward, and a chase camera -->
+      <camera name="fpv" pos="0.075 0 -0.01" xyaxes="0 -1 0 0.259 0 0.966" fovy="90"/>
+      <camera name="down" pos="0 0 -0.055" xyaxes="0 -1 0 1 0 0" fovy="70"/>
+      <camera name="chase" pos="-1.4 0 0.6" xyaxes="0 -1 0 0.4 0 1" mode="trackcom" fovy="50"/>
+    </body>
+  </worldbody>
+
+  <actuator>
+    <!-- gear = [force_x force_y force_z torque_x torque_y torque_z] in the site frame.
+         Thrust along +z; reaction (drag) torque = -/+ 0.016 m * thrust about z.
+         CCW-spinning rotors push the body clockwise (-z), CW rotors push it counter-clockwise (+z). -->
+    <general name="motor1" class="quad" site="rotor1" gear="0 0 1 0 0 -0.016"/>
+    <general name="motor2" class="quad" site="rotor2" gear="0 0 1 0 0  0.016"/>
+    <general name="motor3" class="quad" site="rotor3" gear="0 0 1 0 0 -0.016"/>
+    <general name="motor4" class="quad" site="rotor4" gear="0 0 1 0 0  0.016"/>
+  </actuator>
+
+  <sensor>
+    <gyro          name="gyro"   site="imu"/>
+    <accelerometer name="accel"  site="imu"/>
+    <framequat     name="quat"   objtype="site" objname="imu"/>
+    <framepos      name="pos"    objtype="site" objname="imu"/>
+    <framelinvel   name="linvel" objtype="site" objname="imu"/>
+    <rangefinder   name="range"  site="range"/>
+  </sensor>
+
+  <keyframe>
+    <!-- hovering at 1 m with every motor already spun up to hover thrust (filled in by lesson 11.2) -->
+    <key name="hover" qpos="0 0 1 1 0 0 0" ctrl="2.241585 2.241585 2.241585 2.241585" act="2.241585 2.241585 2.241585 2.241585"/>
+  </keyframe>
+</mujoco>

@@ -1,0 +1,401 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="2.7">
+<article class="lesson">
+
+<p>A simulator turns forces into motion, and the link between the two is <strong>mass</strong> (for pushing, F = m·a)
+and <strong>inertia</strong> (for turning, τ = I·α). Get them wrong and everything else is wrong too: a controller tuned
+on a model that is twice too heavy will fail on the real robot. So far MuJoCo has computed masses for us without our
+asking. This lesson shows where those numbers come from, how to set them yourself, and what happens when a moving body
+has no mass at all.</p>
+
+<h2>What a body's inertial properties are</h2>
+
+<p>For the physics, each body is described by:</p>
+
+<ul>
+<li>its <strong>mass</strong> m, in kg;</li>
+<li>its <strong>centre of mass</strong> (COM), a point in the body frame (<code>model.body_ipos</code>);</li>
+<li>its <strong>inertia tensor</strong>, a 3×3 matrix that says how hard the body is to spin about each axis, in kg·m².
+MuJoCo stores it in its simplest form: three numbers (<code>model.body_inertia</code>) along the body's
+<em>principal axes</em>, plus a quaternion (<code>model.body_iquat</code>) saying how those axes are oriented.</li>
+</ul>
+
+<p>The geoms' shapes don't enter the equations of motion at all (they matter for collisions and drawing). Only these
+ten numbers do. You can set them in two ways: let MuJoCo <em>compute</em> them from the geoms, or <em>write</em> them
+with an <code>&lt;inertial&gt;</code> element.</p>
+
+<h2>Computed from geoms (the default)</h2>
+
+<p>By default, each geom contributes the mass and inertia of a solid shape filled with material of
+<strong>density 1000 kg/m³</strong> (water). The contributions of all geoms in a body are added up, with the parallel
+axis theorem taking care of their positions. Per geom you can change the material with <code>density</code>, or skip
+the density and give the geom's <code>mass</code> directly. Here are seven bodies that show the options:</p>
+
+<pre data-file="examples/ch02/mass_inertia.xml"><code class="language-xml">&lt;mujoco model="mass and inertia"&gt;
+  &lt;!-- Lesson 2.7: the same shapes with different mass settings. All bodies are free. --&gt;
+  &lt;worldbody&gt;
+    &lt;body name="sphere" pos="0 0 1"&gt;
+      &lt;freejoint/&gt;
+      &lt;geom type="sphere" size="0.1"/&gt;                          &lt;!-- density 1000 (default) --&gt;
+    &lt;/body&gt;
+    &lt;body name="wood_sphere" pos="0.5 0 1"&gt;
+      &lt;freejoint/&gt;
+      &lt;geom type="sphere" size="0.1" density="700"/&gt;            &lt;!-- lighter material --&gt;
+    &lt;/body&gt;
+    &lt;body name="box" pos="1 0 1"&gt;
+      &lt;freejoint/&gt;
+      &lt;geom type="box" size="0.1 0.2 0.3"/&gt;                     &lt;!-- 0.2 x 0.4 x 0.6 m of water --&gt;
+    &lt;/body&gt;
+    &lt;body name="box_2kg" pos="1.5 0 1"&gt;
+      &lt;freejoint/&gt;
+      &lt;geom type="box" size="0.1 0.2 0.3" mass="2"/&gt;            &lt;!-- mass given directly --&gt;
+    &lt;/body&gt;
+    &lt;body name="hollow_box" pos="2 0 1"&gt;
+      &lt;freejoint/&gt;
+      &lt;geom type="box" size="0.1 0.2 0.3" mass="2" shellinertia="true"/&gt;
+    &lt;/body&gt;
+    &lt;body name="two_geoms" pos="2.5 0 1"&gt;
+      &lt;freejoint/&gt;
+      &lt;geom type="sphere" size="0.1" mass="1"/&gt;
+      &lt;geom type="sphere" size="0.1" mass="1" pos="0 0 0.3"/&gt;   &lt;!-- masses add up --&gt;
+    &lt;/body&gt;
+    &lt;body name="explicit" pos="3 0 1"&gt;
+      &lt;freejoint/&gt;
+      &lt;inertial pos="0 0 0" mass="2" diaginertia="0.01 0.02 0.03"/&gt;
+      &lt;geom type="box" size="0.1 0.2 0.3"/&gt;                     &lt;!-- shape ignored for mass --&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;</code></pre>
+
+<pre data-file="examples/ch02/mass_inertia.py"><code class="language-python">"""Where do mass and inertia come from? (lesson 2.7)"""
+from pathlib import Path
+
+import mujoco
+import numpy as np
+
+np.set_printoptions(precision=4, suppress=True)
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "mass_inertia.xml"))
+
+print(f"{'body':14s} {'mass (kg)':&gt;10s}   diagonal inertia (kg m^2)")
+for i in range(1, model.nbody):
+    print(f"{model.body(i).name:14s} {model.body_mass[i]:10.4f}   {model.body_inertia[i]}")</code></pre>
+
+<pre class="output">body            mass (kg)   diagonal inertia (kg m^2)
+sphere             4.1888   [0.0168 0.0168 0.0168]
+wood_sphere        2.9322   [0.0117 0.0117 0.0117]
+box               48.0000   [2.08 1.6  0.8 ]
+box_2kg            2.0000   [0.0867 0.0667 0.0333]
+hollow_box         2.0000   [0.123  0.0958 0.0552]
+two_geoms          2.0000   [0.053 0.053 0.008]
+explicit           2.0000   [0.01 0.02 0.03]</pre>
+
+<p>Line by line:</p>
+
+<ul>
+<li><strong>sphere</strong>: 4/3·π·0.1³ m³ × 1000 = 4.19 kg, and a solid sphere's inertia 2/5·m·r² = 0.0168 about every
+axis.</li>
+<li><strong>wood_sphere</strong>: same shape, <code>density="700"</code>, so 70% of the mass.</li>
+<li><strong>box</strong>: a 0.2 × 0.4 × 0.6 m box of water weighs 48 kg! Default densities are a good way to end up
+with absurdly heavy models. The inertia is largest about x (2.08), because the box's mass is spread far out along y and
+z.</li>
+<li><strong>box_2kg</strong>: <code>mass="2"</code> overrides the density. The <em>shape</em> of the inertia is the same
+(ratios 2.08 : 1.6 : 0.8 = 0.0867 : 0.0667 : 0.0333), only scaled to 2 kg.</li>
+<li><strong>hollow_box</strong>: <code>shellinertia="true"</code> treats the geom as a thin hollow shell. Same 2 kg,
+but the mass sits on the surface, far from the centre, so every inertia value is larger.</li>
+<li><strong>two_geoms</strong>: two 1 kg spheres 0.3 m apart: masses add up to 2 kg, and the COM lands half-way
+between them (<code>body_ipos</code> = [0, 0, 0.15]). Spinning about x or y now means swinging both spheres around that
+point, so those inertias (0.053) are much bigger than for one sphere.</li>
+<li><strong>explicit</strong>: an <code>&lt;inertial&gt;</code> element (next section) sets everything by hand and the
+box geom contributes nothing.</li>
+</ul>
+
+<div class="callout note"><div class="callout-title">Note</div>
+<p>With <code>shellinertia="true"</code> and no <code>mass</code>, the <code>density</code> is interpreted as a surface
+density in kg/m². A hollow sphere of radius 0.1 m and the default "density" 1000 would weigh 4π·0.1²·1000 = 126 kg:
+always give shells an explicit mass.</p></div>
+
+<h2>Solid or hollow: does it matter?</h2>
+
+<p>Very much, whenever something rotates. A classic experiment: release a solid ball and a hollow ball of the same mass
+and radius on a slope. Physics says rolling acceleration is g·sin θ / (1 + I/(m·r²)): 5/7 of g·sin θ for the solid ball
+(I = 2/5·m·r²) and only 3/5 for the hollow one (I = 2/3·m·r²). Let's race them:</p>
+
+<pre data-file="examples/ch02/rolling_race.xml"><code class="language-xml">&lt;mujoco model="rolling race"&gt;
+  &lt;!-- Lesson 2.7: a solid ball and a hollow ball, same mass (1 kg) and radius (0.1 m),
+       released side by side on a 15-degree slope. --&gt;
+  &lt;worldbody&gt;
+    &lt;light pos="0 -1 3" dir="0 0.3 -1"/&gt;
+    &lt;!-- the slope: a plane tilted 15 degrees about y, so it descends towards +x --&gt;
+    &lt;geom name="slope" type="plane" size="1.5 0.6 0.1" euler="0 15 0" rgba="0.85 0.85 0.8 1"/&gt;
+
+    &lt;body name="solid" pos="-0.9741 -0.2 0.3645"&gt;
+      &lt;freejoint/&gt;
+      &lt;geom type="sphere" size="0.1" mass="1" rgba="0.9 0.3 0.3 1"/&gt;
+    &lt;/body&gt;
+    &lt;body name="hollow" pos="-0.9741 0.2 0.3645"&gt;
+      &lt;freejoint/&gt;
+      &lt;geom type="sphere" size="0.1" mass="1" shellinertia="true" rgba="0.3 0.5 0.9 1"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;</code></pre>
+
+<pre data-file="examples/ch02/rolling_race.py"><code class="language-python">"""Solid vs. hollow ball rolling down a slope (lesson 2.7)."""
+from pathlib import Path
+
+import mujoco
+import numpy as np
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "rolling_race.xml"))
+data = mujoco.MjData(model)
+
+for name in ["solid", "hollow"]:
+    print(f"{name:6s} mass = {model.body(name).mass[0]:.2f} kg, "
+          f"inertia = {model.body(name).inertia[0]:.5f} kg m^2")
+
+mujoco.mj_forward(model, data)
+start = {name: data.body(name).xpos.copy() for name in ["solid", "hollow"]}
+
+while data.time &lt; 1.0:
+    mujoco.mj_step(model, data)
+    step = round(data.time / model.opt.timestep)
+    if step % 125 == 0:                                         # every 0.25 s
+        d_solid = np.linalg.norm(data.body("solid").xpos - start["solid"])
+        d_hollow = np.linalg.norm(data.body("hollow").xpos - start["hollow"])
+        print(f"t = {data.time:4.2f} s   solid {d_solid:.3f} m   hollow {d_hollow:.3f} m")
+
+g_sin = 9.81 * np.sin(np.radians(15))
+print(f"theory at t = 1 s: solid {0.5 * g_sin * 5 / 7:.3f} m, hollow {0.5 * g_sin * 3 / 5:.3f} m")</code></pre>
+
+<pre class="output">solid  mass = 1.00 kg, inertia = 0.00400 kg m^2
+hollow mass = 1.00 kg, inertia = 0.00667 kg m^2
+t = 0.25 s   solid 0.056 m   hollow 0.047 m
+t = 0.50 s   solid 0.226 m   hollow 0.190 m
+t = 0.75 s   solid 0.508 m   hollow 0.427 m
+t = 1.00 s   solid 0.904 m   hollow 0.760 m
+theory at t = 1 s: solid 0.907 m, hollow 0.762 m</pre>
+
+<figure><img src="../img/ch02/rolling_race.png" alt="Two balls on a tilted grey plane: the red solid ball is further down the slope than the blue hollow ball" width="640"><figcaption>rolling_race.xml after 1 s: the solid ball (red) is ahead of the hollow ball (blue), although both weigh 1 kg and have the same radius.</figcaption></figure>
+
+<p>The simulation agrees with the textbook to within a few millimetres. Both balls feel exactly the same gravity and the
+same contact; only the <code>shellinertia</code> flag differs. (<code>data.body("solid").xpos</code> is the world
+position of the body called "solid": named access again, properly introduced in
+<a href="03-04-named-access.html">lesson 3.4</a>.)</p>
+
+<h2>Writing it yourself: &lt;inertial&gt;</h2>
+
+<p>When you know the real values (from CAD, a datasheet, or by weighing the part), write them directly. An
+<code>&lt;inertial&gt;</code> element is a child of the body, and there can be only one per body:</p>
+
+<pre><code class="language-xml">&lt;body name="link"&gt;
+  &lt;inertial pos="0 0 0.1" mass="0.8" diaginertia="0.002 0.002 0.0005"/&gt;
+  &lt;geom type="capsule" fromto="0 0 0  0 0 0.2" size="0.03"/&gt;
+&lt;/body&gt;</code></pre>
+
+<ul>
+<li><code>pos</code>: the centre of mass, in the body frame. <strong>Required.</strong></li>
+<li><code>mass</code>: required.</li>
+<li><code>diaginertia="Ixx Iyy Izz"</code>: principal moments, along the inertial frame's axes (rotate that frame with
+<code>quat</code>/<code>euler</code>/... like any other element), <strong>or</strong>
+<code>fullinertia="Ixx Iyy Izz Ixy Ixz Iyz"</code>: the full symmetric matrix, which MuJoCo diagonalises for you.</li>
+</ul>
+
+<p>What happens when a body has both an <code>&lt;inertial&gt;</code> and geoms? That is decided by
+<code>&lt;compiler inertiafromgeom="..."/&gt;</code>:</p>
+
+<table>
+<tr><th>inertiafromgeom</th><th>Meaning</th></tr>
+<tr><td><code>auto</code> (default)</td><td>Use <code>&lt;inertial&gt;</code> if the body has one; otherwise compute from geoms.</td></tr>
+<tr><td><code>true</code></td><td>Always compute from geoms; ignore <code>&lt;inertial&gt;</code> elements.</td></tr>
+<tr><td><code>false</code></td><td>Never compute from geoms; every moving body needs an <code>&lt;inertial&gt;</code>.</td></tr>
+</table>
+
+<p>Models exported from CAD or converted from URDF usually carry explicit inertials for every body. For example the
+Menagerie Crazyflie file sets <code>inertiafromgeom="false"</code>.</p>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p>Not every three numbers make a physical inertia. For a real object each principal moment must be at most the sum of
+the other two (the <em>triangle inequality</em>; a flat plate reaches equality). Typing <code>diaginertia="1 0.1
+0.1"</code> breaks that rule and the compiler rejects it with <code>Error: inertia must satisfy A + B &gt;= C; use
+'balanceinertia' to fix</code>. Values copied from a careless CAD export sometimes do too.
+<code>&lt;compiler balanceinertia="true"/&gt;</code> papers over the problem, but fixing the numbers is better.</p></div>
+
+<h2>Bodies without mass</h2>
+
+<p>What if a moving body ends up with no mass? It would have infinite acceleration under any force, so the compiler
+refuses. But not every massless body is a problem:</p>
+
+<pre data-file="examples/ch02/massless.py"><code class="language-python">"""Moving bodies need mass: what the compiler says, and when it doesn't mind (lesson 2.7)."""
+import mujoco
+
+CASES = {
+    "joint, no geom":
+        '&lt;body name="ghost"&gt;&lt;joint type="hinge"/&gt;&lt;/body&gt;',
+    "joint, geom with mass 0":
+        '&lt;body name="ghost"&gt;&lt;joint type="hinge"/&gt;&lt;geom size="0.1" mass="0"/&gt;&lt;/body&gt;',
+    "no joint, no geom (welded marker)":
+        '&lt;body name="marker" pos="0 0 1"/&gt;',
+    "massless body with a heavy child":
+        '&lt;body name="link"&gt;&lt;joint type="hinge"/&gt;&lt;body&gt;&lt;geom size="0.1"/&gt;&lt;/body&gt;&lt;/body&gt;',
+}
+
+for label, body in CASES.items():
+    xml = f"&lt;mujoco&gt;&lt;worldbody&gt;{body}&lt;/worldbody&gt;&lt;/mujoco&gt;"
+    try:
+        mujoco.MjModel.from_xml_string(xml)
+        print(f"--- {label}: OK")
+    except ValueError as err:
+        print(f"--- {label}: ERROR")
+        print(str(err).strip())</code></pre>
+
+<pre class="output">--- joint, no geom: ERROR
+Error: mass and inertia of moving bodies must be larger than mjMINVAL
+Element name 'ghost', id 1, line 1
+--- joint, geom with mass 0: ERROR
+Error: mass and inertia of moving bodies must be larger than mjMINVAL
+Element name 'ghost', id 1, line 1
+--- no joint, no geom (welded marker): OK
+--- massless body with a heavy child: OK</pre>
+
+<ul>
+<li>A body with a joint needs mass and inertia: <code>mass and inertia of moving bodies must be larger than
+mjMINVAL</code> (mjMINVAL is a tiny number, 10<sup>−15</sup>). The error names the body, which makes it easy to find.</li>
+<li>A body with no joint is welded to its parent; it doesn't move on its own, so mass is irrelevant. Such empty bodies
+are handy as markers or mounting points.</li>
+<li>A massless body with a heavy child is also fine: what the joint has to move is the whole subtree, and the subtree
+has mass. This is common in robot models, where an intermediate body only exists to hold a joint.</li>
+</ul>
+
+<p>The compiler options <code>boundmass</code> and <code>boundinertia</code> set a minimum mass and inertia for every
+body. They're a quick fix for imported models full of tiny parts, but they quietly change the physics, so prefer
+real values.</p>
+
+<div class="callout mj4"><div class="callout-title">MuJoCo 4 note</div>
+<p>Older tutorials scale a whole model's mass with <code>&lt;compiler settotalmass="..."/&gt;</code>. It still works in
+4.1 but has been deprecated since 3.16, and the compiler says so:</p>
+
+<pre data-file="examples/ch02/settotalmass_warning.py"><code class="language-python">"""settotalmass still works in MuJoCo 4.1, but it is deprecated (lesson 2.7)."""
+import mujoco
+
+XML = """
+&lt;mujoco&gt;
+  &lt;compiler settotalmass="5"/&gt;
+  &lt;worldbody&gt;
+    &lt;body&gt;&lt;freejoint/&gt;&lt;geom size="0.1"/&gt;&lt;/body&gt;
+    &lt;body pos="1 0 0"&gt;&lt;freejoint/&gt;&lt;geom size="0.1" mass="3"/&gt;&lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;
+"""
+model = mujoco.MjModel.from_xml_string(XML)
+print("body masses:", model.body_mass, " total:", model.body_mass.sum())</code></pre>
+
+<pre class="output">body masses: [0.         2.91341803 2.08658197]  total: 5.0
+WARNING: compiler attribute 'settotalmass' is deprecated and will be removed in a future release: scale the masses and densities in the model, or call mj_setTotalmass and mj_setConst on the compiled model</pre>
+
+<p>The warning is printed by the MuJoCo library itself (not by Python), so it appears before the program's own output.
+It is also appended to a file called <code>MUJOCO_LOG.TXT</code> in the folder you ran the program from; that's where
+MuJoCo writes warnings and errors. Note that settotalmass scales all masses in proportion (4.19 : 3 became
+2.91 : 2.09). The replacement is to set masses properly in the XML, or call <code>mujoco.mj_setTotalmass(model,
+5.0)</code> on the compiled model.</p></div>
+
+<h2>Drone corner: a 1 kg quadrotor</h2>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>Mass and inertia are the two numbers that matter most for a drone: thrust must exceed m·g to take off, and the
+inertia about each axis decides how fast the drone can roll, pitch and yaw. What did the default density give our frame
+from <a href="02-04-bodies-tree.html">lesson 2.4</a>?</p></div>
+
+<pre data-file="examples/ch02/quad_mass.py"><code class="language-python">"""Mass, centre of mass and inertia of the drone body "quad" (lesson 2.7).
+
+Usage: quad_mass.py [model.xml]     (default: quad_frame_body.xml)
+"""
+import sys
+from pathlib import Path
+
+import mujoco
+import numpy as np
+
+np.set_printoptions(precision=5, suppress=True)
+
+default_path = Path(__file__).parent / "quad_frame_body.xml"
+path = sys.argv[1] if len(sys.argv) &gt; 1 else str(default_path)
+model = mujoco.MjModel.from_xml_path(path)
+quad = model.body("quad")
+
+print(f"mass           = {quad.mass[0]:.3f} kg")
+print(f"centre of mass = {quad.ipos} m (in the body frame)")
+
+# MuJoCo stores inertia along the body's principal axes (rotated by iquat).
+# Rotate it back into the drone's own x (forward), y (left), z (up) axes:
+R = np.zeros(9)
+mujoco.mju_quat2Mat(R, quad.iquat)
+R = R.reshape(3, 3)
+inertia_body = R @ np.diag(quad.inertia) @ R.T
+print("inertia about x, y, z =", np.diag(inertia_body), "kg m^2")</code></pre>
+
+<pre class="output">mass           = 0.838 kg
+centre of mass = [0.      0.      0.00621] m (in the body frame)
+inertia about x, y, z = [0.00412 0.00438 0.0082 ] kg m^2</pre>
+
+<p>0.84 kg of water-filled plastic. Plausible by accident, but the distribution is wrong: on a real drone most of the
+mass is the battery and flight electronics in the core, and the propellers weigh a few grams. Because MuJoCo stores
+inertia along principal axes, the script rotates it back into the drone's own axes (lesson 1.6's rotation matrices at
+work). As expected for a flat X-shaped frame, spinning about the vertical z axis (yaw) is hardest. Giving every geom a
+realistic <code>mass</code> fixes the distribution:</p>
+
+<pre><code class="language-xml">&lt;geom name="core"    type="box"      size="0.06 0.04 0.02" mass="0.7" .../&gt;   &lt;!-- battery + electronics --&gt;
+&lt;geom name="arm_fr"  type="capsule"  size="0.01" fromto="..." mass="0.03" .../&gt;  &lt;!-- x4 --&gt;
+&lt;geom name="motor_fr" type="cylinder" size="0.015 0.012" mass="0.04" .../&gt;       &lt;!-- x4 --&gt;
+&lt;geom name="prop_fr" type="cylinder" size="0.06 0.002" mass="0.005" .../&gt;        &lt;!-- x4 --&gt;</code></pre>
+
+<p>0.7 + 4·(0.03 + 0.04 + 0.005) = 1.0 kg. The final drone model in <a href="02-12-sites-frames.html">lesson 2.12</a> uses
+exactly these values. A 1 kg drone needs 9.81 N of total thrust just to hover: 2.45 N per rotor. You'll meet that
+number again in <a href="11-03-hover.html">lesson 11.3</a>.</p>
+
+<div class="callout best-practice"><div class="callout-title">Best practice</div>
+<p>Never trust default densities for a robot. Either give each geom a <code>mass</code> (quick, and keeps inertia
+consistent with the shapes) or write <code>&lt;inertial&gt;</code> elements from CAD data. Then print
+<code>model.body_mass</code> and compare the total with the real robot's weight.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>What is the mass of <code>&lt;geom type="box" size="0.5 0.5
+0.5"/&gt;</code> in a body, with default settings? Is that sensible for a 1 m cardboard box?</p>
+<details class="solution"><summary>Show Solution</summary><p>The box is 1 × 1 × 1 m (sizes are half-sizes), so 1 m³ of
+water: 1000 kg. An empty cardboard box weighs perhaps 1 kg: add <code>mass="1"</code>, and probably
+<code>shellinertia="true"</code> since all its mass is in the walls.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>Why does this model fail to compile, and give two different
+fixes.</p>
+<pre><code class="language-xml">&lt;mujoco&gt;
+  &lt;worldbody&gt;
+    &lt;body name="wheel"&gt;
+      &lt;joint type="hinge" axis="0 1 0"/&gt;
+      &lt;geom type="cylinder" size="0.2 0.02" density="0"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;</code></pre>
+<details class="solution"><summary>Show Solution</summary><p>The wheel has a joint, so it moves, but density 0 gives it
+zero mass: <code>Error: mass and inertia of moving bodies must be larger than mjMINVAL</code>, naming
+<code>'wheel'</code>. Fix 1: remove <code>density="0"</code> or give a <code>mass</code>. Fix 2: add an
+<code>&lt;inertial pos="0 0 0" mass="1" diaginertia="..."/&gt;</code> to the body.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>In <code>rolling_race.xml</code>, the hollow ball is replaced
+by a solid ball of mass 5 kg (same radius). Which ball wins now?</p>
+<details class="solution"><summary>Show Solution</summary><p>It's a tie. For a solid ball, I/(m·r²) = 2/5 whatever the
+mass, so the acceleration 5/7·g·sin θ doesn't depend on mass. Only the <em>distribution</em> of mass matters. (Try it:
+change the blue ball to <code>mass="5"</code> without <code>shellinertia</code>.)</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

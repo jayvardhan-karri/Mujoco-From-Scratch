@@ -1,0 +1,467 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="5.3">
+<article class="lesson">
+
+<p>The <strong>PD controller</strong> is the workhorse of robotics. Robot arms hold their poses with it, quadruped
+legs track their joint targets with it, and a drone's attitude loop is, at its heart, one PD controller per axis. In
+<a href="05-01-actuators.html">lesson 5.1</a> you saw that MuJoCo's <code>position</code> actuator is a PD controller
+hidden inside the engine. In this lesson you write one yourself, one term at a time, and watch what each term does.
+Your control classes will give you the theory (transfer functions, poles, stability margins); here the goal is
+intuition and a recipe that works.</p>
+
+<h2>The test rig</h2>
+
+<p>We'll control a pendulum: a 1 kg bob on a 0.5 m rod, hanging from a hinge, driven by a <code>motor</code> whose
+torque is limited to ±15 N·m. Angle 0 means hanging straight down; the goal is to lift it to 1 rad (57°) and hold it
+there against gravity.</p>
+
+<pre data-file="examples/ch05/pendulum.xml"><code class="language-xml">&lt;mujoco model="pendulum"&gt;
+  &lt;option timestep="0.002"/&gt;
+  &lt;worldbody&gt;
+    &lt;light pos="0 -1 2" dir="0 0.5 -1"/&gt;
+    &lt;body name="pole" pos="0 0 1"&gt;
+      &lt;!-- q = 0 hangs straight down; positive q swings the bob towards -x (right-hand rule about +y) --&gt;
+      &lt;joint name="hinge" type="hinge" axis="0 1 0"/&gt;
+      &lt;geom type="capsule" fromto="0 0 0 0 0 -0.5" size="0.015" mass="0.1"/&gt;
+      &lt;geom name="bob" type="sphere" pos="0 0 -0.5" size="0.05" mass="1"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+  &lt;actuator&gt;
+    &lt;motor name="torque" joint="hinge" ctrlrange="-15 15"/&gt;
+  &lt;/actuator&gt;
+&lt;/mujoco&gt;</code></pre>
+
+<p>Because the actuator is a plain motor, <code>data.ctrl[0]</code> is a torque, and everything about <em>how</em> we
+choose that torque is up to our Python code.</p>
+
+<h2>Step 1: P — a virtual spring</h2>
+
+<p>The most natural idea: push harder the further you are from the target. With the <strong>error</strong>
+e = target − q,</p>
+
+<p style="text-align:center"><strong>τ = kp · e</strong></p>
+
+<p>This is a spring with stiffness <code>kp</code> (N·m per radian) whose rest position is the target. The next
+program tries P, then PD, then PD plus gravity compensation, prints three standard performance numbers, and plots the
+step responses:</p>
+
+<pre data-file="examples/ch05/pd_pendulum.py"><code class="language-python">"""P, PD and PD + gravity compensation on a motor-driven pendulum."""
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import mujoco
+import numpy as np
+
+HERE = Path(__file__).parent
+model = mujoco.MjModel.from_xml_path(str(HERE / "pendulum.xml"))
+TARGET = 1.0                                   # rad (about 57 degrees)
+
+
+def run(kp, kd, gravity_comp, duration=3.0):
+    data = mujoco.MjData(model)
+    log = []
+    while data.time &lt; duration:
+        error = TARGET - data.qpos[0]
+        torque = kp * error - kd * data.qvel[0]
+        if gravity_comp:
+            torque += data.qfrc_bias[0]        # torque that exactly cancels gravity
+        data.ctrl[0] = torque
+        mujoco.mj_step(model, data)
+        log.append((data.time, data.qpos[0]))
+    return np.array(log)
+
+
+def metrics(log):
+    t, q = log[:, 0], log[:, 1]
+    overshoot = max(0.0, (q.max() - TARGET) / TARGET * 100)      # percent
+    outside = np.abs(q - TARGET) &gt; 0.02 * abs(TARGET)            # outside the 2 % band?
+    if outside[-1]:
+        settle = "never"                                         # still outside at the end
+    else:
+        settle = f"{t[np.nonzero(outside)[0][-1]]:.2f} s"          # last time it was outside
+    return q[-1], overshoot, settle
+
+
+cases = [("P only      kp=40",       40, 0, False, "#ec4647"),
+         ("PD          kp=40 kd=3",  40, 3, False, "#f47230"),
+         ("PD + grav.  kp=40 kd=3",  40, 3, True,  "#257de0")]
+fig, ax = plt.subplots(figsize=(6.4, 4.4))
+print(f"{'controller':24s} final   overshoot  settling(2%)")
+for label, kp, kd, grav, color in cases:
+    log = run(kp, kd, grav)
+    final, over, settle = metrics(log)
+    print(f"{label:24s} {final:.3f}  {over:6.1f} %   {settle}")
+    ax.plot(log[:, 0], log[:, 1], color=color, lw=2, label=" ".join(label.split()))
+ax.axhline(TARGET, color="#666666", ls="--", lw=1, label="target")
+ax.set_xlabel("time [s]")
+ax.set_ylabel("angle [rad]")
+ax.grid(color="#e7e7e7")
+ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.2), ncol=2, fontsize=8)
+fig.tight_layout()
+fig.savefig(HERE.parents[1] / "site" / "img" / "ch05" / "pd_three_controllers.png", dpi=110)</code></pre>
+<pre class="output">controller               final   overshoot  settling(2%)
+P only      kp=40        1.307    63.5 %   never
+PD          kp=40 kd=3   0.899     7.1 %   never
+PD + grav.  kp=40 kd=3   1.000    17.2 %   0.69 s</pre>
+
+<figure><img src="../img/ch05/pd_three_controllers.png" alt="Step responses: P only oscillates between 0 and 1.6 rad forever; PD settles at 0.9 rad; PD plus gravity compensation overshoots to 1.17 and settles at 1.0 rad." width="640">
+<figcaption>The same pendulum under three controllers. Target: 1 rad (dashed).</figcaption></figure>
+
+<p>The red curve is the P controller. It does lift the pendulum — but a spring without friction just bounces, and
+nothing in this system removes energy (the joint has no damping). The pendulum swings between 0 and 1.64 rad forever.
+That's why its "settling time" is <em>never</em> and why its "final" angle of 1.307 is meaningless: it is just where
+the pendulum happened to be at t = 3 s.</p>
+
+<p>The three numbers the program prints are the classic ways to describe a step response:</p>
+<ul>
+<li><strong>Overshoot</strong> — how far the response goes past the target, as a percentage of the step size.</li>
+<li><strong>Settling time</strong> — the time after which the response stays within ±2 % of the target.</li>
+<li><strong>Steady-state error</strong> — target minus final value, once everything has calmed down.</li>
+</ul>
+
+<h2>Step 2: D — a virtual damper</h2>
+
+<p>To stop the bouncing, add a term that opposes velocity — a shock absorber:</p>
+
+<p style="text-align:center"><strong>τ = kp · (target − q) − kd · q̇</strong></p>
+
+<p>(Some textbooks write kd·(d/dt)e; for a constant target that equals −kd·q̇. Using −q̇ directly avoids a huge
+"derivative kick" when the target jumps.) The orange curve shows the effect: one small overshoot and the oscillation
+dies out within a second. But it settles at <strong>0.899 rad</strong>, not 1.0. Why?</p>
+
+<p>Because at rest, the controller's spring must hold up the pendulum. Gravity pulls with a torque
+m·g·l·sin(q) ≈ 0.525·9.81·sin(0.899) ≈ 4.0 N·m (0.525 kg·m is the bob plus half the rod's mass times their lever
+arms), and a spring only produces torque when it is stretched: 40 · e = 4.0 gives e = 0.1 rad. <em>A PD controller
+fighting a constant load always settles with an error of load / kp.</em> Doubling <code>kp</code> halves the error
+but never removes it.</p>
+
+<h2>Step 3: gravity compensation (feed-forward)</h2>
+
+<p>If we know the load, we can simply add it to the command. MuJoCo computes it for us: <code>data.qfrc_bias</code>
+holds, for every degree of freedom, the torque that gravity and velocity-dependent (Coriolis/centrifugal) effects
+produce — more precisely, the torque you must apply to cancel them. So</p>
+
+<p style="text-align:center"><strong>τ = kp · (target − q) − kd · q̇ + qfrc_bias</strong></p>
+
+<p>gives the blue curve: it settles at exactly 1.000 rad in 0.69 s. This added term is a
+<strong>feed-forward</strong>: it doesn't react to an error, it prevents the error by predicting the torque the
+system needs. Feedback (the PD part) then only has to correct what the model got wrong.</p>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div>
+<p>Feedback corrects errors after they appear; feed-forward prevents the errors you can predict. Good controllers use
+both. In simulation you have a perfect model, so <code>qfrc_bias</code> is an exact feed-forward; on a real robot
+your model is imperfect, and the feedback gains must cover the difference. Lesson
+<a href="10-04-gravity-compensation.html">10.4</a> generalizes this to whole robot arms.</p></div>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p><code>data.qfrc_bias</code> is computed during <code>mj_step</code> (and <code>mj_forward</code>) for the state at
+the start of that step. In a loop that reads it <em>before</em> calling <code>mj_step</code>, it is one step old,
+which is harmless at 2 ms. But right after you change <code>qpos</code> by hand, it is stale until you call
+<code>mj_forward</code>.</p></div>
+
+<h2>Choosing the gains</h2>
+
+<p>Close to the target, the pendulum with gravity compensation behaves like a mass–spring–damper with inertia
+<em>I</em>, stiffness kp and damping kd. Two numbers describe such a system:</p>
+
+<ul>
+<li>the <strong>natural frequency</strong> ω<sub>n</sub> = √(kp / I) — how fast it responds (bigger kp → faster);</li>
+<li>the <strong>damping ratio</strong> ζ = kd / (2·√(kp·I)) — how oscillatory it is. ζ &lt; 1 overshoots, ζ = 1
+(<em>critical damping</em>) is the fastest response without overshoot, ζ &gt; 1 is sluggish.</li>
+</ul>
+
+<p>So a practical recipe is: pick kp for the speed you want, then compute kd for the damping ratio you want. You need
+the joint's inertia <em>I</em>. For a single joint that is the (only) entry of the <strong>mass matrix</strong>
+M(q), which MuJoCo can copy into a dense NumPy array with <code>mujoco.mj_fullM(model, data, M)</code> (note the
+argument order: it changed in MuJoCo 3.10, so older code passes different arguments):</p>
+
+<pre data-file="examples/ch05/pd_damping_sweep.py"><code class="language-python">"""Choosing kd: sweep the damping ratio of a PD + gravity-compensation controller."""
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import mujoco
+import numpy as np
+
+HERE = Path(__file__).parent
+model = mujoco.MjModel.from_xml_path(str(HERE / "pendulum.xml"))
+TARGET, KP = 1.0, 40.0
+
+# Effective inertia of the joint = the 1x1 mass matrix M (lesson 3.x: mj_fullM).
+data = mujoco.MjData(model)
+mujoco.mj_forward(model, data)
+M = np.zeros((model.nv, model.nv))
+mujoco.mj_fullM(model, data, M)
+inertia = M[0, 0]
+kd_crit = 2 * np.sqrt(KP * inertia)
+print(f"joint inertia I = {inertia:.4f} kg m^2, critical kd = 2*sqrt(kp*I) = {kd_crit:.2f}")
+print(f"natural frequency sqrt(kp/I) = {np.sqrt(KP / inertia):.1f} rad/s")
+
+fig, ax = plt.subplots(figsize=(6.4, 3.8))
+colors = ["#ec4647", "#f47230", "#257de0", "#6a4ce2"]
+for zeta, color in zip([0.2, 0.5, 1.0, 2.0], colors):
+    kd = zeta * kd_crit
+    data = mujoco.MjData(model)
+    t, q = [], []
+    while data.time &lt; 2.0:
+        data.ctrl[0] = KP * (TARGET - data.qpos[0]) - kd * data.qvel[0] + data.qfrc_bias[0]
+        mujoco.mj_step(model, data)
+        t.append(data.time)
+        q.append(data.qpos[0])
+    q = np.array(q)
+    outside = np.nonzero(np.abs(q - TARGET) &gt; 0.02)[0]
+    print(f"zeta={zeta:3.1f}  kd={kd:5.2f}  overshoot={max(0, q.max() - TARGET) * 100:5.1f} %"
+          f"  settling(2%)={t[outside[-1]]:.2f} s")
+    ax.plot(t, q, color=color, lw=2, label=f"ζ = {zeta} (kd = {kd:.2f})")
+ax.axhline(TARGET, color="#666666", ls="--", lw=1)
+ax.set_xlabel("time [s]")
+ax.set_ylabel("angle [rad]")
+ax.grid(color="#e7e7e7")
+ax.legend(loc="lower right", fontsize=8)
+fig.tight_layout()
+fig.savefig(HERE.parents[1] / "site" / "img" / "ch05" / "pd_damping_sweep.png", dpi=110)</code></pre>
+<pre class="output">joint inertia I = 0.2595 kg m^2, critical kd = 2*sqrt(kp*I) = 6.44
+natural frequency sqrt(kp/I) = 12.4 rad/s
+zeta=0.2  kd= 1.29  overshoot= 44.1 %  settling(2%)=1.42 s
+zeta=0.5  kd= 3.22  overshoot= 14.7 %  settling(2%)=0.67 s
+zeta=1.0  kd= 6.44  overshoot=  0.0 %  settling(2%)=0.50 s
+zeta=2.0  kd=12.89  overshoot=  0.0 %  settling(2%)=1.21 s</pre>
+
+<figure><img src="../img/ch05/pd_damping_sweep.png" alt="Four step responses for damping ratios 0.2, 0.5, 1 and 2: 0.2 rings with 44 percent overshoot, 1.0 rises smoothly without overshoot, 2.0 creeps slowly." width="640">
+<figcaption>Same kp, four values of kd. ζ = 1 (blue) reaches the target fastest without overshoot.</figcaption></figure>
+
+<p>The measured overshoots are in the same ballpark as the textbook formula for an ideal second-order system,
+exp(−πζ/√(1−ζ²)), which predicts 53 % for ζ = 0.2 and 16 % for ζ = 0.5. They are smaller here because the pendulum
+is not ideal: the motor saturates at 15 N·m during the first 0.1 s (that's why all four curves overlap at the
+start), and gravity's torque changes with the angle. In practice:</p>
+
+<ol>
+<li>Start with ζ ≈ 0.7–1. Slight overshoot (ζ ≈ 0.7) is often accepted for speed.</li>
+<li>Increase kp until the response is fast enough — or until something stops you: the motor saturates, the
+controller rate is too slow (<a href="05-02-ctrl-loops.html">lesson 5.2</a>), sensor noise gets amplified by kd, or
+delays make it oscillate (<a href="05-05-noise-imu.html">lesson 5.5</a>).</li>
+<li>Re-compute kd from ζ every time you change kp.</li>
+</ol>
+
+<div class="callout tip"><div class="callout-title">Tip</div>
+<p>The <code>position</code> actuator's <code>dampratio</code> attribute does step 3 for you: MuJoCo computes kv from
+the joint's inertia so that the actuator has the damping ratio you asked for.</p></div>
+
+<h2>Your PD vs MuJoCo's position actuator</h2>
+
+<p>Now that you have written a PD controller, let's confirm that it is <em>exactly</em> what the built-in position
+actuator does. We load <code>pendulum.xml</code> twice — once unchanged, once with the motor replaced by a position
+actuator with the same gains and torque limit — and run both side by side:</p>
+
+<pre data-file="examples/ch05/pd_vs_position_actuator.py"><code class="language-python">"""Hand-written PD (motor actuator) vs MuJoCo's built-in position actuator."""
+from pathlib import Path
+
+import mujoco
+import numpy as np
+
+xml = (Path(__file__).parent / "pendulum.xml").read_text()
+KP, KD, TARGET = 40.0, 3.0, 1.0
+
+# Model A: the motor from pendulum.xml, PD computed in Python
+model_a = mujoco.MjModel.from_xml_string(xml)
+# Model B: swap the motor for a position actuator with the same gains
+model_b = mujoco.MjModel.from_xml_string(xml.replace(
+    '&lt;motor name="torque" joint="hinge" ctrlrange="-15 15"/&gt;',
+    f'&lt;position name="servo" joint="hinge" kp="{KP}" kv="{KD}" forcerange="-15 15"/&gt;'))
+data_a, data_b = mujoco.MjData(model_a), mujoco.MjData(model_b)
+
+max_diff = 0.0
+for _ in range(1500):                                       # 3 seconds
+    data_a.ctrl[0] = KP * (TARGET - data_a.qpos[0]) - KD * data_a.qvel[0]
+    data_b.ctrl[0] = TARGET                                 # position actuator: ctrl = target
+    mujoco.mj_step(model_a, data_a)
+    mujoco.mj_step(model_b, data_b)
+    max_diff = max(max_diff, abs(data_a.qpos[0] - data_b.qpos[0]))
+
+print(f"hand PD   : angle {data_a.qpos[0]:.6f} rad")
+print(f"position  : angle {data_b.qpos[0]:.6f} rad")
+print(f"largest difference over 3 s: {max_diff:.2e} rad")</code></pre>
+<pre class="output">hand PD   : angle 0.899205 rad
+position  : angle 0.899205 rad
+largest difference over 3 s: 1.11e-16 rad</pre>
+
+<p>A difference of 10<sup>−16</sup> rad is floating-point rounding: the two are the same controller. Both settle at
+0.899 rad because neither compensates gravity. So when should you use which?</p>
+
+<table>
+<tr><th>Built-in <code>position</code> actuator</th><th>Hand-written PD on a <code>motor</code></th></tr>
+<tr><td>Runs at every physics step, inside the engine (fast, no Python per step)</td><td>Runs at whatever rate your
+loop chooses</td></tr>
+<tr><td>Its damping can be integrated implicitly (stable with large kv, see 6.6)</td><td>Damping is always explicit</td></tr>
+<tr><td><code>ctrl</code> = target: perfect for RL policies and Menagerie robots</td><td>Full freedom: feed-forward,
+gain scheduling, saturation logic, integral terms</td></tr>
+</table>
+
+<div class="callout tip"><div class="callout-title">Tip</div>
+<p>You can give built-in actuators gravity compensation too. Adding <code>gravcomp="1"</code> to a
+<code>&lt;body&gt;</code> makes MuJoCo cancel gravity on that body, and <code>actuatorgravcomp="true"</code> on the
+joint routes that compensating torque through the joint's actuators (so it counts against their force limits). With
+both attributes on <code>pendulum.xml</code> and a position actuator with kp = 40, the pendulum settles at exactly
+1.000 rad.</p></div>
+
+<h2>Step 4: I — removing the last error</h2>
+
+<p>Gravity compensation needs a model of the load. When you don't have one (unknown payload, friction, a drone with an
+off-centre battery), the classic fix is an <strong>integral</strong> term: keep a running sum of the error and push
+proportionally to it,</p>
+
+<p style="text-align:center"><strong>τ = kp · e + ki · ∫e dt − kd · q̇</strong></p>
+
+<p>As long as any error remains, the integral keeps growing and the torque keeps rising, so the only possible resting
+point is e = 0. In code the integral is just a variable: <code>integral += error * dt</code>.</p>
+
+<p>The integral has a famous failure mode. When the motor is saturated (asking for more torque than it can give), the
+error stays large for a long time and the integral grows to a huge value — it "winds up". When the pendulum finally
+reaches the target, the wound-up integral keeps pushing and causes a big overshoot. The fix, <strong>anti-windup</strong>,
+is to stop integrating while the output is saturated. The next program lifts the pendulum to 2 rad with a motor
+limited to 6 N·m and <em>no</em> gravity model:</p>
+
+<pre data-file="examples/ch05/pid_antiwindup.py"><code class="language-python">"""PD vs PID vs PID with anti-windup, with a torque-limited motor and no gravity model."""
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import mujoco
+import numpy as np
+
+HERE = Path(__file__).parent
+model = mujoco.MjModel.from_xml_path(str(HERE / "pendulum.xml"))
+TARGET, KP, KI, KD = 2.0, 40.0, 60.0, 6.4
+TAU_MAX = 6.0                                    # our motor's torque limit [N m]
+dt = model.opt.timestep
+
+
+def run(ki, antiwindup, duration=4.0):
+    data = mujoco.MjData(model)
+    integral = 0.0
+    log = []
+    while data.time &lt; duration:
+        error = TARGET - data.qpos[0]
+        unclipped = KP * error + ki * integral - KD * data.qvel[0]
+        torque = np.clip(unclipped, -TAU_MAX, TAU_MAX)
+        # Anti-windup ("conditional integration"): only integrate while the motor
+        # is NOT saturated, or when integrating would pull us out of saturation.
+        if not antiwindup or torque == unclipped or np.sign(error) != np.sign(unclipped):
+            integral += error * dt
+        data.ctrl[0] = torque
+        mujoco.mj_step(model, data)
+        log.append((data.time, data.qpos[0], integral))
+    return np.array(log)
+
+
+fig, ax = plt.subplots(figsize=(6.4, 3.8))
+cases = [("PD (ki = 0)", 0.0, False, "#f47230"),
+         ("PID, no anti-windup", KI, False, "#ec4647"),
+         ("PID + anti-windup", KI, True, "#257de0")]
+for label, ki, aw, color in cases:
+    log = run(ki, aw)
+    peak_integral = f"{log[:, 2].max():.3f}" if ki else "-"
+    print(f"{label:20s} peak {log[:, 1].max():.3f} rad, final {log[-1, 1]:.3f} rad,"
+          f" largest integral {peak_integral}")
+    ax.plot(log[:, 0], log[:, 1], color=color, lw=2, label=label)
+ax.axhline(TARGET, color="#666666", ls="--", lw=1, label="target")
+ax.set_xlabel("time [s]")
+ax.set_ylabel("angle [rad]")
+ax.grid(color="#e7e7e7")
+ax.legend(loc="lower right", fontsize=8)
+fig.tight_layout()
+fig.savefig(HERE.parents[1] / "site" / "img" / "ch05" / "pid_antiwindup.png", dpi=110)</code></pre>
+<pre class="output">PD (ki = 0)          peak 1.877 rad, final 1.877 rad, largest integral -
+PID, no anti-windup  peak 2.707 rad, final 2.000 rad, largest integral 0.615
+PID + anti-windup    peak 2.061 rad, final 2.000 rad, largest integral 0.125</pre>
+
+<figure><img src="../img/ch05/pid_antiwindup.png" alt="PD settles at 1.88 rad; PID without anti-windup overshoots to 2.7 rad before settling at 2; PID with anti-windup barely overshoots and settles at 2." width="640">
+<figcaption>Integral action removes the steady-state error; anti-windup removes the overshoot it causes.</figcaption></figure>
+
+<p>PD alone stops short at 1.877 rad. Naive PID reaches 2.000 eventually, but only after overshooting to 2.7 rad: its
+integral wound up to 0.615 while the motor was saturated. With conditional integration the integral never exceeds
+0.125 and the overshoot nearly vanishes. Note that <code>np.clip</code> is our own torque limit here; in real
+code you would also set <code>ctrlrange</code> so the simulation enforces it.</p>
+
+<h3>The built-in pid actuator</h3>
+
+<p>MuJoCo 3.12 added a <code>&lt;pid&gt;</code> actuator that does all of this inside the engine: <code>kp</code>,
+<code>ki</code>, <code>kv</code> (or <code>dampratio</code>), an anti-windup clamp <code>imax</code> on the integral
+state and a setpoint rate limit <code>slewmax</code>. The integral lives in <code>data.act</code>.</p>
+
+<pre data-file="examples/ch05/pid_actuator.py"><code class="language-python">"""MuJoCo's built-in pid actuator (added in 3.12) vs the position actuator."""
+from pathlib import Path
+
+import mujoco
+
+xml = (Path(__file__).parent / "pendulum.xml").read_text()
+MOTOR = '&lt;motor name="torque" joint="hinge" ctrlrange="-15 15"/&gt;'
+
+servos = {
+    "position": '&lt;position name="a" joint="hinge" kp="40" kv="6.4"/&gt;',
+    "pid (pos)": '&lt;pid name="a" joint="hinge" kp="40" kv="6.4" ki="60" imax="1" input="pos"/&gt;',
+    "pid (pos vel)": '&lt;pid name="a" joint="hinge" kp="40" kv="6.4" ki="60" imax="1"/&gt;',
+}
+for label, line in servos.items():
+    model = mujoco.MjModel.from_xml_string(xml.replace(MOTOR, line))
+    data = mujoco.MjData(model)
+    data.ctrl[0] = 1.0                     # position setpoint is always the first input
+    for _ in range(2000):                  # 4 seconds
+        mujoco.mj_step(model, data)
+    print(f"{label:14s} nu={model.nu} na={model.na}  final angle {data.qpos[0]:.4f} rad")</code></pre>
+<pre class="output">position       nu=1 na=0  final angle 0.8992 rad
+pid (pos)      nu=1 na=1  final angle 1.0001 rad
+pid (pos vel)  nu=2 na=1  final angle 1.0001 rad</pre>
+
+<p>The position actuator stops at 0.899 as before; both pid variants reach the target thanks to the integral (and
+<code>na=1</code> shows the extra activation state that stores it). Look at <code>nu</code>: with the default
+<code>input="pos vel"</code> the pid actuator takes <em>two</em> controls, a position setpoint
+(<code>ctrl[0]</code>) and a velocity setpoint (<code>ctrl[1]</code>, left at 0 here), while
+<code>input="pos"</code> makes it a one-control actuator like <code>position</code>. That's the multi-input change
+mentioned in the MuJoCo 4 note of <a href="05-01-actuators.html">lesson 5.1</a>.</p>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>A quadrotor's inner loop is a PD (often PID) controller on each body angular rate or angle, and the "feed-forward"
+is the hover thrust m·g that holds the drone up while the feedback corrects disturbances. The integral term matters a
+lot for drones: an off-centre battery or a slightly weaker motor is a constant disturbance, exactly like gravity on
+our pendulum. Real flight controllers limit their integrators for exactly the reason you just saw. You'll build this in <a href="11-03-hover.html">lesson 11.3</a> and
+<a href="11-04-attitude-mixer.html">11.4</a>.</p></div>
+
+<div class="callout advanced"><div class="callout-title">For advanced readers</div>
+<p>Further reading: Åström &amp; Murray, <a href="https://fbswiki.org/">Feedback Systems</a> (free online), chapters
+on PID control; and the MuJoCo <a href="https://mujoco.readthedocs.io/en/latest/XMLreference.html#actuator-pid">pid
+actuator reference</a>. Joint-space control with full dynamics (computed torque) is in
+<a href="10-04-gravity-compensation.html">lesson 10.4</a>, and <a href="10-08-control-algorithms-map.html">lesson
+10.8</a> maps out LQR, MPC and friends.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>A PD controller with kp = 50 holds a joint against a
+constant 5 N·m load, with no feed-forward. Roughly what is the steady-state error? What happens if you double kd?</p>
+<details class="solution"><summary>Show Solution</summary><p>e = load / kp = 5 / 50 = 0.1 rad. Doubling kd changes
+nothing at steady state: the velocity is zero there, so the D term contributes no torque. kd only affects how the
+response gets there (less overshoot, slower).</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>A joint has inertia I = 0.04 kg·m² and you choose
+kp = 100. Which kd gives critical damping? Which kd gives ζ = 0.7?</p>
+<details class="solution"><summary>Show Solution</summary><p>kd = 2·ζ·√(kp·I) = 2·√(100·0.04) = 4 for ζ = 1, and
+0.7·4 = 2.8 for ζ = 0.7.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>Your PID controller works perfectly for small steps but
+overshoots wildly for large ones. What is the most likely cause, and the fix?</p>
+<details class="solution"><summary>Show Solution</summary><p>Integrator windup: large steps saturate the motor, the
+integral accumulates while saturated, and then pushes past the target. Fix it with anti-windup — stop integrating
+while saturated (conditional integration) or clamp the integral (like the pid actuator's <code>imax</code>).</p>
+</details></div>
+</div>
+
+</article>
+</body>
+</html>

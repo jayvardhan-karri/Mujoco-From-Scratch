@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="0.8">
+<article class="lesson">
+
+<p>Numbers in a terminal are precise, but nothing beats <em>seeing</em> your simulation: a box tumbling onto a floor
+tells you at a glance whether your model makes sense. MuJoCo comes with an interactive <strong>viewer</strong> — a window
+where you can watch the simulation in real time, rotate the camera, pause, reset, and even grab objects with the mouse.
+MuJoCo 4 adds a second, newer one: <strong>MuJoCo Studio</strong>. In this lesson you'll open both three different ways
+and learn the essential controls. Chapter 4 goes much deeper.</p>
+
+<h2>A model worth looking at</h2>
+
+<p>A single sphere is a bit dull, so here's a slightly nicer scene in its own file: a tilted box and a ball above a
+checkered floor, with a light and a sky gradient. You don't need to understand every line yet (textures and materials are
+<a href="02-08-materials-textures.html">lesson 2.8</a>, lights <a href="02-09-lights.html">lesson 2.9</a>):</p>
+
+<pre data-file="examples/ch00/falling_box.xml"><code class="language-xml">&lt;mujoco model="falling box"&gt;
+  &lt;asset&gt;
+    &lt;texture type="skybox" builtin="gradient" rgb1="0.4 0.6 0.8" rgb2="0 0 0" width="256" height="256"/&gt;
+    &lt;texture name="grid" type="2d" builtin="checker" width="512" height="512"
+             rgb1="0.2 0.3 0.4" rgb2="0.3 0.4 0.5"/&gt;
+    &lt;material name="grid" texture="grid" texrepeat="4 4" reflectance="0.2"/&gt;
+  &lt;/asset&gt;
+
+  &lt;worldbody&gt;
+    &lt;light pos="0 0 3" dir="0 0 -1" diffuse="0.8 0.8 0.8"/&gt;
+    &lt;geom name="floor" type="plane" size="2 2 0.1" material="grid"/&gt;
+
+    &lt;body name="box" pos="0 0 1" euler="20 30 0"&gt;
+      &lt;freejoint/&gt;
+      &lt;geom type="box" size="0.1 0.15 0.05" rgba="0.9 0.5 0.1 1"/&gt;
+    &lt;/body&gt;
+
+    &lt;body name="ball" pos="0.4 0.2 0.6"&gt;
+      &lt;freejoint/&gt;
+      &lt;geom type="sphere" size="0.08" rgba="0.2 0.6 0.9 1"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;</code></pre>
+
+<p>The <code>euler="20 30 0"</code> attribute tilts the box by 20° and 30° about two axes, so it lands on a corner and
+tumbles. (MJCF angles are in degrees by default — the Python API uses radians. <a href="02-05-pos-orientation.html">Lesson
+2.5</a> covers this.)</p>
+
+<figure><img src="../img/ch00/falling_box.png" alt="A rendered scene: an orange box and a blue ball falling above a dark blue checkered floor, with their shadows on the floor" width="640">
+<figcaption>The scene a quarter of a second after the start. This image was rendered without a window by
+<code>examples/ch00/render_falling_box.py</code> (off-screen rendering is <a href="04-06-offscreen-renderer.html">lesson
+4.6</a>); the viewer shows the same picture, live.</figcaption></figure>
+
+<h2>Way 1: the empty viewer + drag and drop</h2>
+
+<p>From the project folder, run the viewer as a module (the <code>-m</code> flag runs a module inside a package as a
+program):</p>
+
+<pre><code class="language-powershell">.venv\Scripts\python.exe -m mujoco.viewer</code></pre>
+
+<p>A window opens with an empty scene and the message <em>Drag-and-drop model file here</em>. Drag
+<code>falling_box.xml</code> from File Explorer onto the window. The model loads and starts simulating immediately. You
+can drop another file at any time to switch models — handy for quickly checking XML you're writing.</p>
+
+<h2>Way 2: give the file on the command line</h2>
+
+<pre><code class="language-powershell">.venv\Scripts\python.exe -m mujoco.viewer --mjcf=examples\ch00\falling_box.xml</code></pre>
+
+<p>Same viewer, model loaded straight away. If the XML contains an error, the error message is shown in the window instead
+of a crash, so you can fix the file and reload it.</p>
+
+<div class="callout tip"><div class="callout-title">Tip</div>
+<p>Edited the XML while the viewer is open? Press <kbd>Ctrl</kbd>+<kbd>L</kbd> (or click <strong>Reload</strong> in the
+left panel) to reload the file from disk — no need to restart.</p></div>
+
+<h2>Way 3: from your own script</h2>
+
+<p>Most of the time you'll open the viewer from a Python program, because that program built or modified the model:</p>
+
+<pre data-file="examples/ch00/view_falling_box.py"><code class="language-python"># Open the interactive viewer on falling_box.xml from a script.
+from pathlib import Path
+
+import mujoco
+import mujoco.viewer   # the viewer is a submodule: it must be imported explicitly
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "falling_box.xml"))
+data = mujoco.MjData(model)
+
+# Opens a window and runs the simulation until you close it. The call blocks:
+# the line after it only runs once the window is closed.
+mujoco.viewer.launch(model, data)
+print("Viewer closed. Simulated time reached:", round(data.time, 3), "s")</code></pre>
+
+<pre><code class="language-powershell">.venv\Scripts\python.exe examples\ch00\view_falling_box.py</code></pre>
+
+<p>A few things to notice:</p>
+<ul>
+<li><code>import mujoco.viewer</code> is required: the viewer is a <em>submodule</em> that <code>import mujoco</code>
+doesn't load automatically. Forgetting it gives <code>AttributeError: module 'mujoco' has no attribute 'viewer'</code>.</li>
+<li><code>mujoco.MjModel.from_xml_path(...)</code> loads XML from a file instead of a string. <code>Path(__file__).parent</code>
+means "the folder this script is in", so the script finds its XML no matter which folder you run it from
+(<a href="01-01-python-refresher.html">lesson 1.1</a> explains <code>pathlib</code>).</li>
+<li><code>mujoco.viewer.launch(model, data)</code> <strong>blocks</strong>: your script waits inside this call, and the
+viewer runs the simulation, until you close the window. Then the final <code>print</code> runs and shows how much
+simulated time passed. (You can also call <code>launch(model)</code> without <code>data</code>; the viewer then creates
+its own.)</li>
+</ul>
+
+<p>Because <code>launch</code> takes over the loop, you can't run your own controller code with it. For that there is
+<code>mujoco.viewer.launch_passive</code>, where <em>your</em> loop calls <code>mj_step</code> and the window just shows
+the result — that's <a href="04-02-passive-viewer.html">lesson 4.2</a>.</p>
+
+<h2>Driving the viewer</h2>
+
+<p>The window has the 3D scene in the middle, a <strong>left panel</strong> (sections such as File, Option, Simulation,
+Watch, Physics, Rendering, Visualization, Group enable) and a <strong>right panel</strong> (Joint and Control sliders).
+Press <kbd>F1</kbd> in the viewer for the built-in help. The controls you'll use constantly:</p>
+
+<h3>Camera (mouse)</h3>
+<table>
+<tr><th>Action</th><th>Effect</th></tr>
+<tr><td>Left-drag</td><td>Orbit (rotate the view around the look-at point)</td></tr>
+<tr><td>Right-drag</td><td>Pan (move the view); <kbd>Shift</kbd> + right-drag pans in the horizontal plane</td></tr>
+<tr><td>Scroll wheel, or middle-drag</td><td>Zoom</td></tr>
+<tr><td>Right double-click</td><td>Centre the camera on the clicked point</td></tr>
+<tr><td><kbd>Ctrl</kbd> + right double-click</td><td>Make the camera track the clicked body</td></tr>
+<tr><td><kbd>Esc</kbd></td><td>Back to the free camera; <kbd>[</kbd> / <kbd>]</kbd> cycle through cameras defined in the model</td></tr>
+</table>
+
+<h3>Simulation (keyboard)</h3>
+<table>
+<tr><th>Key</th><th>Effect</th></tr>
+<tr><td><kbd>Space</kbd></td><td>Pause / run</td></tr>
+<tr><td><kbd>Backspace</kbd></td><td>Reset the simulation to its initial state</td></tr>
+<tr><td><kbd>→</kbd> (while paused)</td><td>Advance one step; <kbd>←</kbd> steps back through the recorded history</td></tr>
+<tr><td><kbd>+</kbd> / <kbd>-</kbd></td><td>Speed up / slow down (slow motion is great for fast contacts)</td></tr>
+<tr><td><kbd>Tab</kbd> / <kbd>Shift</kbd>+<kbd>Tab</kbd></td><td>Hide/show the left / right panel</td></tr>
+<tr><td><kbd>F1</kbd> … <kbd>F5</kbd></td><td>Help, Info (time, energy…), Profiler, Sensor plots, Full screen</td></tr>
+</table>
+
+<h3>Grabbing objects (perturbation)</h3>
+<p>You can poke the simulation with the mouse — the fastest way to check that a model reacts sensibly:</p>
+<ol>
+<li><strong>Double-click</strong> a body to select it (it is highlighted). Double-click empty space to deselect.</li>
+<li>Hold <kbd>Ctrl</kbd> and <strong>right-drag</strong> to pull it around: the viewer applies a spring-like
+<em>force</em> pulling the body towards the mouse (<kbd>Ctrl</kbd>+<kbd>Shift</kbd> moves it in the horizontal plane).</li>
+<li>Hold <kbd>Ctrl</kbd> and <strong>left-drag</strong> to apply a <em>torque</em> that rotates it.</li>
+</ol>
+<p>Try it: pause with <kbd>Space</kbd>, reset with <kbd>Backspace</kbd>, run again, then select the box once it has
+landed and drag it across the floor. You'll see it tip and slide — friction at work.</p>
+
+<div class="callout note"><div class="callout-title">Note</div>
+<p>Perturbation forces are applied through <code>data.xfrc_applied</code>, the same array your own code can use to push
+bodies (used for wind on a drone in <a href="11-08-wind-drag.html">lesson 11.8</a>).</p></div>
+
+<h2>MuJoCo Studio: the new viewer</h2>
+
+<p>MuJoCo 4 installs a second viewer, <strong>MuJoCo Studio</strong>, from the <code>mujoco-studio</code> package. It is
+the designated successor of <code>mujoco.viewer</code>: a modern physically-based renderer (Filament), dockable panels
+built with Dear ImGui, a plugin system for adding your own panels in Python, and the ability to stream the viewer into a
+web browser. The classic viewer isn't going away soon and is what most existing code and tutorials use, so this course
+uses both.</p>
+
+<p>Studio installs a command-line program, <code>mujoco-studio</code>, into the venv. Its <code>--help</code> lists the
+options:</p>
+
+<pre><code class="language-powershell">.venv\Scripts\mujoco-studio.exe --help</code></pre>
+<pre class="output">usage: mujoco-studio [-h] [--model MODEL] [--plugins PLUGINS]
+                     [--gfx {opengl,opengl_headless,opengl_software,vulkan,vulkan_software,web,webgl}]
+                     [--port PORT] [--private] [--width WIDTH]
+                     [--height HEIGHT] [--hot_reload HOT_RELOAD]
+                     [pos_model]
+
+positional arguments:
+  pos_model             Path to model file.
+
+options:
+  -h, --help            show this help message and exit
+  --model MODEL         Path to model file.
+  --plugins PLUGINS     Comma-separated list of Python plugin files (.py) to
+                        load.
+  --gfx {opengl,opengl_headless,opengl_software,vulkan,vulkan_software,web,webgl}
+                        Graphics mode ("web" launches Web Viewer).
+  --port PORT           Web Viewer port (0 picks first free port &gt;= 8080).
+  --private             Accept Web Viewer connections only from this machine
+                        (localhost).
+  --width WIDTH         Width of the output image.
+  --height HEIGHT       Height of the output image
+  --hot_reload HOT_RELOAD
+                        What is reloaded when modified. Options are '',
+                        'plugins', 'model', 'all', 'Plugin1,Plugin2,...'.
+                        Default is '', meaning nothing.</pre>
+
+<p>The everyday uses:</p>
+
+<pre><code class="language-powershell"># Native window with a model (with an activated venv, just "mujoco-studio ...")
+.venv\Scripts\mujoco-studio.exe examples\ch00\falling_box.xml
+
+# Reload the model automatically whenever you save the XML
+.venv\Scripts\mujoco-studio.exe examples\ch00\falling_box.xml --hot_reload=model
+
+# Same thing, started as a Python module
+.venv\Scripts\python.exe -m mujoco.studio.viewer --model=examples\ch00\falling_box.xml</code></pre>
+
+<div class="callout warning"><div class="callout-title">If the window crashes with "Target not found"</div>
+<p>On some Windows PCs (including the one this course was tested on, a laptop with an integrated and an NVIDIA GPU),
+MuJoCo Studio 4.1.0 stops right after opening with <code>ValueError: Target not found:</code>, from the command line
+and from Python alike, whichever GPU renders (the author tested both). Add <code>--gfx=opengl_headless</code>: you still get a
+normal window, Studio just renders each frame into memory first. Lesson <a href="17-05-studio-from-python.html">17.5</a> explains the modes.</p>
+</div>
+
+<p>With <code>--gfx=web</code>, Studio doesn't open a window: it runs a small web server and shows the viewer in your
+browser. That's useful on a machine without a screen (a lab server, a cloud GPU, WSL), viewed from another computer.
+With <code>--private</code> it only accepts connections from your own machine and prints:</p>
+
+<pre><code class="language-powershell">.venv\Scripts\mujoco-studio.exe examples\ch00\falling_box.xml --gfx=web --private</code></pre>
+<pre class="output">+---------------------------------------------------------------------+
+| MuJoCo Web Viewer running at:                                       |
+|                                                                     |
+|   Local:  http://localhost:8080/                                    |
+|                                                                     |
+| Ctrl+C to quit                                                      |
+|                                                                     |
+| Warning: No authentication or encryption. Anyone who can reach this |
+|          port can connect and see your logs and file paths.         |
++---------------------------------------------------------------------+</pre>
+
+<p>On a desktop it also opens that address in your default browser. Press <kbd>Ctrl</kbd>+<kbd>C</kbd> in the terminal
+to stop it.</p>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p>Without <code>--private</code>, the web viewer listens on all network interfaces, so anyone on the same network who
+can reach the port can open it — and, as the banner says, there's no password or encryption. Use
+<code>--private</code> unless you deliberately want to view it from another machine on a network you trust.</p></div>
+
+<div class="callout mj4"><div class="callout-title">MuJoCo 4 note</div>
+<p>Studio grew during late 3.x and became a separately installed, documented part of MuJoCo in 4.0 (the browser mode
+works on Windows since 4.0.1). Older tutorials only know <code>mujoco.viewer</code> and the C program
+<code>simulate</code>, whose controls are the ones in the tables above. There's also <strong>MuJoCo Live</strong>, a
+version of Studio that runs entirely in the browser with no install: open <a href="https://live.mujoco.org">live.mujoco.org</a>
+and drop an XML file on it. See the <a href="https://mujoco.readthedocs.io/en/latest/studio/index.html">Studio
+documentation</a>; <a href="04-01-interactive-viewer.html">lesson 4.1</a> compares the two viewers in detail.</p></div>
+
+<h2>Checking viewer scripts without a window</h2>
+
+<p>A script that opens a viewer can't be tested automatically — it waits for a human to close the window. This project
+contains a helper, <code>tools\headless_check.py</code>, which replaces the viewer with a fake one, runs the script, and
+reports whether it finished without errors. It's how every viewer example in this course was checked:</p>
+
+<pre><code class="language-powershell">.venv\Scripts\python.exe tools\headless_check.py examples\ch00\view_falling_box.py</code></pre>
+
+<p>Use it the same way for your own viewer scripts when you want a quick "does it at least run?" check.</p>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>The perturbation controls are a great way to test a drone controller later: while it hovers, select the drone and
+<kbd>Ctrl</kbd>+right-drag it sideways, then let go and watch whether your controller brings it back smoothly.
+That's a "disturbance rejection" test, done in two seconds with a mouse.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>Your script contains <code>import mujoco</code> and
+<code>mujoco.viewer.launch(model)</code> and fails with <code>AttributeError: module 'mujoco' has no attribute
+'viewer'</code>. Fix it.</p>
+<details class="solution"><summary>Show Solution</summary><p>Add <code>import mujoco.viewer</code>. The viewer is a
+submodule that isn't imported automatically.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>In <code>view_falling_box.py</code>, when does the line
+<code>print("Viewer closed. ...")</code> run?</p>
+<details class="solution"><summary>Show Solution</summary><p>Only after you close the viewer window:
+<code>mujoco.viewer.launch</code> blocks until then.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>Which keys pause the simulation, and reset it to the
+start?</p>
+<details class="solution"><summary>Show Solution</summary><p><kbd>Space</kbd> pauses/resumes; <kbd>Backspace</kbd>
+resets.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

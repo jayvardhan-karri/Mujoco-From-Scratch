@@ -1,0 +1,37 @@
+<mujoco model="four_bar">
+  <option timestep="0.001" gravity="0 0 -9.81"/>
+  <visual><global offwidth="640" offheight="480"/></visual>
+  <asset>
+    <texture type="skybox" builtin="gradient" rgb1="0.95 0.95 0.97" rgb2="0.7 0.75 0.85" width="64" height="64"/>
+  </asset>
+  <default>
+    <joint type="hinge" axis="0 1 0" damping="0.01"/>
+    <geom type="capsule" size="0.01" mass="0.2" contype="0" conaffinity="0"/>
+  </default>
+  <worldbody>
+    <light pos="0 -1 2" dir="0 0.5 -1"/>
+    <!-- ground link: two fixed pivots A and D, 0.3 m apart -->
+    <geom name="ground" fromto="0 0.03 0.5 0.3 0.03 0.5" rgba="0.4 0.4 0.4 1"/>
+    <body name="crank" pos="0 0 0.5">                         <!-- pivot A -->
+      <joint name="crank_joint"/>
+      <geom fromto="0 0 0 0 0 0.1" rgba="0.9 0.3 0.3 1"/>       <!-- A to B, 0.1 m -->
+      <body name="coupler" pos="0 0 0.1">                     <!-- pivot B -->
+        <joint name="coupler_joint"/>
+        <geom fromto="0 0 0 0.3 0 0.1" rgba="0.3 0.6 0.9 1"/>   <!-- B to C, 0.316 m -->
+        <site name="coupler_end" pos="0.3 0 0.1" size="0.015"/>
+      </body>
+    </body>
+    <body name="rocker" pos="0.3 0 0.5">                      <!-- pivot D -->
+      <joint name="rocker_joint"/>
+      <geom fromto="0 0 0 0 0 0.2" rgba="0.3 0.8 0.4 1"/>       <!-- D to C, 0.2 m -->
+      <site name="rocker_end" pos="0 0 0.2" size="0.015"/>
+    </body>
+  </worldbody>
+  <equality>
+    <!-- close the loop: point C of the coupler stays glued to the tip of the rocker -->
+    <connect name="close_loop" body1="coupler" body2="rocker" anchor="0.3 0 0.1"/>
+  </equality>
+  <actuator>
+    <velocity name="crank_motor" joint="crank_joint" kv="0.5"/>
+  </actuator>
+</mujoco>

@@ -1,0 +1,337 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="4.5">
+<article class="lesson">
+
+<p>XML cameras are fixed at compile time. Sometimes you want the view to be <em>programmable</em>: a camera that chases
+the ball from behind, slowly orbits the robot for a demo video, or switches to the drone's FPV camera when the drone
+takes off. In MuJoCo, the view that the viewer (and the renderer) looks through is described by a small struct called
+<strong><code>MjvCamera</code></strong>, and you can set it from Python. This lesson shows how, first in the passive
+viewer, then with the offscreen renderer.</p>
+
+<h2>MjvCamera: the abstract camera</h2>
+
+<p>An <code>MjvCamera</code> ("v" for visualization) is not part of the model. It lives outside
+<code>MjModel</code>/<code>MjData</code> and just says how to look at them. Create one and print it:</p>
+
+<pre data-label="snippet"><code class="language-python">&gt;&gt;&gt; cam = mujoco.MjvCamera()
+&gt;&gt;&gt; print(cam)
+&lt;MjvCamera
+  azimuth: 90.0
+  distance: 2.0
+  elevation: -45.0
+  fixedcamid: -1
+  lookat: array([0., 0., 0.])
+  orthographic: 0
+  trackbodyid: -1
+  type: 0
+&gt;</code></pre>
+
+<p>Its <code>type</code> decides which of the other fields matter:</p>
+
+<table>
+<tr><th><code>cam.type</code></th><th>What you see</th><th>Fields used</th></tr>
+<tr><td><code>mjCAMERA_FREE</code> (0)</td><td>an orbiting camera around a point</td><td><code>lookat</code>, <code>distance</code>, <code>azimuth</code>, <code>elevation</code></td></tr>
+<tr><td><code>mjCAMERA_TRACKING</code> (1)</td><td>like free, but <code>lookat</code> follows a body</td><td><code>trackbodyid</code>, <code>distance</code>, <code>azimuth</code>, <code>elevation</code></td></tr>
+<tr><td><code>mjCAMERA_FIXED</code> (2)</td><td>through one of the model's XML cameras</td><td><code>fixedcamid</code></td></tr>
+<tr><td><code>mjCAMERA_USER</code> (3)</td><td>nothing is computed for you (advanced)</td><td>—</td></tr>
+</table>
+
+<p>The free and tracking cameras are described in <strong>spherical coordinates</strong> around the
+<code>lookat</code> point:</p>
+
+<ul>
+<li><code>distance</code> — how far the camera is from <code>lookat</code>, in metres.</li>
+<li><code>azimuth</code> — compass direction the camera <em>faces</em>, in degrees, measured around the vertical axis.
+At azimuth 0 the camera looks along +X (it sits on the −X side); at azimuth 90 it looks along +Y.</li>
+<li><code>elevation</code> — up/down tilt in degrees. <strong>Negative looks down</strong>: −90 is straight down, 0 is
+horizontal.</li>
+</ul>
+
+<div class="callout tip"><div class="callout-title">Tip</div><p>These are exactly the numbers the viewer changes when you
+drag with the mouse: left-drag changes azimuth and elevation, scrolling changes distance, right-drag moves
+<code>lookat</code>. The Visualization → Free Camera section of the viewer shows them live, so you can find good values
+with the mouse and then type them into your script.</p></div>
+
+<h2>A chase camera in the passive viewer</h2>
+
+<p>The passive-viewer handle has a <code>cam</code> attribute: the <code>MjvCamera</code> the window draws through.
+Change it (under <code>viewer.lock()</code>, as lesson <a href="04-02-passive-viewer.html">4.2</a> explained) and the
+view changes:</p>
+
+<pre data-file="examples/ch04/viewer_chase_cam.py"><code class="language-python">"""Make the viewer's camera chase the rolling ball."""
+import time
+from pathlib import Path
+
+import mujoco
+import mujoco.viewer
+
+XML_PATH = Path(__file__).parent / "demo_scene.xml"
+model = mujoco.MjModel.from_xml_path(str(XML_PATH))
+data = mujoco.MjData(model)
+
+with mujoco.viewer.launch_passive(model, data) as viewer:
+    with viewer.lock():
+        viewer.cam.type = mujoco.mjtCamera.mjCAMERA_TRACKING
+        viewer.cam.trackbodyid = model.body("ball").id
+        viewer.cam.distance = 2.0      # metres from the ball
+        viewer.cam.azimuth = 120       # degrees around the vertical axis
+        viewer.cam.elevation = -20     # degrees; negative = looking down
+
+    while viewer.is_running() and data.time &lt; 8.0:
+        mujoco.mj_step(model, data)
+        viewer.sync()
+        time.sleep(model.opt.timestep)</code></pre>
+
+<p>When you run it, the view stays locked on the orange ball as it rolls down the ramp and bounces off the box. It's the
+same as <kbd>Ctrl</kbd>+right-double-clicking the ball in the viewer, but set up from code. You can still orbit and zoom
+with the mouse: the tracking camera keeps following, from the new angle.</p>
+
+<p><code>model.body("ball").id</code> is named access (lesson <a href="03-04-named-access.html">3.4</a>): the tracking
+camera wants a <em>body id</em>, not a name or a geom id. A tracking camera follows the centre of mass of the body's
+whole subtree (the body and everything attached below it), which for the ball is just its centre.</p>
+
+<h2>An orbiting camera, then a cut to an XML camera</h2>
+
+<p>Because <code>viewer.cam</code> is just numbers, animating it is easy: change <code>azimuth</code> a little every
+frame. This script orbits for 6 seconds, then switches to the <code>ball_watch</code> camera from the XML:</p>
+
+<pre data-file="examples/ch04/viewer_orbit.py"><code class="language-python">"""Orbit the free camera around the scene, then switch to a camera from the XML."""
+import time
+from pathlib import Path
+
+import mujoco
+import mujoco.viewer
+
+XML_PATH = Path(__file__).parent / "demo_scene.xml"
+model = mujoco.MjModel.from_xml_path(str(XML_PATH))
+data = mujoco.MjData(model)
+
+ORBIT_SPEED = 30.0   # degrees of azimuth per second of sim time
+
+with mujoco.viewer.launch_passive(model, data) as viewer:
+    with viewer.lock():
+        viewer.cam.type = mujoco.mjtCamera.mjCAMERA_FREE
+        viewer.cam.lookat[:] = [0.0, 0.0, 0.3]   # point the camera orbits around
+        viewer.cam.distance = 4.0
+        viewer.cam.elevation = -25
+
+    while viewer.is_running() and data.time &lt; 12.0:
+        mujoco.mj_step(model, data)
+        with viewer.lock():
+            if data.time &lt; 6.0:
+                viewer.cam.azimuth = (90 + ORBIT_SPEED * data.time) % 360
+            elif viewer.cam.type != mujoco.mjtCamera.mjCAMERA_FIXED:
+                viewer.cam.type = mujoco.mjtCamera.mjCAMERA_FIXED
+                viewer.cam.fixedcamid = model.camera("ball_watch").id
+                print(f"t = {data.time:.2f} s: switched to camera 'ball_watch'")
+        viewer.sync()
+        time.sleep(model.opt.timestep)</code></pre>
+
+<p>The terminal prints <code>t = 6.00 s: switched to camera 'ball_watch'</code> at the cut. Two details:</p>
+<ul>
+<li>The azimuth is computed from <code>data.time</code>, not incremented by a fixed amount per loop. That makes the orbit
+speed independent of how fast your loop runs (lesson <a href="04-03-real-time.html">4.3</a>): 30° per second of
+<em>simulated</em> time, always.</li>
+<li>To look through an XML camera, set <code>type = mjCAMERA_FIXED</code> and <code>fixedcamid</code> to the camera's
+id. This works for cameras in moving bodies too, despite the name "fixed" — try <code>"fpv"</code> or
+<code>"ball_chase"</code>.</li>
+</ul>
+
+<div class="callout warning"><div class="callout-title">Warning</div><p>If your script sets the camera every frame (as
+in the orbit), the mouse can no longer move it: your code overwrites the user's drag on the next frame. Set the camera
+once before the loop if you want users to be able to look around.</p></div>
+
+<h2>MjvCamera with the offscreen renderer</h2>
+
+<p>The same struct drives <code>mujoco.Renderer</code>, which you'll meet properly in the next lesson: instead of a
+camera name, pass an <code>MjvCamera</code> to <code>update_scene</code>. This program renders an orbit and a chase
+sequence as image strips:</p>
+
+<pre data-file="examples/ch04/renderer_mjvcamera.py"><code class="language-python">"""Use an MjvCamera with the offscreen Renderer: an orbit and a chase camera."""
+from pathlib import Path
+
+import mujoco
+import numpy as np
+from PIL import Image
+
+HERE = Path(__file__).parent
+IMG_DIR = HERE.parents[1] / "site" / "img" / "ch04"
+
+model = mujoco.MjModel.from_xml_path(str(HERE / "demo_scene.xml"))
+data = mujoco.MjData(model)
+mujoco.mj_forward(model, data)
+
+cam = mujoco.MjvCamera()                 # starts as a free camera
+mujoco.mjv_defaultFreeCamera(model, cam)
+print(f"default free camera: lookat={cam.lookat.round(2)}, distance={cam.distance:.2f}, "
+      f"azimuth={cam.azimuth}, elevation={cam.elevation}")
+
+with mujoco.Renderer(model, 180, 240) as renderer:
+    # 1) Orbit: same lookat and distance, four different azimuths.
+    cam.lookat[:] = [0.0, 0.0, 0.3]
+    cam.distance, cam.elevation = 4.0, -25
+    orbit = []
+    for azimuth in [0, 90, 180, 270]:
+        cam.azimuth = azimuth
+        renderer.update_scene(data, camera=cam)
+        orbit.append(renderer.render())
+    Image.fromarray(np.hstack(orbit)).save(IMG_DIR / "orbit_frames.png")
+
+    # 2) Chase: a tracking camera keeps the ball centred while it rolls.
+    cam.type = mujoco.mjtCamera.mjCAMERA_TRACKING
+    cam.trackbodyid = model.body("ball").id
+    cam.distance, cam.azimuth, cam.elevation = 1.5, 60, -20
+    chase = []
+    for t in [0.5, 1.0, 1.5, 2.0]:
+        while data.time &lt; t:
+            mujoco.mj_step(model, data)
+        renderer.update_scene(data, camera=cam)
+        chase.append(renderer.render())
+        print(f"t={data.time:.1f} s  ball at {data.body('ball').xpos.round(2)}  "
+              f"camera lookat {cam.lookat.round(2)}")
+    Image.fromarray(np.hstack(chase)).save(IMG_DIR / "chase_frames.png")</code></pre>
+<pre class="output">default free camera: lookat=[-0.15  0.41  0.4 ], distance=4.82, azimuth=90.0, elevation=-45.0
+t=0.5 s  ball at [-1.14  0.    0.5 ]  camera lookat [-1.14  0.    0.5 ]
+t=1.0 s  ball at [-0.3  0.   0.2]  camera lookat [-0.3  0.   0.2]
+t=1.5 s  ball at [ 0.93 -0.    0.1 ]  camera lookat [ 0.93 -0.    0.1 ]
+t=2.0 s  ball at [ 0.88 -0.    0.1 ]  camera lookat [ 0.88 -0.    0.1 ]</pre>
+
+<figure><img src="../img/ch04/orbit_frames.png" alt="Four views of the demo scene from azimuth 0, 90, 180 and 270 degrees" width="720">
+<figcaption>Orbit: azimuth 0°, 90°, 180°, 270° around the same <code>lookat</code> point.</figcaption></figure>
+
+<figure><img src="../img/ch04/chase_frames.png" alt="Four images in which the orange ball is always in the centre while it rolls down the ramp" width="720">
+<figcaption>Chase: a tracking camera at t = 0.5, 1.0, 1.5, 2.0&nbsp;s. The ball stays centred; the world moves
+past it.</figcaption></figure>
+
+<p>Things to notice in the code and output:</p>
+<ul>
+<li><code>mujoco.mjv_defaultFreeCamera(model, cam)</code> fills in the same default view the viewer starts with: it
+looks at the model's centre (<code>model.stat.center</code>) from 1.5 × the model's size
+(<code>model.stat.extent</code>), azimuth 90, elevation −45. A good starting point when you know nothing about a
+model.</li>
+<li>For a tracking camera, <code>update_scene</code> <em>writes</em> the body position into
+<code>cam.lookat</code> — the output shows <code>lookat</code> following the ball exactly.</li>
+<li>One <code>MjvCamera</code> object is reused for all frames: just change its fields between
+<code>update_scene</code> calls.</li>
+</ul>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div><p>There are two kinds of "camera" in
+MuJoCo. <strong>Model cameras</strong> (<code>&lt;camera&gt;</code> in XML) are part of the world and move with bodies.
+An <strong><code>MjvCamera</code></strong> is a viewpoint used for drawing; its <code>mjCAMERA_FIXED</code> type simply
+borrows a model camera. The viewer and the renderer only ever look through an <code>MjvCamera</code>.</p></div>
+
+<h2>Drone corner: FPV and chase view</h2>
+
+<p>Let's fly the demo scene's mocap "drone" in a circle and look at it three ways: through its FPV camera (an XML
+camera fixed to the drone), through a tracking <code>MjvCamera</code> placed behind it, and through the fixed overview
+camera.</p>
+
+<pre data-file="examples/ch04/drone_fpv_chase.py"><code class="language-python">"""Fly the demo-scene "drone" in a circle and render its FPV and chase views."""
+import math
+from pathlib import Path
+
+import mujoco
+import numpy as np
+from PIL import Image
+
+HERE = Path(__file__).parent
+OUT = HERE.parents[1] / "site" / "img" / "ch04" / "drone_fpv_chase.png"
+
+model = mujoco.MjModel.from_xml_path(str(HERE / "demo_scene.xml"))
+data = mujoco.MjData(model)
+
+CENTER, RADIUS, HEIGHT = (-1.0, 0.0), 1.8, 1.0   # circle centre (m), radius (m), altitude (m)
+OMEGA, PHASE = 0.5, -1.8                           # angular speed (rad/s), start angle (rad)
+
+
+def place_drone(t):
+    """Move the mocap drone along a circle, nose pointing along its velocity."""
+    angle = PHASE + OMEGA * t
+    yaw = angle + math.pi / 2                 # direction of travel (counter-clockwise)
+    data.mocap_pos[0] = [CENTER[0] + RADIUS * math.cos(angle),
+                         CENTER[1] + RADIUS * math.sin(angle), HEIGHT]
+    data.mocap_quat[0] = [math.cos(yaw / 2), 0, 0, math.sin(yaw / 2)]   # [w, x, y, z]
+    return math.degrees(yaw)
+
+
+chase = mujoco.MjvCamera()
+chase.type = mujoco.mjtCamera.mjCAMERA_TRACKING
+chase.trackbodyid = model.body("drone").id
+chase.distance, chase.elevation = 1.2, -15
+
+while data.time &lt; 2.5:
+    yaw_deg = place_drone(data.time)
+    mujoco.mj_step(model, data)
+
+with mujoco.Renderer(model, 240, 320) as renderer:
+    views = []
+    renderer.update_scene(data, camera="fpv")      # camera fixed to the drone body
+    views.append(renderer.render())
+    chase.azimuth = yaw_deg                        # look the way the drone flies
+    renderer.update_scene(data, camera=chase)
+    views.append(renderer.render())
+    renderer.update_scene(data, camera="overview")
+    views.append(renderer.render())
+
+print(f"t = {data.time:.2f} s, drone at {data.body('drone').xpos.round(2)}, yaw = {yaw_deg:.0f} deg")
+Image.fromarray(np.hstack(views)).save(OUT)</code></pre>
+<pre class="output">t = 2.50 s, drone at [ 0.53 -0.94  1.  ], yaw = 58 deg</pre>
+
+<figure><img src="../img/ch04/drone_fpv_chase.png" alt="Left: the drone's first-person view of the coloured objects; middle: a chase view from behind the drone; right: the overview camera" width="720">
+<figcaption>Left: FPV camera (fixed to the drone). Middle: tracking <code>MjvCamera</code> with azimuth = drone heading,
+so it always looks over the drone's "shoulder". Right: the fixed overview camera.</figcaption></figure>
+
+<p>The chase trick is one line: <code>chase.azimuth = yaw_deg</code>. Azimuth is the direction the camera faces, so
+giving it the drone's heading puts the camera behind the drone looking forward. The heading is the angle of travel
+around the circle plus 90° (the tangent direction); the drone's orientation quaternion
+<code>[cos(yaw/2), 0, 0, sin(yaw/2)]</code> is a pure rotation about Z (lesson <a href="01-06-rotations.html">1.6</a>,
+remember MuJoCo's [w, x, y, z] order).</p>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div><p>A tracking camera with a fixed azimuth
+(say 90) keeps a steady, world-aligned view no matter how the drone turns — best for judging position control. Setting
+azimuth to the heading every frame gives the "video game" chase view — best for judging what the pilot would see.
+When the drone rolls and pitches, neither of these tilts; only the FPV camera does, which is exactly why FPV footage
+reveals attitude-control wobble that the chase view hides.</p></div>
+
+<div class="callout advanced"><div class="callout-title">For advanced readers</div><p>
+<code>mujoco.mjv_moveCamera(model, action, reldx, reldy, cam)</code> applies mouse-style motions (an
+<code>mjtMouse</code> action such as <code>mjMOUSE_ROTATE_V</code>, <code>mjMOUSE_ZOOM</code>) to an
+<code>MjvCamera</code>, the same way the viewer does. Since MuJoCo 3.11 it no longer takes a scene argument; older
+tutorials that pass <code>scene</code> before <code>cam</code> fail with a <code>TypeError</code>. Setting
+the four spherical coordinates directly, as in this lesson, is simpler and never changes between versions.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>You want to look at the scene from directly above, centred
+on the origin, from 6&nbsp;m away. Which free-camera values do you set?</p>
+<details class="solution"><summary>Show Solution</summary><p><code>cam.type = mujoco.mjtCamera.mjCAMERA_FREE</code>,
+<code>cam.lookat[:] = [0, 0, 0]</code>, <code>cam.distance = 6</code>, <code>cam.elevation = -90</code> (straight down).
+The azimuth then only rotates the picture; 90 puts +Y at the top of the image.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>This chase camera doesn't follow anything. Why?</p>
+<pre data-label="snippet"><code class="language-python">cam = mujoco.MjvCamera()
+cam.trackbodyid = model.body("ball").id
+cam.distance = 2.0</code></pre>
+<details class="solution"><summary>Show Solution</summary><p>The <code>type</code> was never changed: it is still
+<code>mjCAMERA_FREE</code> (0), which ignores <code>trackbodyid</code>. Add
+<code>cam.type = mujoco.mjtCamera.mjCAMERA_TRACKING</code>.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>How do you show the view of the XML camera named
+<code>"fpv"</code> in the passive viewer from code?</p>
+<details class="solution"><summary>Show Solution</summary><p>Inside <code>with viewer.lock():</code> set
+<code>viewer.cam.type = mujoco.mjtCamera.mjCAMERA_FIXED</code> and
+<code>viewer.cam.fixedcamid = model.camera("fpv").id</code>.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

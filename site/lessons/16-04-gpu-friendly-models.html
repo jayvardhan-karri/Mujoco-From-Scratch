@@ -1,0 +1,803 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="16.4">
+<article class="lesson">
+
+<p>You have seen what Menagerie changes in its <code>_mjx</code> files (lesson
+<a href="16-02-anatomy-of-mjx-models.html">16.2</a>) and what each backend supports (lesson
+<a href="16-03-feature-support.html">16.3</a>). Now you do it yourself, twice. First the quadrotor you built in
+chapter 11 becomes <code>examples/ch16/quadrotor_gpu.xml</code> — the model the rest of this chapter uses, up to 4,096
+drones in lesson <a href="16-08-drone-swarm-project.html">16.8</a>. Then a small rover, written the way you would
+naturally write it for the CPU (meshes, cylinder wheels, everything colliding), gets the same treatment. Each step of
+the conversion is one item of a checklist you can reuse for any model.</p>
+
+<h2>Rule zero: keep the interface</h2>
+
+<p>The point of a GPU version is to train or test something that later runs against the normal model, the real
+robot, or both. So before changing anything, decide what must <em>not</em> change. For the quadrotor that is everything
+the chapter-11 code touches: the body <code>quad</code> with its free joint <code>root</code>; actuators
+<code>motor1</code>…<code>motor4</code> with ctrl = thrust in newtons (0–6 N, 20 ms motor lag); sites
+<code>rotor1</code>…<code>rotor4</code>, <code>imu</code> and <code>range</code>; sensors <code>gyro</code>,
+<code>accel</code>, <code>quat</code>, <code>pos</code>, <code>linvel</code>, <code>range</code>; the keyframe
+<code>hover</code>; and the mass and inertia, which the mixer of lesson <a href="11-04-attitude-mixer.html">11.4</a>
+is built from. Keep them, and <code>quadlib.allocation_matrix</code>, the controllers and every chapter-11 script work
+on the new file unchanged.</p>
+
+<div class="callout best-practice"><div class="callout-title">Best practice</div><p>Make a GPU model a separate file
+next to the original (<code>quadrotor.xml</code> → <code>quadrotor_gpu.xml</code>, like Menagerie's
+<code>go2.xml</code> → <code>go2_mjx.xml</code>), and write down at the top of it what changed and why. Six months from
+now you will want to know which differences are deliberate.</p></div>
+
+<h2>Step 1: find out what you have</h2>
+
+<p>Lesson 16.3's checker already told us about the chapter-11 model: 17 collision geoms (16 on the drone plus the
+floor), 16 candidate pairs against the floor (8 plane–capsule from arms and legs, 4 plane–box from the hub, battery,
+nose and tail, 4 plane–cylinder from the motors), all primitive in MuJoCo Warp and all supported by MJX. Lesson 16.2
+measured the hidden cost: MJX reserves 44 contacts and 176 solver rows per world, every step, for a drone that is
+touching nothing.</p>
+
+<p>That is the typical situation with a hand-written model: nothing is <em>broken</em>, it is just that every geom
+collides because <code>contype="1" conaffinity="1"</code> is MuJoCo's default. The arms can't touch the floor before
+the legs do, the nose marker is 1 cm big, the battery hangs between the legs. Each of them is a pair checked on every
+step for nothing.</p>
+
+<h2>Step 2: make every geom visual by default</h2>
+
+<p>The single most useful change is one line in the default class: a drone geom does <em>not</em> collide unless it
+says so.</p>
+
+<pre data-label="quadrotor_gpu.xml (the default class)"><code class="language-xml">    &lt;default class="quad"&gt;
+      &lt;!-- by default a drone geom is VISUAL: it has mass but never collides --&gt;
+      &lt;geom contype="0" conaffinity="0" group="2" rgba="0.15 0.15 0.17 1"/&gt;</code></pre>
+
+<p>All the chapter-11 geoms — hub, battery, arms, motors, props, legs — stay in the file with exactly the same sizes,
+positions and <code>mass</code> values. A geom with <code>contype="0" conaffinity="0"</code> never enters a candidate
+pair, but MuJoCo still uses it to compute the body's mass and inertia (lesson
+<a href="02-07-mass-inertia.html">2.7</a>), so the drone's physics doesn't change. <code>group="2"</code> follows
+Menagerie's convention: visual geoms in group 2, colliders in group 3, so you can toggle them in the viewer with the
+<kbd>2</kbd> and <kbd>3</kbd> keys.</p>
+
+<h2>Step 3: add a few primitive colliders</h2>
+
+<p>Now decide which contacts the drone really needs. It lands on its four feet, and when it crashes it hits the
+ground with the motors first. So: four small spheres at the leg tips and four larger "bumper" spheres around the
+motors. Sphere–plane is the cheapest contact there is in every backend (one contact point, analytic, no iterations).
+The spheres get <code>mass="0"</code> so they don't change the inertia, and the foot spheres are placed so that their
+bottom is at z = −0.075 m, exactly where the chapter-11 capsule legs ended: the drone stands at the same height.</p>
+
+<pre data-label="quadrotor_gpu.xml (colliders)"><code class="language-xml">      &lt;default class="collision"&gt;
+        &lt;geom type="sphere" contype="1" conaffinity="1" condim="3" group="3" mass="0" rgba="0.9 0.2 0.2 0.6"/&gt;
+      &lt;/default&gt;
+      ...
+      &lt;geom name="foot_fl" class="collision" size="0.01" pos=" 0.06  0.06 -0.065"/&gt;
+      ...
+      &lt;geom name="bumper1" class="collision" size="0.02" pos=" 0.13 -0.13 0.006"/&gt;</code></pre>
+
+<figure><img src="../img/ch16/collision_quadrotor.png" alt="The chapter-11 quadrotor with 16 coloured colliders next to the GPU version with only 8 red spheres at the feet and motors" width="660"><figcaption>Colliders before and after (same colouring as lesson 16.2; the yellow line is the
+rangefinder's ray). Made by <code>examples/ch16/render_gpu_models.py</code>.</figcaption></figure>
+
+<h2>Step 4: choose bits or explicit pairs</h2>
+
+<p>There are two ways to say "these spheres collide with the floor": collision bits (lesson
+<a href="06-02-collision-filtering.html">6.2</a>) or an explicit <code>&lt;contact&gt;&lt;pair&gt;</code> list, as
+the G1 in lesson 16.2. For the drone, bits are enough: the spheres are all on one body (geoms on the same body never
+collide with each other), and the floor is the only other collider, so <code>contype="1" conaffinity="1"</code> on both
+gives exactly 8 pairs. Explicit pairs pay off when a robot has many bodies that could touch each other but mostly
+shouldn't (a humanoid's limbs, an arm's links), or when different contacts need different <code>condim</code> or
+friction. The rover below shows a third option: bits chosen so that robot geoms collide with the world but never with
+each other.</p>
+
+<h2>Step 5: condim and friction</h2>
+
+<p>Every contact becomes solver rows: 1 for <code>condim="1"</code> (frictionless), 4 for <code>condim="3"</code> with
+a pyramidal cone (lesson <a href="06-03-friction.html">6.3</a>). The feet need friction, or a landing drone slides away
+like on ice, so they keep <code>condim="3"</code>. For the bumpers we kept 3 as well — a crashing drone that slides
+forever would teach a policy the wrong thing — but if you had many bumper-like contacts (a robot's self-collisions,
+say), <code>condim="1"</code> would cut their cost by four.</p>
+
+<h2>Step 6: solver settings</h2>
+
+<pre data-label="quadrotor_gpu.xml (option)"><code class="language-xml">  &lt;option timestep="0.002" integrator="implicitfast" cone="pyramidal" iterations="5" ls_iterations="5"/&gt;</code></pre>
+
+<p>The defaults are 100 solver iterations and 50 line-search iterations. They are an upper limit, not a fixed cost:
+the solver stops as soon as it converges. But on a GPU the worlds advance together, so one world with a hard contact
+keeps the whole batch iterating (MuJoCo Warp stops when <em>all</em> worlds have converged; in MJX, a vmapped
+<code>while_loop</code> runs until the last element is done). A low cap bounds the worst case. With only a few sphere
+contacts, 5 and 5 are plenty; Menagerie uses 1–5 and 5–8 for far harder robots. <code>cone="pyramidal"</code> is
+MuJoCo's default anyway — writing it down documents that the model was checked with it.</p>
+
+<p>We kept the <strong>timestep</strong> at 2 ms and the <strong>integrator</strong> at <code>implicitfast</code>, so the
+GPU model flies like the chapter-11 one and the controllers of lessons 11.3–11.5 keep their tuning. A longer timestep
+is the other big speed knob — 4 ms means half as many steps per simulated second, which is why the G1 and Panda MJX
+models use 4–5 ms — but it changes the dynamics your controller sees and eats into the stability margin of lesson
+<a href="06-06-integrators-stability.html">6.6</a>. If you change it, re-tune and re-check. (Euler with
+<code>eulerdamp="disable"</code>, another Menagerie favourite, only matters for models with joint damping; our drone has
+none.)</p>
+
+<h2>Step 7: sensors and rays</h2>
+
+<p>Lesson 16.3 found that MJX's ray casting skips cylinders, so a rangefinder looking down at the chapter-11 landing
+pad (a flat cylinder) reads different values in MJX than on the CPU. The fix costs nothing: the pad becomes a thin
+square box, which every backend's ray casting handles.</p>
+
+<pre data-label="quadrotor_gpu.xml (landing pad)"><code class="language-xml">    &lt;geom name="pad" type="box" size="0.3 0.3 0.0005" pos="0 0 0.0005" material="pad" contype="0" conaffinity="0"/&gt;</code></pre>
+
+<h2>Step 8: size the GPU buffers</h2>
+
+<p>MuJoCo Warp preallocates its contact and constraint memory in <code>make_data</code> (lesson
+<a href="16-01-how-gpu-sim-works.html">16.1</a>). In mujoco-warp 4.1.0 the signature is
+<code>make_data(mjm, nworld=1, nconmax=None, nccdmax=None, njmax=None, njmax_nnz=None, naconmax=None, naccdmax=None,
+nvmax=None)</code>; the two you set are:</p>
+<ul>
+<li><code>nconmax</code> — contacts per world. All worlds share one pool of <code>nworld × nconmax</code> contacts
+(you can also give the pool size directly as <code>naconmax</code>), so one world may use more than
+<code>nconmax</code> if others use fewer.</li>
+<li><code>njmax</code> — constraint rows per world. This one is strict: a world that needs more loses the extra
+rows (the G1 in lesson 16.3).</li>
+</ul>
+<p>If you leave them out, MuJoCo Warp guesses from the model size (it chose 64 rows for the G1 — too few). The reliable
+way is to measure on the CPU, in situations at least as rough as training will produce, and add a margin:</p>
+
+<pre data-file="examples/ch16/size_buffers.py"><code class="language-python">"""Lesson 16.4: how big must MuJoCo Warp's contact and constraint buffers be? Measure it on the CPU.
+
+Runs many short, deliberately rough episodes (random orientation, spin and controls) and records the
+largest number of contacts (ncon) and constraint rows (nefc) any step needed.
+"""
+from pathlib import Path
+
+import mujoco
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+rng = np.random.default_rng(0)
+
+
+def worst_case(path, ctrl_low, ctrl_high, nepisode=200, nstep=1000):
+    m = mujoco.MjModel.from_xml_path(str(path))
+    d = mujoco.MjData(m)
+    max_ncon = max_nefc = 0
+    for _ in range(nepisode):
+        mujoco.mj_resetDataKeyframe(m, d, 0)
+        quat = rng.normal(size=4)
+        d.qpos[3:7] = quat / np.linalg.norm(quat)            # random orientation (free joint quaternion)
+        d.qpos[2] = rng.uniform(0.2, 1.0)                    # random height
+        d.qvel[:6] = rng.normal(scale=[1, 1, 1, 5, 5, 5])    # random linear and angular velocity
+        for _ in range(nstep):
+            d.ctrl[:] = rng.uniform(ctrl_low, ctrl_high, m.nu)  # random controls every step
+            mujoco.mj_step(m, d)
+            max_ncon, max_nefc = max(max_ncon, d.ncon), max(max_nefc, d.nefc)
+    return max_ncon, max_nefc
+
+
+# drone: thrust below hover (2.24 N), so it always comes down and tumbles; rover: full torque range
+for name, low, high in (("quadrotor_gpu.xml", 0.0, 2.0), ("rover_gpu.xml", -1.5, 1.5)):
+    ncon, nefc = worst_case(HERE / name, low, high)
+    print(f"{name:18s} worst case over 200 rough episodes: ncon = {ncon:2d}, nefc = {nefc:3d}")</code></pre>
+
+<pre class="output">quadrotor_gpu.xml  worst case over 200 rough episodes: ncon =  4, nefc =  16
+rover_gpu.xml      worst case over 200 rough episodes: ncon =  9, nefc =  36</pre>
+
+<p>A plane can touch at most four of the drone's eight spheres at once, giving 4 × 4 = 16 rows. We use
+<code>nconmax=8, njmax=32</code>: twice the worst case, and still tiny. For the rover below, 9 contacts and 36 rows
+lead to <code>nconmax=16, njmax=48</code>. Both suggestions are written in the comment at the top of each XML file,
+because they belong to the model. Small, correct buffers are also faster: the benchmark at the end of this lesson
+runs 1.5–2× faster with them than with MuJoCo Warp's defaults.</p>
+
+<div class="callout tip"><div class="callout-title">Tip</div><p>Run the training with MuJoCo Warp's overflow
+warnings on (they are on by default) at least once. A "nefc overflow" or "ncon overflow" line means your sizes are too
+small for something the policy found that your test didn't. Turn the warnings off only for warnings you understand,
+such as "solver iterations limit reached" with a deliberately low <code>iterations</code>.</p></div>
+
+<h2>The finished file</h2>
+
+<pre data-file="examples/ch16/quadrotor_gpu.xml"><code class="language-xml">&lt;!-- quadrotor_gpu.xml: the chapter-11 quadrotor (examples/ch11/quadrotor.xml) made GPU-friendly (lesson 16.4).
+
+     Same names and meanings as the ch11 model, so quadlib-style code works unchanged:
+       body "quad" with freejoint "root"; actuators motor1..motor4 (ctrl = rotor thrust in N, 0..6,
+       20 ms motor lag); sites rotor1..rotor4, imu, range; sensors gyro, accel, quat, pos, linvel, range;
+       keyframe "hover". Mass and inertia are identical to the ch11 model.
+
+     What changed for the GPU (see lesson 16.4 for the reasons):
+       1. Collision: 16 boxes/capsules/cylinders -&gt; 8 small spheres (4 feet + 4 motor bumpers).
+          All other geoms are visual only (contype=0 conaffinity=0, group 2), but they keep their mass.
+       2. Solver: pyramidal cone, iterations=5, ls_iterations=5 (a drone only touches the floor when it lands).
+       3. Landing pad: cylinder -&gt; thin box, so the rangefinder reads the same on CPU, MJX and Warp
+          (MJX's ray casting ignores cylinders).
+       Suggested MuJoCo Warp buffer sizes: make_data(m, nworld=N, nconmax=8, njmax=32)
+       (at most 8 sphere-floor contacts x 4 pyramidal rows each).
+     Rotor numbering (seen from above): 1 = front-right (CCW), 2 = front-left (CW),
+                                        3 = rear-left (CCW),  4 = rear-right (CW). --&gt;
+&lt;mujoco model="quadrotor_gpu"&gt;
+  &lt;compiler autolimits="true"/&gt;
+
+  &lt;option timestep="0.002" integrator="implicitfast" cone="pyramidal" iterations="5" ls_iterations="5"/&gt;
+
+  &lt;visual&gt;
+    &lt;global offwidth="1280" offheight="720" azimuth="-130" elevation="-20"/&gt;
+    &lt;headlight ambient="0.35 0.35 0.35" diffuse="0.6 0.6 0.6" specular="0 0 0"/&gt;
+    &lt;quality shadowsize="4096"/&gt;
+  &lt;/visual&gt;
+
+  &lt;default&gt;
+    &lt;default class="quad"&gt;
+      &lt;!-- by default a drone geom is VISUAL: it has mass but never collides --&gt;
+      &lt;geom contype="0" conaffinity="0" group="2" rgba="0.15 0.15 0.17 1"/&gt;
+      &lt;site group="5"/&gt;
+      &lt;!-- thrust in N; first-order motor lag with time constant 20 ms (unchanged) --&gt;
+      &lt;general dyntype="filterexact" dynprm="0.02" ctrlrange="0 6"/&gt;
+      &lt;default class="prop"&gt;
+        &lt;geom type="cylinder" size="0.1 0.002" mass="0"/&gt;
+      &lt;/default&gt;
+      &lt;default class="arm"&gt;
+        &lt;geom type="capsule" size="0.008" mass="0.03" rgba="0.2 0.2 0.22 1"/&gt;
+      &lt;/default&gt;
+      &lt;default class="motor"&gt;
+        &lt;geom type="cylinder" size="0.016 0.012" mass="0.05" rgba="0.6 0.6 0.65 1"/&gt;
+      &lt;/default&gt;
+      &lt;default class="leg"&gt;
+        &lt;geom type="capsule" size="0.005" mass="0.01" rgba="0.1 0.1 0.1 1"/&gt;
+      &lt;/default&gt;
+      &lt;!-- the only geoms that collide: massless spheres (sphere-plane is the cheapest contact there is) --&gt;
+      &lt;default class="collision"&gt;
+        &lt;geom type="sphere" contype="1" conaffinity="1" condim="3" group="3" mass="0" rgba="0.9 0.2 0.2 0.6"/&gt;
+      &lt;/default&gt;
+    &lt;/default&gt;
+  &lt;/default&gt;
+
+  &lt;asset&gt;
+    &lt;texture type="skybox" builtin="gradient" rgb1="0.45 0.65 0.9" rgb2="0.1 0.15 0.25" width="512" height="3072"/&gt;
+    &lt;texture type="2d" name="grid" builtin="checker" mark="edge" rgb1="0.32 0.42 0.3" rgb2="0.27 0.36 0.25"
+             markrgb="0.8 0.8 0.8" width="300" height="300"/&gt;
+    &lt;material name="ground" texture="grid" texuniform="true" texrepeat="2 2" reflectance="0.05"/&gt;
+    &lt;material name="pad" rgba="0.85 0.55 0.1 1"/&gt;
+  &lt;/asset&gt;
+
+  &lt;worldbody&gt;
+    &lt;light pos="0 0 6" dir="0 0 -1" directional="true" diffuse="0.6 0.6 0.6" castshadow="true"/&gt;
+    &lt;geom name="floor" type="plane" size="0 0 0.05" material="ground"/&gt;
+    &lt;!-- square pad (was a cylinder): visual only, but the rangefinder sees it on every backend --&gt;
+    &lt;geom name="pad" type="box" size="0.3 0.3 0.0005" pos="0 0 0.0005" material="pad" contype="0" conaffinity="0"/&gt;
+    &lt;camera name="side" pos="1.6 -1.6 1.5" xyaxes="1 1 0 -0.3 0.3 0.9"/&gt;
+
+    &lt;body name="quad" pos="0 0 0.075" childclass="quad"&gt;
+      &lt;freejoint name="root"/&gt;
+
+      &lt;!-- visual geoms: exactly the ch11 shapes and masses --&gt;
+      &lt;geom name="hub" type="box" size="0.06 0.045 0.02" mass="0.35"/&gt;
+      &lt;geom name="battery" type="box" size="0.05 0.025 0.015" pos="0 0 -0.035" mass="0.2" rgba="0.15 0.3 0.6 1"/&gt;
+      &lt;geom name="nose" type="box" size="0.01 0.03 0.006" pos="0.06 0 0.02" mass="0.002" rgba="0.9 0.1 0.1 1"/&gt;
+      &lt;geom name="tail" type="box" size="0.01 0.03 0.006" pos="-0.06 0 0.02" mass="0.002" rgba="0.1 0.8 0.2 1"/&gt;
+      &lt;geom name="arm1" class="arm" fromto="0 0 0  0.13 -0.13 0"/&gt;
+      &lt;geom name="arm2" class="arm" fromto="0 0 0  0.13  0.13 0"/&gt;
+      &lt;geom name="arm3" class="arm" fromto="0 0 0 -0.13  0.13 0"/&gt;
+      &lt;geom name="arm4" class="arm" fromto="0 0 0 -0.13 -0.13 0"/&gt;
+      &lt;geom name="motor1" class="motor" pos=" 0.13 -0.13 0.006"/&gt;
+      &lt;geom name="motor2" class="motor" pos=" 0.13  0.13 0.006"/&gt;
+      &lt;geom name="motor3" class="motor" pos="-0.13  0.13 0.006"/&gt;
+      &lt;geom name="motor4" class="motor" pos="-0.13 -0.13 0.006"/&gt;
+      &lt;geom name="prop1" class="prop" pos=" 0.13 -0.13 0.02" rgba="1 0.5 0.1 0.45"/&gt;
+      &lt;geom name="prop2" class="prop" pos=" 0.13  0.13 0.02" rgba="1 0.5 0.1 0.45"/&gt;
+      &lt;geom name="prop3" class="prop" pos="-0.13  0.13 0.02" rgba="0.7 0.7 0.75 0.45"/&gt;
+      &lt;geom name="prop4" class="prop" pos="-0.13 -0.13 0.02" rgba="0.7 0.7 0.75 0.45"/&gt;
+      &lt;geom name="leg_fl" class="leg" fromto=" 0.04  0.035 -0.02  0.06  0.06 -0.07"/&gt;
+      &lt;geom name="leg_fr" class="leg" fromto=" 0.04 -0.035 -0.02  0.06 -0.06 -0.07"/&gt;
+      &lt;geom name="leg_rl" class="leg" fromto="-0.04  0.035 -0.02 -0.06  0.06 -0.07"/&gt;
+      &lt;geom name="leg_rr" class="leg" fromto="-0.04 -0.035 -0.02 -0.06 -0.06 -0.07"/&gt;
+
+      &lt;!-- collision geoms: 4 feet (bottom at z = -0.075, like the ch11 leg tips) + 4 motor bumpers --&gt;
+      &lt;geom name="foot_fl" class="collision" size="0.01" pos=" 0.06  0.06 -0.065"/&gt;
+      &lt;geom name="foot_fr" class="collision" size="0.01" pos=" 0.06 -0.06 -0.065"/&gt;
+      &lt;geom name="foot_rl" class="collision" size="0.01" pos="-0.06  0.06 -0.065"/&gt;
+      &lt;geom name="foot_rr" class="collision" size="0.01" pos="-0.06 -0.06 -0.065"/&gt;
+      &lt;geom name="bumper1" class="collision" size="0.02" pos=" 0.13 -0.13 0.006"/&gt;
+      &lt;geom name="bumper2" class="collision" size="0.02" pos=" 0.13  0.13 0.006"/&gt;
+      &lt;geom name="bumper3" class="collision" size="0.02" pos="-0.13  0.13 0.006"/&gt;
+      &lt;geom name="bumper4" class="collision" size="0.02" pos="-0.13 -0.13 0.006"/&gt;
+
+      &lt;!-- sites: where thrust acts, where the IMU sits, where the rangefinder looks from (unchanged) --&gt;
+      &lt;site name="rotor1" pos=" 0.13 -0.13 0.02"/&gt;
+      &lt;site name="rotor2" pos=" 0.13  0.13 0.02"/&gt;
+      &lt;site name="rotor3" pos="-0.13  0.13 0.02"/&gt;
+      &lt;site name="rotor4" pos="-0.13 -0.13 0.02"/&gt;
+      &lt;site name="imu" pos="0 0 0"/&gt;
+      &lt;site name="range" pos="0 0 -0.05" quat="0 1 0 0"/&gt;
+
+      &lt;camera name="fpv" pos="0.075 0 -0.01" xyaxes="0 -1 0 0.259 0 0.966" fovy="90"/&gt;
+      &lt;camera name="down" pos="0 0 -0.055" xyaxes="0 -1 0 1 0 0" fovy="70"/&gt;
+      &lt;camera name="chase" pos="-1.4 0 0.6" xyaxes="0 -1 0 0.4 0 1" mode="trackcom" fovy="50"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+
+  &lt;actuator&gt;
+    &lt;!-- identical to ch11: thrust along site +z, yaw reaction torque -/+ 0.016 m * thrust --&gt;
+    &lt;general name="motor1" class="quad" site="rotor1" gear="0 0 1 0 0 -0.016"/&gt;
+    &lt;general name="motor2" class="quad" site="rotor2" gear="0 0 1 0 0  0.016"/&gt;
+    &lt;general name="motor3" class="quad" site="rotor3" gear="0 0 1 0 0 -0.016"/&gt;
+    &lt;general name="motor4" class="quad" site="rotor4" gear="0 0 1 0 0  0.016"/&gt;
+  &lt;/actuator&gt;
+
+  &lt;sensor&gt;
+    &lt;gyro          name="gyro"   site="imu"/&gt;
+    &lt;accelerometer name="accel"  site="imu"/&gt;
+    &lt;framequat     name="quat"   objtype="site" objname="imu"/&gt;
+    &lt;framepos      name="pos"    objtype="site" objname="imu"/&gt;
+    &lt;framelinvel   name="linvel" objtype="site" objname="imu"/&gt;
+    &lt;rangefinder   name="range"  site="range"/&gt;
+  &lt;/sensor&gt;
+
+  &lt;keyframe&gt;
+    &lt;key name="hover" qpos="0 0 1 1 0 0 0" ctrl="2.241585 2.241585 2.241585 2.241585" act="2.241585 2.241585 2.241585 2.241585"/&gt;
+  &lt;/keyframe&gt;
+&lt;/mujoco&gt;</code></pre>
+
+<h2>Step 9: verify</h2>
+
+<p>First, does it load and step everywhere? From lesson 16.3's run of <code>check_gpu_support.py</code>:</p>
+
+<pre class="output">JAX devices: [CpuDevice(id=0)] | Warp device: NVIDIA GeForce RTX 3050 Ti Laptop GPU
+
+=== examples/ch16/quadrotor_gpu.xml
+nq=7 nv=6 ngeom=30 collision geoms=9 integrator=mjINT_IMPLICITFAST cone=mjCONE_PYRAMIDAL
+candidate pairs       count  Warp collider  MJX-JAX
+  plane-sphere             8  primitive      yes
+MJX (JAX)   : OK  (100 steps incl. compile: 4.7 s)   max|qpos - CPU| after 100 steps = 1.26e-08
+MuJoCo Warp : OK  (first step incl. compile: 0.8 s)   max|qpos - CPU| after 100 steps = 0.00e+00
+
+=== examples/ch11/quadrotor.xml
+nq=7 nv=6 ngeom=22 collision geoms=17 integrator=mjINT_IMPLICITFAST cone=mjCONE_PYRAMIDAL
+candidate pairs       count  Warp collider  MJX-JAX
+  plane-capsule            8  primitive      yes
+  plane-box                4  primitive      yes
+  plane-cylinder           4  primitive      yes
+MJX (JAX)   : OK  (100 steps incl. compile: 4.8 s)   max|qpos - CPU| after 100 steps = 1.26e-08
+MuJoCo Warp : OK  (first step incl. compile: 0.2 s)   max|qpos - CPU| after 100 steps = 0.00e+00</pre>
+
+<p>8 sphere–plane pairs instead of 16 mixed ones. Second, does it still fly like the original? The next script plays
+the same open-loop thrust sequence — hover, a short pitch forward, pitch back, hover, then motors off so that the drone
+falls about a metre and lands — on four simulators: the chapter-11 model and the GPU model on the CPU, and the GPU
+model in MJX and in MuJoCo Warp. For MJX it uses <code>jax.lax.scan</code>, the JAX loop that also collects an output
+per step; for Warp it copies each control to the GPU and the position back, which is slow but fine for one world.</p>
+
+<pre data-file="examples/ch16/quad_cpu_vs_gpu.py"><code class="language-python"># check_site: skip   (uses the GPU and JAX; ~1 minute; run it with tools/run_heavy.py)
+"""Lesson 16.4: does the GPU-friendly quadrotor still fly (and land) like the chapter-11 one?
+
+The same open-loop thrust schedule is played on four simulators:
+  ch11 quadrotor.xml on the CPU, quadrotor_gpu.xml on the CPU, in MJX (JAX) and in MuJoCo Warp.
+0-0.3 s hover, 0.3-0.5 s pitch forward, 0.5-0.7 s pitch back, 0.7-1.2 s hover, then motors off: it falls and lands.
+Saves site/img/ch16/quad_cpu_vs_gpu.png.
+"""
+from pathlib import Path
+
+import jax
+import jax.numpy as jnp
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+import mujoco  # noqa: E402
+import numpy as np  # noqa: E402
+import warp as wp  # noqa: E402
+
+wp.config.log_level = wp.LOG_WARNING     # no line per compiled GPU module
+import mujoco_warp as mjw  # noqa: E402
+from mujoco import mjx  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[2]
+HOVER, T_END = 2.241585, 2.5
+
+
+def schedule(model):
+    """ctrl for every step: (nstep, 4)."""
+    n = int(round(T_END / model.opt.timestep))
+    t = np.arange(n) * model.opt.timestep
+    ctrl = np.full((n, 4), HOVER)
+    pitch = np.array([-1.0, -1.0, 1.0, 1.0]) * 0.03          # front motors down, rear up -&gt; nose down
+    ctrl[(t &gt;= 0.3) &amp; (t &lt; 0.5)] += pitch
+    ctrl[(t &gt;= 0.5) &amp; (t &lt; 0.7)] -= pitch
+    ctrl[t &gt;= 1.2] = 0.0
+    return ctrl
+
+
+def run_cpu(path):
+    m = mujoco.MjModel.from_xml_path(str(path))
+    d = mujoco.MjData(m)
+    mujoco.mj_resetDataKeyframe(m, d, 0)
+    out = []
+    for u in schedule(m):
+        d.ctrl[:] = u
+        mujoco.mj_step(m, d)
+        out.append(d.qpos[:3].copy())
+    return np.array(out)
+
+
+def run_mjx(path):
+    m = mujoco.MjModel.from_xml_path(str(path))
+    d = mujoco.MjData(m)
+    mujoco.mj_resetDataKeyframe(m, d, 0)
+    mx, dx = mjx.put_model(m), mjx.put_data(m, d)
+
+    def body(dx, u):
+        dx = mjx.step(mx, dx.replace(ctrl=u))
+        return dx, dx.qpos[:3]
+    _, xyz = jax.jit(lambda dx, us: jax.lax.scan(body, dx, us))(dx, jnp.array(schedule(m)))
+    return np.asarray(xyz)
+
+
+def run_warp(path):
+    m = mujoco.MjModel.from_xml_path(str(path))
+    mw = mjw.put_model(m)
+    dw = mjw.make_data(m, nworld=1, nconmax=8, njmax=32)
+    mjw.reset_data_keyframe(mw, dw, 0)
+    out = []
+    for u in schedule(m):
+        dw.ctrl.assign(u[None].astype(np.float32))        # copy this step's ctrl to the GPU
+        mjw.step(mw, dw)
+        out.append(dw.qpos.numpy()[0, :3])                 # and the position back (fine for 1 world)
+    return np.array(out)
+
+
+runs = {"ch11 model, CPU": run_cpu(ROOT / "examples/ch11/quadrotor.xml"),
+        "GPU model, CPU": run_cpu(ROOT / "examples/ch16/quadrotor_gpu.xml"),
+        "GPU model, MJX": run_mjx(ROOT / "examples/ch16/quadrotor_gpu.xml"),
+        "GPU model, Warp": run_warp(ROOT / "examples/ch16/quadrotor_gpu.xml")}
+ref = runs["GPU model, CPU"]
+t = np.arange(len(ref)) * 0.002
+fly = t &lt; 1.2
+for name, xyz in runs.items():
+    err = np.abs(xyz - ref).max(axis=1)
+    print(f"{name:16s} final xyz = {np.round(xyz[-1], 4)}   max |diff| vs GPU model on CPU: "
+          f"in flight {err[fly].max():.1e} m, after landing {err[~fly].max():.1e} m")
+
+fig, axes = plt.subplots(1, 2, figsize=(7.4, 3.0), dpi=110)
+for (name, xyz), style in zip(runs.items(), ["-", "--", ":", "-."]):
+    axes[0].plot(t, xyz[:, 0], style, label=name)
+    axes[1].plot(t, xyz[:, 2], style, label=name)
+axes[0].set(xlabel="time [s]", ylabel="x [m]", title="forward position")
+axes[1].set(xlabel="time [s]", ylabel="z [m]", title="height (motors off at 1.2 s)")
+axes[1].legend(fontsize=7)
+for ax in axes:
+    ax.grid(alpha=0.3)
+fig.tight_layout()
+fig.savefig(ROOT / "site/img/ch16/quad_cpu_vs_gpu.png")
+print("saved site/img/ch16/quad_cpu_vs_gpu.png")</code></pre>
+
+<pre class="output">ch11 model, CPU  final xyz = [0.6453 0.     0.0749]   max |diff| vs GPU model on CPU: in flight 0.0e+00 m, after landing 6.2e-05 m
+GPU model, CPU   final xyz = [ 0.6453 -0.      0.0749]   max |diff| vs GPU model on CPU: in flight 0.0e+00 m, after landing 0.0e+00 m
+GPU model, MJX   final xyz = [0.6453 0.     0.0749]   max |diff| vs GPU model on CPU: in flight 1.1e-06 m, after landing 9.0e-06 m
+GPU model, Warp  final xyz = [ 0.6453 -0.      0.0749]   max |diff| vs GPU model on CPU: in flight 4.3e-07 m, after landing 4.2e-06 m
+saved site/img/ch16/quad_cpu_vs_gpu.png</pre>
+
+<figure><img src="../img/ch16/quad_cpu_vs_gpu.png" alt="Forward position and height of the drone over 2.5 seconds for four simulators; all four curves lie on top of each other, including the fall and landing" width="660"><figcaption>All four runs overlap: flight, fall and landing.</figcaption></figure>
+
+<p>In flight the chapter-11 model and the GPU model on the CPU are <em>identical</em> (difference 0.0): same masses,
+same actuators, same integrator, and no contacts — the collision geometry simply doesn't matter in the air. After the
+landing they differ by 0.06 mm, because sphere feet and capsule legs touch the ground slightly differently. MJX and
+Warp stay within about 10 µm of the CPU: float32 arithmetic and a capped solver, nothing more. Lesson
+<a href="16-06-verify-gpu-vs-cpu.html">16.6</a> turns this kind of check into a systematic test.</p>
+
+<h2>A second example: a rover with meshes and cylinder wheels</h2>
+
+<p>The drone was easy because it barely touches anything. <code>examples/ch16/rover.xml</code> is the opposite: a
+four-wheeled rover driving at full torque across a field of box-shaped rocks. It is written the natural CPU way: the
+chassis is a rounded mesh with 554 vertices (MuJoCo's built-in <code>supersphere</code> mesh, so no file is needed),
+the wheels are cylinders, and the camera mast and head collide too.</p>
+
+<figure><img src="../img/ch16/collision_rover.png" alt="The rover with a green mesh chassis, purple cylinder wheels and a collidable mast, next to the GPU version where only two orange capsules and four red wheel spheres collide" width="660"><figcaption>Rover colliders: mesh, cylinders, capsule and box (55 pairs) become two capsules and
+four spheres (42 pairs, all primitive).</figcaption></figure>
+
+<p>The checker (lesson 16.3 output) shows the problems: 24 cylinder–box pairs that MJX refuses, and 42 of 55 pairs on
+MuJoCo Warp's convex path (cylinder–box, mesh–box, box–box between the head and rocks, and cylinder–cylinder between
+neighbouring wheels — pairs that can't even happen geometrically).</p>
+
+<pre class="output">=== examples/ch16/rover.xml
+nq=11 nv=10 ngeom=14 collision geoms=14 integrator=mjINT_IMPLICITFAST cone=mjCONE_PYRAMIDAL
+candidate pairs       count  Warp collider  MJX-JAX
+  cylinder-box            24  convex         NO
+  box-mesh                 6  convex         yes
+  capsule-box              6  primitive      yes
+  box-box                  6  convex         yes
+  cylinder-cylinder        6  convex         yes
+  plane-cylinder           4  primitive      yes
+  plane-mesh               1  primitive      yes
+  plane-capsule            1  primitive      yes
+  plane-box                1  primitive      yes
+MJX (JAX)   : put_model FAILED  NotImplementedError: (mjtGeom.mjGEOM_CYLINDER, mjtGeom.mjGEOM_BOX) collisions not implemented.
+MuJoCo Warp : OK  (first step incl. compile: 1.1 s)   max|qpos - CPU| after 100 steps = 7.58e-07
+
+=== examples/ch16/rover_gpu.xml
+nq=11 nv=10 ngeom=20 collision geoms=13 integrator=mjINT_IMPLICITFAST cone=mjCONE_PYRAMIDAL
+candidate pairs       count  Warp collider  MJX-JAX
+  sphere-box              24  primitive      yes
+  capsule-box             12  primitive      yes
+  plane-sphere             4  primitive      yes
+  plane-capsule            2  primitive      yes
+MJX (JAX)   : OK  (100 steps incl. compile: 4.9 s)   max|qpos - CPU| after 100 steps = 1.15e-07
+MuJoCo Warp : OK  (first step incl. compile: 0.8 s)   max|qpos - CPU| after 100 steps = 3.53e-07</pre>
+
+<p><code>rover_gpu.xml</code> applies the same checklist; its header comment lists the changes. The interesting parts:</p>
+
+<pre data-label="rover_gpu.xml (excerpt)"><code class="language-xml">    &lt;default class="robot"&gt;
+      &lt;!-- every robot geom is visual unless it says otherwise --&gt;
+      &lt;geom contype="0" conaffinity="0" group="2"/&gt;
+      ...
+      &lt;default class="collider"&gt;
+        &lt;geom contype="2" conaffinity="1" group="3" mass="0" condim="1" rgba="0.9 0.2 0.2 0.5"/&gt;
+        &lt;default class="wheel_collider"&gt;
+          &lt;geom type="sphere" size="0.08" condim="3" friction="1.0"/&gt;
+        &lt;/default&gt;
+      &lt;/default&gt;
+    &lt;/default&gt;
+    &lt;default class="world"&gt;
+      &lt;geom contype="1" conaffinity="2"/&gt;
+      ...
+      &lt;geom name="hull_l" class="collider" type="capsule" fromto="-0.2 0.1 0  0.2 0.1 0" size="0.05"/&gt;
+      &lt;geom name="hull_r" class="collider" type="capsule" fromto="-0.2 -0.1 0  0.2 -0.1 0" size="0.05"/&gt;
+      ...
+      &lt;body name="wheel_lf" pos="0.18 0.19 -0.03"&gt;&lt;joint name="lf" class="wheel"/&gt;&lt;geom class="wheel"/&gt;&lt;geom class="wheel_collider"/&gt;&lt;/body&gt;</code></pre>
+
+<ul>
+<li><strong>Wheels → spheres of the same radius.</strong> A sphere rolls exactly like the cylinder on flat ground (same
+radius, same contact point under the axle) and gives one contact instead of the cylinder's two to four. It differs at
+the sides: a sphere has no flat face, so a rock touching the wheel's side is felt slightly differently.</li>
+<li><strong>Mesh chassis → two capsules</strong> along its length, with the same bottom height. Capsule–box and
+capsule–plane are primitive pairs.</li>
+<li><strong>Collision bits as a filter.</strong> Robot colliders have <code>contype="2" conaffinity="1"</code>, world
+geoms (floor, rocks) <code>contype="1" conaffinity="2"</code>. Robot–world: 2 &amp; 2 ≠ 0, collide. Robot–robot:
+2 &amp; 1 = 0 both ways, never. The wheel–wheel pairs disappear without a single <code>&lt;exclude&gt;</code>.</li>
+<li><strong><code>condim="1"</code> for the chassis</strong>, <code>condim="3"</code> only on the wheels, where
+friction drives the rover.</li>
+<li><strong>Visual geoms keep their mass</strong>: the shell still weighs 4 kg, the wheels 0.3 kg each, so
+<code>body_subtreemass</code> is 5.4 kg in both files.</li>
+</ul>
+
+<p>Does it still drive the same? Plain MuJoCo, 6 s at full torque, printing the chassis position every 2 s
+(<code>mj_step</code>'s <code>nstep</code> argument runs 1000 steps in one call):</p>
+
+<pre data-file="examples/ch16/rover_cpu_compare.py"><code class="language-python">"""Lesson 16.4: do rover.xml and rover_gpu.xml drive the same? 6 s at full torque on the CPU."""
+from pathlib import Path
+
+import mujoco
+
+HERE = Path(__file__).resolve().parent
+for name in ("rover.xml", "rover_gpu.xml"):
+    m = mujoco.MjModel.from_xml_path(str(HERE / name))
+    d = mujoco.MjData(m)
+    mujoco.mj_resetDataKeyframe(m, d, 0)                 # keyframe "drive": all wheels at 1 N m
+    line = f"{name:14s} mass {m.body_subtreemass[1]:.1f} kg"
+    for _ in range(3):
+        mujoco.mj_step(m, d, nstep=1000)                 # 2 s
+        line += f" | t={d.time:.0f} s x={d.qpos[0]:6.3f} y={d.qpos[1]:6.3f}"
+    print(line)</code></pre>
+
+<pre class="output">rover.xml      mass 5.4 kg | t=2 s x= 3.227 y=-0.625 | t=4 s x=10.648 y=-2.703 | t=6 s x=18.340 y=-4.857
+rover_gpu.xml  mass 5.4 kg | t=2 s x= 2.926 y=-0.573 | t=4 s x= 9.981 y=-2.031 | t=6 s x=17.789 y=-3.645</pre>
+
+<p>Same top speed (about 3.9 m/s), both climb over the rocks, both are pushed to the right by them — but not by
+exactly the same amount: bumping into rocks is chaotic, and the shapes are different. That is the honest outcome of
+any collision simplification. Whether it matters depends on what you train: for "drive over rough ground" it is just
+another source of randomness; for "squeeze between two rocks with 1 cm to spare" you would keep a more faithful chassis
+shape.</p>
+
+<h2>How much faster?</h2>
+
+<p>Finally, the speed. This benchmark runs each model before and after, on one CPU thread, in MJX (JAX on the CPU,
+1,024 worlds — the only MJX this Windows machine has) and in MuJoCo Warp (2,048 worlds, CUDA graph). The "*" rows add
+the tuned buffer sizes from step 8.</p>
+
+<pre data-file="examples/ch16/speed_before_after.py"><code class="language-python"># check_site: skip   (GPU benchmark; compiles convex-collision kernels on the first run; use tools/run_heavy.py)
+"""Lesson 16.4: how much faster are the GPU-friendly models? Before/after on CPU, MJX and MuJoCo Warp.
+
+CPU  = plain mj_step, 1 thread.   MJX = jax.vmap over 1024 worlds, JAX on the CPU (Windows has no GPU JAX).
+Warp = MuJoCo Warp on the GPU, 2048 worlds, CUDA graph.
+
+Scenarios (each world starts in the same state):
+  quadrotor, landed : sitting on the floor with the motors off (4+ contacts all the time)
+  quadrotor, hover  : keyframe "hover" in the air (no contacts)
+  rover, driving    : keyframe "drive", full torque on all wheels, over the rocks
+"""
+import time
+from pathlib import Path
+
+import jax
+import mujoco
+import numpy as np
+import warp as wp
+
+wp.config.log_level = wp.LOG_WARNING     # no line per compiled GPU module
+import mujoco_warp as mjw  # noqa: E402
+from mujoco import mjx  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[2]
+NWORLD, NSTEPS = 2048, 500
+CASES = [  # label, before, after, keyframe (None = model defaults), tuned (nconmax, njmax) for the after model
+    ("quadrotor, landed", "examples/ch11/quadrotor.xml", "examples/ch16/quadrotor_gpu.xml", None, (8, 32)),
+    ("quadrotor, hover", "examples/ch11/quadrotor.xml", "examples/ch16/quadrotor_gpu.xml", 0, (8, 32)),
+    ("rover, driving", "examples/ch16/rover.xml", "examples/ch16/rover_gpu.xml", 0, (16, 48)),
+]
+
+
+def cpu_speed(m, key, nsteps=5000):
+    d = mujoco.MjData(m)
+    if key is not None:
+        mujoco.mj_resetDataKeyframe(m, d, key)
+    t0 = time.perf_counter()
+    for _ in range(nsteps):
+        mujoco.mj_step(m, d)
+    return nsteps / (time.perf_counter() - t0)
+
+
+def mjx_speed(m, key, nworld=1024, nsteps=50):
+    try:
+        mx = mjx.put_model(m)
+    except NotImplementedError:
+        return float("nan")                             # this model can't run in MJX-JAX at all
+    d = mujoco.MjData(m)
+    if key is not None:
+        mujoco.mj_resetDataKeyframe(m, d, key)
+    dx = mjx.put_data(m, d)
+    batch = jax.vmap(lambda _: dx)(np.arange(nworld))   # nworld copies of the same state
+    run = jax.jit(jax.vmap(lambda d: jax.lax.fori_loop(0, nsteps, lambda i, d: mjx.step(mx, d), d)))
+    run(batch).qpos.block_until_ready()                 # compile
+    t0 = time.perf_counter()
+    run(batch).qpos.block_until_ready()
+    return nworld * nsteps / (time.perf_counter() - t0)
+
+
+def warp_speed(m, key, nconmax=None, njmax=None):
+    mw = mjw.put_model(m)
+    mw.opt.warn_overflow = 0
+    dw = mjw.make_data(m, nworld=NWORLD, nconmax=nconmax, njmax=njmax)
+    if key is not None:
+        mjw.reset_data_keyframe(mw, dw, key)
+    mjw.step(mw, dw)                                     # compile + load kernels
+    with wp.ScopedCapture() as cap:
+        mjw.step(mw, dw)
+    wp.synchronize()
+    t0 = time.perf_counter()
+    for _ in range(NSTEPS):
+        wp.capture_launch(cap.graph)
+    wp.synchronize()
+    sps = NWORLD * NSTEPS / (time.perf_counter() - t0)
+    return sps, int(dw.nacon.numpy()[0]) / NWORLD, dw.qpos.numpy()[:, :3].mean(axis=0)
+
+
+print(f"{'case':18s} {'model':19s} {'CPU':&gt;9s} {'MJX (CPU)':&gt;10s} {'Warp (GPU)':&gt;11s} {'contacts':&gt;9s}")
+for label, before, after, key, (nconmax, njmax) in CASES:
+    runs = [(Path(before).name, before, None, None), (Path(after).name, after, None, None),
+            (Path(after).name + " *", after, nconmax, njmax)]
+    for name, path, nc, nj in runs:
+        m = mujoco.MjModel.from_xml_path(str(ROOT / path))
+        cpu = cpu_speed(m, key)
+        mjx_sps = mjx_speed(m, key) if nc is None else float("nan")
+        gpu, ncon, _ = warp_speed(m, key, nc, nj)
+        mjx_txt = "-" if nc is not None else ("fails" if np.isnan(mjx_sps) else f"{mjx_sps:,.0f}")
+        print(f"{label:18s} {name:19s} {cpu:9,.0f} {mjx_txt:&gt;10s} {gpu:11,.0f} {ncon:9.1f}")
+print("steps/s; contacts = average per world at the end of the Warp run")
+print("* = with tuned buffer sizes make_data(nconmax, njmax); the other Warp rows use the defaults")</code></pre>
+
+<pre class="output">case               model                     CPU  MJX (CPU)  Warp (GPU)  contacts
+quadrotor, landed  quadrotor.xml         137,396      7,461   2,162,306       4.0
+quadrotor, landed  quadrotor_gpu.xml     150,512     69,791   1,573,245       4.0
+quadrotor, landed  quadrotor_gpu.xml *   130,702          -   2,476,257       4.0
+quadrotor, hover   quadrotor.xml         247,265     61,198   2,431,446       0.0
+quadrotor, hover   quadrotor_gpu.xml     250,603     78,258   2,175,356       0.0
+quadrotor, hover   quadrotor_gpu.xml *   229,815          -   4,352,920       0.0
+rover, driving     rover.xml              97,473      fails   1,582,450       0.9
+rover, driving     rover_gpu.xml         131,688     12,630   1,718,044       1.0
+rover, driving     rover_gpu.xml *       125,039          -   2,544,232       1.0
+steps/s; contacts = average per world at the end of the Warp run
+* = with tuned buffer sizes make_data(nconmax, njmax); the other Warp rows use the defaults</pre>
+
+<p>Four lessons in this table:</p>
+<ol>
+<li><strong>In MJX the drone conversion changes everything</strong>: the landed drone runs 9× faster (7,461 → 69,791
+steps/s) and even the hovering one 1.3× faster, because MJX runs the collision function for every candidate pair and
+carries every contact slot through the solver, every step (lesson 16.2: 44 slots and 176 rows → 8 and 32).</li>
+<li><strong>In MuJoCo Warp, with its default buffers, it doesn't help the drone</strong>: 1.6–2.4 M steps/s for both
+files; the chapter-11 file was even a little faster, in this run and in an earlier one. Its 16 pairs are all cheap
+primitive plane pairs, which Warp's broad phase handles well; only real contacts reach the solver.</li>
+<li><strong>Buffer sizes matter in MuJoCo Warp.</strong> The rows marked * differ only in
+<code>make_data(nconmax=…, njmax=…)</code>, and they are 1.5–2× faster: 2.5 M steps/s landed, 4.4 M hovering, 2.5 M
+for the rover. Left alone, MuJoCo Warp sized these models at 48 contacts and 64 constraint rows per world (its
+heuristic from lesson 16.3), a pool of almost 100,000 contacts for 2,048 worlds, when 8 and 32 are enough. The MuJoCo
+Warp documentation advises keeping these values as small as possible; this is why. Measure them (step 8) and set
+them.</li>
+<li><strong>The rover, which had convex pairs, gains everywhere</strong>: MuJoCo Warp 1.58 → 1.72 M steps/s with
+default buffers and 2.54 M with tuned ones (1.6× in total), MJX from "refused" to running, and even plain MuJoCo on
+the CPU from 97 k to 132 k steps/s — fewer and simpler contacts help every simulator.</li>
+</ol>
+<p>Repeated runs of this script vary by 10–20 % (more for the single-thread CPU column), so compare rows, not the
+last digits. The MJX column is JAX on the CPU; on a Linux GPU every MJX number would be much higher, but the ratios
+between models come from the same contact bookkeeping.</p>
+
+<h2>The checklist</h2>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div><p>A GPU-friendly model is the same robot
+with a different <em>collision model</em> and a tighter <em>solver budget</em>. Keep names, masses, actuators and
+sensors; change what collides, how, and how hard the solver may work — then measure that nothing you care about
+changed.</p></div>
+
+<ol>
+<li><strong>Keep the interface</strong>: names, ctrl meaning, sensors, keyframes, masses and inertia.</li>
+<li><strong>Visual by default</strong>: <code>contype="0" conaffinity="0" group="2"</code> in the robot's default
+class; detailed meshes stay as visual geoms and keep their mass.</li>
+<li><strong>Primitive colliders</strong> (spheres, capsules, boxes against planes) with <code>mass="0"</code>, in
+group 3, only where contact really happens.</li>
+<li><strong>Filter pairs</strong>: collision bits for "robot vs world", explicit <code>&lt;pair&gt;</code>s when you
+need a hand-picked list or per-pair settings.</li>
+<li><strong>condim</strong>: 3 where friction matters, 1 for bumpers and self-collisions.</li>
+<li><strong>Solver budget</strong>: <code>cone="pyramidal"</code>, <code>iterations</code> ≈ 1–10,
+<code>ls_iterations</code> ≈ 5–10.</li>
+<li><strong>Timestep</strong>: as long as stability and your controller allow — and re-verify if you change it.</li>
+<li><strong>Sensors and rays</strong>: check them against lesson 16.3's silent differences (cylinders, fluid model).</li>
+<li><strong>Buffers</strong>: measure worst-case <code>ncon</code>/<code>nefc</code> on the CPU, set
+<code>nconmax</code>/<code>njmax</code> with a margin, note them in the file.</li>
+<li><strong>Verify</strong>: <code>check_gpu_support.py</code>, a CPU-vs-GPU trajectory, and a speed measurement.</li>
+</ol>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div><p><code>quadrotor_gpu.xml</code> is now part
+of your toolbox: <code>quadlib.load_quadrotor(HERE.parent / "ch16" / "quadrotor_gpu.xml")</code> loads it into every
+chapter-11 script. Lessons 16.5–16.8 use it to write batched controllers and to fly 4,096 randomized drones at once on
+the GPU.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>The GPU quadrotor sets every drone geom to
+<code>contype="0" conaffinity="0"</code>. Why does its total mass stay exactly what it was?</p>
+<details class="solution"><summary>Show Solution</summary><p>Because MuJoCo computes a body's mass and inertia from all
+of its geoms (with their <code>mass</code> or density), whether they collide or not. Collision flags only decide which
+geoms enter candidate pairs. The added collider spheres have <code>mass="0"</code>, so they don't change it either.
+(Both files give <code>quadlib.total_mass(model)</code> = 0.914 kg and a hover thrust of
+2.241585 N per motor.)</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>In <code>rover_gpu.xml</code>, would a robot collider collide
+with another robot collider? With a rock? Show the bit arithmetic.</p>
+<details class="solution"><summary>Show Solution</summary><p>Two geoms collide if <code>(contype1 &amp; conaffinity2) ||
+(contype2 &amp; conaffinity1)</code> is non-zero. Robot–robot: 2 &amp; 1 = 0 and 2 &amp; 1 = 0, so no. Robot–rock:
+2 &amp; 2 = 2, so yes (the other direction, 1 &amp; 1 = 1, also matches).</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>Why are <code>iterations="5"</code> enough for the drone, and
+why does a cap matter more on a GPU than on the CPU?</p>
+<details class="solution"><summary>Show Solution</summary><p>The drone has at most a few sphere–plane contacts, which the
+Newton solver handles in very few iterations. On the CPU each world stops iterating as soon as it converges; on a GPU
+the worlds run in lockstep, so the batch keeps iterating until its slowest world converges (or the cap is reached). The
+cap bounds that worst case.</p></details></div>
+
+<div class="question"><p><strong>Question #4</strong></p><p>You add a cylinder-shaped obstacle to the drone's world and
+train in MJX. What two problems can appear, and how do you avoid them?</p>
+<details class="solution"><summary>Show Solution</summary><p>Collision: cylinder–sphere is supported in MJX, so the
+bumpers are fine, but if any box geom could touch it (cylinder–box) MJX refuses the model. Sensing: MJX's ray casting
+skips cylinders, so the rangefinder (and any ray-based observation) will look straight through the obstacle. Model the
+obstacle as a box or capsule, or train on MuJoCo Warp, which supports both.</p></details></div>
+
+<div class="question"><p><strong>Question #5</strong></p><p>Exercise: the chapter-11 quadrotor on the CPU uses
+<code>quadlib.load_quadrotor()</code>. Load <code>quadrotor_gpu.xml</code> with the same function and check that
+<code>quadlib.allocation_matrix</code> and <code>quadlib.hover_thrust</code> give identical results for both files.</p>
+<details class="solution"><summary>Show Solution</summary>
+<pre data-label="solution (run from the project root)"><code class="language-python">import sys
+from pathlib import Path
+
+import numpy as np
+
+sys.path.insert(0, "examples/ch11")
+import quadlib as ql
+
+m11, _ = ql.load_quadrotor()
+m16, _ = ql.load_quadrotor(Path("examples/ch16/quadrotor_gpu.xml"))
+print("same allocation matrix:", np.array_equal(ql.allocation_matrix(m11), ql.allocation_matrix(m16)))
+print("hover thrust:", ql.hover_thrust(m11), ql.hover_thrust(m16))</code></pre>
+<pre class="output">same allocation matrix: True
+hover thrust: 2.241585000000001 2.241585000000001</pre>
+</details></div>
+</div>
+
+</article>
+</body>
+</html>

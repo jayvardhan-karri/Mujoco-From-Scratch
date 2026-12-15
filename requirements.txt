@@ -1,0 +1,18 @@
+# MuJoCo From Scratch — core packages (chapters 0–12, 14, 15, appendices).
+# Tested with Python 3.12 on Windows 11 (2026-12-08). Works the same on Ubuntu 24.04.
+#
+#   Windows:  uv venv --python 3.12 .venv ;  uv pip install --python .venv\Scripts\python.exe -r requirements.txt
+#   Ubuntu:   uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python -r requirements.txt
+#   (plain pip also works:  python -m pip install -r requirements.txt  inside an activated venv)
+#
+# For chapter 13 (RL, GPU simulation) also install requirements-rl.txt.
+
+mujoco==4.1.0          # metapackage: mujoco-core + mujoco-studio (+ glfw, pyopengl)
+numpy==2.5.5
+scipy==1.18.1
+matplotlib==3.11.2
+pillow==13.0.0
+mediapy==1.2.7
+imageio==2.38.2
+imageio-ffmpeg==0.8.2  # bundles an ffmpeg binary, used for MP4 videos (lesson 4.7)
+trimesh==5.2.2         # generating mesh files (chapter 8)

@@ -1,0 +1,38 @@
+<mujoco model="tendon_finger">
+  <option timestep="0.002" gravity="0 0 0"/>
+  <default>
+    <joint type="hinge" axis="0 1 0" stiffness="0.2" damping="0.02" range="0 90"/>
+    <geom type="capsule" size="0.012" rgba="0.95 0.75 0.6 1"/>
+  </default>
+  <asset>
+    <texture type="skybox" builtin="gradient" rgb1="0.95 0.95 0.97" rgb2="0.7 0.75 0.85" width="64" height="64"/>
+  </asset>
+  <worldbody>
+    <light pos="0 -1 1.5" dir="0 1 -1"/>
+    <geom type="box" pos="-0.03 0 0" size="0.03 0.03 0.03" rgba="0.4 0.4 0.4 1"/>
+    <body name="proximal">
+      <joint name="j1"/>
+      <geom fromto="0 0 0 0.06 0 0"/>
+      <body name="middle" pos="0.06 0 0">
+        <joint name="j2"/>
+        <geom fromto="0 0 0 0.045 0 0"/>
+        <body name="distal" pos="0.045 0 0">
+          <joint name="j3"/>
+          <geom fromto="0 0 0 0.03 0 0"/>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+  <tendon>
+    <!-- length = 1*j1 + 1*j2 + 1*j3 : one "cable" that curls all three joints -->
+    <!-- solreflimit: a stiffer limit than the default, because the links are so light (lesson 6.4) -->
+    <fixed name="flexor" limited="true" range="0 2.5" solreflimit="0.004 1">
+      <joint joint="j1" coef="1"/>
+      <joint joint="j2" coef="1"/>
+      <joint joint="j3" coef="1"/>
+    </fixed>
+  </tendon>
+  <actuator>
+    <motor name="pull" tendon="flexor" ctrlrange="0 1"/>
+  </actuator>
+</mujoco>

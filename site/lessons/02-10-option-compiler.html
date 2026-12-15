@@ -1,0 +1,292 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="2.10">
+<article class="lesson">
+
+<p>Everything so far lived in <code>&lt;worldbody&gt;</code> or <code>&lt;asset&gt;</code>: things in the world. An
+MJCF file also has a few <strong>global sections</strong> that configure the whole model: how the XML is read
+(<code>&lt;compiler&gt;</code>), how the physics runs (<code>&lt;option&gt;</code>), how much memory is reserved
+(<code>&lt;size&gt;</code>), how things are drawn (<code>&lt;visual&gt;</code>), and the overall scale of the scene
+(<code>&lt;statistic&gt;</code>). You have already met some of them in passing. This lesson puts them side by side.</p>
+
+<h2>One file with every global section</h2>
+
+<pre data-file="examples/ch02/global_settings.xml"><code class="language-xml">&lt;mujoco model="global settings"&gt;
+  &lt;!-- Lesson 2.10: the global sections of an MJCF file, all in one place. --&gt;
+
+  &lt;!-- how the XML is read and turned into a model --&gt;
+  &lt;compiler angle="degree" autolimits="true" inertiafromgeom="auto" meshdir="meshes" texturedir="textures"/&gt;
+
+  &lt;!-- physics settings --&gt;
+  &lt;option timestep="0.001" gravity="0 0 -1.62" integrator="implicitfast"&gt;
+    &lt;flag contact="enable" energy="enable"/&gt;
+  &lt;/option&gt;
+
+  &lt;!-- memory for the simulation's working data --&gt;
+  &lt;size memory="20M"/&gt;
+
+  &lt;!-- rendering settings --&gt;
+  &lt;visual&gt;
+    &lt;global offwidth="1280" offheight="720"/&gt;
+    &lt;headlight active="true"/&gt;
+  &lt;/visual&gt;
+
+  &lt;!-- override the automatically computed scene size (used by the viewer camera) --&gt;
+  &lt;statistic center="0 0 0.5" extent="2"/&gt;
+
+  &lt;worldbody&gt;
+    &lt;light pos="0 0 3" dir="0 0 -1"/&gt;
+    &lt;geom type="plane" size="2 2 0.1"/&gt;
+    &lt;body name="ball" pos="0 0 1"&gt;
+      &lt;freejoint/&gt;
+      &lt;geom type="sphere" size="0.1"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;</code></pre>
+
+<p>Each section is a direct child of <code>&lt;mujoco&gt;</code>, appears at most once in a typical file, and can go
+in any order (by convention, at the top). Reading the values back from the compiled model:</p>
+
+<pre data-file="examples/ch02/show_settings.py"><code class="language-python">"""Read back the global settings of global_settings.xml (lesson 2.10)."""
+from pathlib import Path
+
+import mujoco
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "global_settings.xml"))
+
+print("timestep:   ", model.opt.timestep, "s")
+print("gravity:    ", model.opt.gravity)
+print("integrator: ", mujoco.mjtIntegrator(model.opt.integrator).name)
+print("energy flag:", bool(model.opt.enableflags &amp; mujoco.mjtEnableBit.mjENBL_ENERGY))
+print("arena size: ", model.narena / 2**20, "MiB")
+print("offscreen:  ", model.vis.global_.offwidth, "x", model.vis.global_.offheight)
+print("statistic:  ", "center", model.stat.center, "extent", model.stat.extent)</code></pre>
+
+<pre class="output">timestep:    0.001 s
+gravity:     [ 0.    0.   -1.62]
+integrator:  mjINT_IMPLICITFAST
+energy flag: True
+arena size:  20.0 MiB
+offscreen:   1280 x 720
+statistic:   center [0.  0.  0.5] extent 2.0</pre>
+
+<p>(<code>model.vis.global_</code> has a trailing underscore because <code>global</code> is a reserved word in Python.)</p>
+
+<h2>&lt;compiler&gt;: how the XML is read</h2>
+
+<p><code>&lt;compiler&gt;</code> attributes affect how MuJoCo turns your text into a model. They have no meaning while
+the simulation runs. You've met most of them already:</p>
+
+<table>
+<tr><th>Attribute</th><th>Default</th><th>What it does</th><th>Lesson</th></tr>
+<tr><td><code>angle</code></td><td><code>degree</code></td><td>Unit of all angles in the XML (<code>degree</code> or <code>radian</code>)</td><td><a href="02-05-pos-orientation.html">2.5</a></td></tr>
+<tr><td><code>eulerseq</code></td><td><code>xyz</code></td><td>Axis sequence for <code>euler</code> attributes</td><td><a href="02-05-pos-orientation.html">2.5</a></td></tr>
+<tr><td><code>autolimits</code></td><td><code>true</code></td><td>A <code>range</code> automatically makes a joint limited</td><td><a href="02-06-joints.html">2.6</a></td></tr>
+<tr><td><code>inertiafromgeom</code></td><td><code>auto</code></td><td>Compute mass/inertia from geoms unless the body has an <code>&lt;inertial&gt;</code></td><td><a href="02-07-mass-inertia.html">2.7</a></td></tr>
+<tr><td><code>boundmass</code>, <code>boundinertia</code></td><td>0</td><td>Minimum mass and inertia for every body</td><td><a href="02-07-mass-inertia.html">2.7</a></td></tr>
+<tr><td><code>meshdir</code>, <code>texturedir</code>, <code>assetdir</code></td><td>(none)</td><td>Folders, relative to the XML file, where mesh and texture files are looked up (<code>assetdir</code> sets both)</td><td><a href="08-01-meshes.html">8.1</a></td></tr>
+<tr><td><code>fusestatic</code></td><td><code>false</code></td><td>Merge bodies without joints into their parents (fewer bodies, same physics)</td><td></td></tr>
+<tr><td><code>discardvisual</code></td><td><code>false</code></td><td>Drop purely visual geoms entirely</td><td><a href="08-02-collision-visual.html">8.2</a></td></tr>
+</table>
+
+<p>The last two default to <code>true</code> when MuJoCo loads a URDF file instead of MJCF, which is one reason a
+converted URDF can have fewer bodies than you expected (<a href="08-05-urdf.html">lesson 8.5</a>).</p>
+
+<h2>&lt;option&gt;: how the physics runs</h2>
+
+<p>Unlike compiler settings, options live on in the compiled model as <code>model.opt</code>, and you can even change
+them from Python between steps. The ones you'll use most:</p>
+
+<table>
+<tr><th>Attribute</th><th>Default</th><th>Meaning</th></tr>
+<tr><td><code>timestep</code></td><td>0.002</td><td>Seconds of simulated time per <code>mj_step</code></td></tr>
+<tr><td><code>gravity</code></td><td><code>0 0 -9.81</code></td><td>Gravitational acceleration, m/s²</td></tr>
+<tr><td><code>integrator</code></td><td><code>Euler</code></td><td>Numerical method: <code>Euler</code>, <code>implicit</code>, <code>implicitfast</code>, <code>RK4</code> or <code>discrete</code> (spelled exactly like that)</td></tr>
+<tr><td><code>cone</code></td><td><code>pyramidal</code></td><td>Friction cone shape (<a href="06-03-friction.html">lesson 6.3</a>)</td></tr>
+<tr><td><code>density</code>, <code>viscosity</code>, <code>wind</code></td><td>0, 0, <code>0 0 0</code></td><td>Properties of the surrounding air or fluid (<a href="11-08-wind-drag.html">lesson 11.8</a>). Not the geom density from lesson 2.7!</td></tr>
+</table>
+
+<p>A quick experiment with <code>gravity</code>, using a template string with a <code>{g}</code> placeholder that
+<code>format</code> fills in:</p>
+
+<pre data-file="examples/ch02/gravity_compare.py"><code class="language-python">"""Drop the same ball on Earth and on the Moon, using only &lt;option gravity&gt; (lesson 2.10)."""
+import mujoco
+
+TEMPLATE = """
+&lt;mujoco&gt;
+  &lt;option gravity="0 0 {g}"/&gt;
+  &lt;worldbody&gt;
+    &lt;body pos="0 0 2"&gt;&lt;freejoint/&gt;&lt;geom size="0.1"/&gt;&lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;
+"""
+
+for place, g in [("Earth", -9.81), ("Moon", -1.62)]:
+    model = mujoco.MjModel.from_xml_string(TEMPLATE.format(g=g))
+    data = mujoco.MjData(model)
+    while data.time &lt; 0.5:
+        mujoco.mj_step(model, data)
+    print(f"{place:5s}: after {data.time:.1f} s the ball fell {2 - data.qpos[2]:.3f} m")</code></pre>
+
+<pre class="output">Earth: after 0.5 s the ball fell 1.231 m
+Moon : after 0.5 s the ball fell 0.203 m</pre>
+
+<p>The textbook answers are ½·g·t² = 1.226 m and 0.203 m. The Moon matches; on Earth the simulation is 5 mm off,
+because a time step of 2 ms is not infinitely small. That error shrinks as you make the step smaller.</p>
+
+<h3>Timestep and integrator</h3>
+
+<p>The <strong>timestep</strong> is the most important number in any model. Smaller steps are more accurate and more
+stable but cost proportionally more computation. 2 ms is a good default for robots; stiff contacts or very light parts
+may need less, and you'll learn to recognise the symptoms of a step that is too big (jitter, objects passing through
+each other, an "exploding" simulation) in <a href="06-06-integrators-stability.html">lesson 6.6</a>.</p>
+
+<p>The <strong>integrator</strong> is the numerical method that turns accelerations into new velocities and positions.
+We checked the 4.1 default with <code>&lt;mujoco/&gt;</code> in lesson 2.2: <code>model.opt.integrator</code> is
+<code>mjINT_EULER</code>, the semi-implicit Euler method (with joint damping treated implicitly). The others:</p>
+
+<ul>
+<li><code>implicitfast</code>: also treats the velocity-dependent forces (damping, actuator gains, fluid drag)
+implicitly, at nearly the same cost as Euler. MuJoCo's documentation calls it "the recommended integrator", with "the
+best tradeoff of stability and performance". In the Menagerie copy used for this course, 60 of the 93 files that
+have an <code>&lt;option&gt;</code> line choose it.</li>
+<li><code>implicit</code>: like implicitfast plus the Coriolis and centrifugal terms; slower, useful for fast-spinning
+coupled bodies.</li>
+<li><code>RK4</code>: fourth-order Runge-Kutta, four times the work per step; best for smooth, nearly energy-conserving
+systems without contacts (a satellite, a frictionless pendulum).</li>
+<li><code>discrete</code>: added in 2026; also implicit in <em>position</em>, for stiff springs and position
+servos interacting with contacts. The documentation marks it as new and still changing.</li>
+</ul>
+
+<div class="callout best-practice"><div class="callout-title">Best practice</div>
+<p>For new robot models, write <code>&lt;option integrator="implicitfast"/&gt;</code>. Keep the default Euler only when
+you need to reproduce older results, since changing the integrator changes the numbers.</p></div>
+
+<div class="callout mj4"><div class="callout-title">MuJoCo 4 note</div>
+<p>The 4.1 changelog mentions defaults of <code>timestep="0.002"</code>, the discrete integrator and
+<code>cone="elliptic"</code> for "standalone" use; we checked that this does <em>not</em> apply to models you load:
+<code>&lt;mujoco/&gt;</code> compiled with 4.1 still gives Euler and a pyramidal cone. Also new in 4.x options: the
+<code>fricmix</code> and <code>solmix</code> rules for combining two geoms' contact parameters (the per-geom
+<code>solmix</code> attribute of 3.x was removed in 4.1), and the <code>speculative</code> contacts flag. Chapter 6
+covers contacts.</p></div>
+
+<h3>Flags</h3>
+
+<p>Inside <code>&lt;option&gt;</code>, a <code>&lt;flag&gt;</code> element switches parts of the physics on or off:
+<code>&lt;flag gravity="disable"/&gt;</code>, <code>contact="disable"</code> (everything passes through everything),
+<code>limit="disable"</code>, <code>energy="enable"</code> (compute kinetic and potential energy each step) and more.
+Disabling contacts is a handy debugging trick: if a model is unstable only with contacts on, you know where to look.</p>
+
+<h2>&lt;size&gt;: memory</h2>
+
+<p>MuJoCo allocates all the memory a simulation needs once, when you create <code>MjData</code>, instead of during every
+step. Part of it is the <em>arena</em>, a pool for data whose size changes with the situation, mainly contacts and
+constraints. <code>&lt;size memory="20M"/&gt;</code> sets its size (suffixes K, M, G). The default is "let the compiler
+guess", which is usually fine: for <code>&lt;mujoco/&gt;</code> it reserved about 13 MiB. If the guess is too small, you
+get a warning as soon as the memory runs out:</p>
+
+<pre data-file="examples/ch02/size_problems.py"><code class="language-python">"""Two classic &lt;size&gt; and &lt;visual&gt; problems, and their messages (lesson 2.10)."""
+import mujoco
+
+# 1. Too little memory: the simulation warns as soon as it needs more.
+XML = """
+&lt;mujoco&gt;
+  &lt;size memory="2K"/&gt;
+  &lt;worldbody&gt;
+    &lt;geom type="plane" size="1 1 0.1"/&gt;
+    &lt;body pos="0 0 0.05"&gt;&lt;freejoint/&gt;&lt;geom type="box" size="0.1 0.1 0.1"/&gt;&lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;
+"""
+model = mujoco.MjModel.from_xml_string(XML)
+data = mujoco.MjData(model)
+mujoco.mj_step(model, data)
+
+# 2. An offscreen image bigger than &lt;visual&gt;&lt;global offwidth/offheight&gt;.
+model = mujoco.MjModel.from_xml_string("&lt;mujoco/&gt;")
+try:
+    renderer = mujoco.Renderer(model, height=720, width=1280)
+except ValueError as err:
+    print("ValueError:", err)</code></pre>
+
+<pre class="output">ValueError: Image width 1280 &gt; framebuffer width 640. Either reduce the image
+width or specify a larger offscreen framebuffer in the model XML using the
+clause:
+&lt;visual&gt;
+  &lt;global offwidth="my_width"/&gt;
+&lt;/visual&gt;
+WARNING: Insufficient arena memory for the number of constraints generated. Increase arena memory allocation above 2K bytes. Time = 0.0000.</pre>
+
+<p>The first message comes from the memory problem: with only 2 KB, there is no room for the box's contacts with the
+floor. Raise <code>memory</code> when you see it (scenes with many objects touching, like a bin full of parts, need
+more). You may see <code>njmax</code> and <code>nconmax</code> in older models; they limited constraint and contact
+counts before the memory attribute existed, and still work.</p>
+
+<h2>&lt;visual&gt;: drawing settings</h2>
+
+<p><code>&lt;visual&gt;</code> collects settings that only affect rendering. You have already met
+<code>&lt;headlight&gt;</code> (<a href="02-09-lights.html">lesson 2.9</a>). The other one you will need soon is the
+size of the <strong>offscreen buffer</strong>: <code>mujoco.Renderer</code> draws into a buffer of
+<code>offwidth</code> × <code>offheight</code> pixels, 640 × 480 by default, and refuses to make bigger images. That
+was the second error above, and it even tells you the fix:</p>
+
+<pre><code class="language-xml">&lt;visual&gt;
+  &lt;global offwidth="1280" offheight="720"/&gt;
+&lt;/visual&gt;</code></pre>
+
+<p>Other useful children: <code>&lt;quality shadowsize="..."/&gt;</code> (shadow sharpness),
+<code>&lt;map znear="..." zfar="..."/&gt;</code> (camera clipping distances), <code>&lt;scale&gt;</code> (size of
+drawn frames, contact arrows and so on) and <code>&lt;rgba&gt;</code> (their colours). Lesson
+<a href="04-09-vis-options-markers.html">4.9</a> uses them.</p>
+
+<h2>&lt;statistic&gt;: the size of the scene</h2>
+
+<p>The compiler computes a few numbers that describe the scene: <code>center</code> (roughly the middle of the bodies),
+<code>extent</code> (roughly the size), <code>meansize</code> and <code>meanmass</code>. They don't affect the physics.
+The viewer uses them to place its initial camera and to scale things it draws (frame arrows, contact markers);
+<code>render_model.py</code> uses them as its default camera distance. <code>&lt;statistic&gt;</code> lets you override
+them. That's useful when the automatic camera is badly placed, for example a small robot in a huge arena, where the
+viewer would start far away.</p>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>Two options matter early for drones. <code>gravity</code>, obviously, if you want to test a hover controller on Mars
+(−3.71 m/s²) for fun. And <code>density</code>/<code>viscosity</code>/<code>wind</code>: setting
+<code>density="1.2"</code> (air, kg/m³) switches on aerodynamic drag on all moving bodies, and <code>wind</code> blows
+the drone sideways. Lesson <a href="11-08-wind-drag.html">11.8</a> uses them. For the control loop, remember that the
+timestep is the <em>physics</em> step: a 500 Hz simulation can still run a 100 Hz controller, as you'll do in chapter
+5.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>Which section (compiler, option, size, visual, statistic)
+would you edit to: (a) use radians in the XML; (b) simulate at 1 kHz; (c) render 1920 × 1080 images; (d) turn off
+gravity; (e) fix "Insufficient arena memory"?</p>
+<details class="solution"><summary>Show Solution</summary><p>(a) <code>&lt;compiler angle="radian"/&gt;</code>;
+(b) <code>&lt;option timestep="0.001"/&gt;</code>; (c) <code>&lt;visual&gt;&lt;global offwidth="1920"
+offheight="1080"/&gt;&lt;/visual&gt;</code>; (d) <code>&lt;option gravity="0 0 0"/&gt;</code> or
+<code>&lt;option&gt;&lt;flag gravity="disable"/&gt;&lt;/option&gt;</code>; (e) <code>&lt;size memory="..."/&gt;</code>
+with a bigger value.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>What's wrong with
+<code>&lt;option integrator="rk4" timestep="2"/&gt;</code>?</p>
+<details class="solution"><summary>Show Solution</summary><p>Keywords are case-sensitive: it must be
+<code>RK4</code> (MuJoCo reports <code>XML Error: invalid keyword: 'rk4'</code>). And the timestep is in seconds:
+2 s per step is absurd; you probably meant 0.002.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>How long does it take to simulate 10 seconds of a model with
+the default timestep, counted in calls to <code>mj_step</code>?</p>
+<details class="solution"><summary>Show Solution</summary><p>10 / 0.002 = 5000 steps. (How long that takes in wall-clock
+time depends on the model and your computer; chapter 4 shows how to run in real time.)</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

@@ -1,0 +1,315 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="10.7">
+<article class="lesson">
+
+<p>Time to put the chapter together. In this project the Panda picks up a 4 cm cube at spot A and places it at spot B,
+50 cm away — the "hello world" of manipulation. You already have every ingredient: an end-effector site
+(<a href="10-01-forward-kinematics.html">10.1</a>), IK (<a href="10-03-inverse-kinematics.html">10.3</a>), smooth joint
+trajectories (<a href="09-03-franka-panda.html">9.3</a>), a gripper and a grasp check
+(<a href="10-06-grippers.html">10.6</a>). What's new is the glue: a <strong>state machine</strong> that decides what the robot
+should be doing at every moment and when to move on.</p>
+
+<h2>Plan the task as states</h2>
+
+<p>A pick-and-place is a sequence of phases. Each phase has a goal for the hand (a position), a gripper command, a duration,
+and a condition that says "done":</p>
+
+<table>
+<tr><th>State</th><th>Hand goal</th><th>Gripper</th><th>Done when…</th></tr>
+<tr><td>approach</td><td>15 cm above A</td><td>open</td><td>time is up and the TCP is within 1.5 cm of the goal</td></tr>
+<tr><td>descend</td><td>at A, cube-centre height</td><td>open</td><td>same</td></tr>
+<tr><td>close</td><td>stay</td><td>closed</td><td>time is up <em>and</em> both fingers press on the cube</td></tr>
+<tr><td>lift</td><td>15 cm above A</td><td>closed</td><td>arrived (fails if the grasp is lost)</td></tr>
+<tr><td>move</td><td>15 cm above B</td><td>closed</td><td>arrived (fails if the grasp is lost)</td></tr>
+<tr><td>lower</td><td>at B, 5 mm above placing height</td><td>closed</td><td>arrived</td></tr>
+<tr><td>release</td><td>stay</td><td>open</td><td>time is up</td></tr>
+<tr><td>retreat</td><td>15 cm above B</td><td>open</td><td>arrived → done</td></tr>
+</table>
+
+<p>Why a state machine instead of a straight list of <code>move_ee(...)</code> calls as in lesson 10.6? Because a real task
+must <em>react</em>: if the grasp fails, you don't want the robot to carry nothing to B and "place" it. Each loop iteration
+looks at the current state and the sensor data and decides; failures route back to <code>approach</code>, with a limited
+number of attempts. This is the same structure as a behaviour tree or a ROS 2 action server, in its simplest form.</p>
+
+<h2>The program</h2>
+
+<p>It's longer than our usual examples, so read it in three parts: setup and the state table, the main loop (command →
+step → transitions → log), and the evaluation and plotting at the end.</p>
+
+<pre data-file="examples/ch10/pick_and_place.py"><code class="language-python">"""Project: the Panda picks a cube up at A and places it at B, driven by a state machine.
+
+Run:   .venv\\Scripts\\python.exe examples\\ch10\\pick_and_place.py          (prints + plot)
+       .venv\\Scripts\\python.exe examples\\ch10\\pick_and_place.py --video  (also writes an MP4)
+       .venv\\Scripts\\python.exe examples\\ch10\\pick_and_place.py --weak   (watch it fail)
+"""
+import sys
+from pathlib import Path
+
+import imageio
+import matplotlib.pyplot as plt
+import mujoco
+import numpy as np
+
+from grasp_lab import CLOSED, DOWN, OPEN, finger_forces, is_grasped, make_scene
+from ik import solve_ik
+
+A = np.array([0.45, -0.25])               # where the cube starts (x, y)
+B = np.array([0.45, 0.25])                # where it must end up
+CUBE_HALF = 0.02                          # 4 cm cube
+SAFE_Z, GRASP_Z = 0.15, CUBE_HALF         # travel height and grasp height of the 'ee' site
+IMG = Path(__file__).resolve().parents[2] / "site" / "img" / "ch10"
+
+
+def add_markers(spec):
+    """Flat discs on the floor at A and B (visual only: contype = conaffinity = 0)."""
+    for name, (x, y), rgba in [("A", A, [1, 0.6, 0, 0.5]), ("B", B, [0, 0.8, 0, 0.5])]:
+        spec.worldbody.add_geom(name=f"marker_{name}", type=mujoco.mjtGeom.mjGEOM_CYLINDER,
+                                pos=[x, y, 0.001], size=[0.04, 0.001, 0], rgba=rgba,
+                                contype=0, conaffinity=0)
+
+
+WEAK = "--weak" in sys.argv               # try: Menagerie's default gripper and a 0.3 kg cube
+model, data = make_scene(pos=A, mass=0.3 if WEAK else 0.1, gripper_kp=None if WEAK else 1000,
+                         extra=add_markers)
+HOME = model.key("home").qpos[:7].copy()
+
+# Each state: (target x, y, z for the 'ee' site, gripper command, move duration in s)
+STATES = {
+    "approach": (*A, SAFE_Z, OPEN, 1.5),
+    "descend":  (*A, GRASP_Z, OPEN, 1.0),
+    "close":    (*A, GRASP_Z, CLOSED, 0.5),
+    "lift":     (*A, SAFE_Z, CLOSED, 1.0),
+    "move":     (*B, SAFE_Z, CLOSED, 2.0),
+    "lower":    (*B, GRASP_Z + 0.005, CLOSED, 1.0),
+    "release":  (*B, GRASP_Z + 0.005, OPEN, 0.5),
+    "retreat":  (*B, SAFE_Z, OPEN, 1.0),
+}
+NEXT = dict(zip(STATES, list(STATES)[1:] + ["done"]))
+
+
+def enter(state):
+    """Plan the joint-space move for a new state: IK once, then min-jerk interpolation."""
+    if state == "done":
+        return {"name": "done"}
+    x, y, z, grip, duration = STATES[state]
+    q_goal, err = solve_ik(model, data, "ee", np.array([x, y, z]), DOWN, q_posture=HOME)
+    return {"name": state, "t0": data.time, "q0": data.qpos[:7].copy(), "q1": q_goal,
+            "grip": grip, "T": duration}
+
+
+state, attempts = enter("approach"), 0
+log ={"t": [], "ee_z": [], "cube_z": [], "width": [], "squeeze": [], "state": []}
+frames, want_video = [], "--video" in sys.argv
+renderer = mujoco.Renderer(model, height=352, width=480) if want_video else None
+cam = mujoco.MjvCamera()
+cam.lookat[:], cam.distance, cam.azimuth, cam.elevation = [0.35, 0, 0.15], 1.5, 180, -25
+
+while state["name"] != "done" and data.time &lt; 20.0:
+    # --- 1. command: follow the planned joint path of the current state
+    s = min((data.time - state["t0"]) / state["T"], 1.0)
+    data.ctrl[:7] = state["q0"] + (state["q1"] - state["q0"]) * (10 * s**3 - 15 * s**4 + 6 * s**5)
+    data.ctrl[7] = state["grip"]
+    mujoco.mj_step(model, data)
+
+    # --- 2. transitions: is this state finished? (time is up AND its condition holds)
+    elapsed = data.time - state["t0"]
+    target = np.array(STATES[state["name"]][:3])
+    reached = np.linalg.norm(data.site("ee").xpos - target) &lt; 0.015    # within 1.5 cm
+    name = state["name"]
+    failed = ((name == "close" and elapsed &gt; 2.0)                       # never got a grasp
+              or (name in ("lift", "move") and elapsed &gt; 0.3 and not is_grasped(model, data)))
+    if failed:
+        attempts += 1
+        print(f"t={data.time:5.2f} s  {name}: lost the cube (attempt {attempts})")
+        state = enter("approach" if attempts &lt; 3 else "done")          # retry, or give up
+    elif name == "close" and elapsed &gt; state["T"] and is_grasped(model, data):
+        state = enter(NEXT[name])                                       # both fingers press
+    elif name == "release" and elapsed &gt; state["T"]:
+        state = enter(NEXT[name])                                       # time-based
+    elif name not in ("close", "release") and elapsed &gt; state["T"] and reached:
+        state = enter(NEXT[name])                                       # arrived
+    if state["name"] != name:
+        print(f"t={data.time:5.2f} s  {name:8s} -&gt; {state['name']}")
+
+    # --- 3. logging (and video frames at 30 fps)
+    f = finger_forces(model, data)
+    log["t"].append(data.time); log["ee_z"].append(data.site("ee").xpos[2])
+    log["cube_z"].append(data.body("object").xpos[2]); log["width"].append(data.qpos[7] + data.qpos[8])
+    log["squeeze"].append(f["left_finger"] + f["right_finger"]); log["state"].append(name)
+    if renderer is not None and len(frames) &lt; data.time * 30:
+        renderer.update_scene(data, camera=cam)
+        frames.append(renderer.render())
+
+for _ in range(500):                      # let everything settle for 1 s, then judge
+    mujoco.mj_step(model, data)
+cube = data.body("object").xpos
+error_xy = np.linalg.norm(cube[:2] - B)
+on_floor = abs(cube[2] - CUBE_HALF) &lt; 0.003
+free = not any(finger_forces(model, data).values())
+print(f"cube at {cube.round(3)}: {error_xy * 1000:.1f} mm from B, on floor: {on_floor}, "
+      f"released: {free}")
+print("SUCCESS" if error_xy &lt; 0.01 and on_floor and free else "FAILURE")
+
+# --- plot: heights, gripper width and squeeze force, with the states shaded
+t = np.array(log["t"])
+fig, ax = plt.subplots(3, 1, figsize=(6.4, 6.0), sharex=True)
+ax[0].plot(t, log["ee_z"], label="ee site z"); ax[0].plot(t, log["cube_z"], label="cube z")
+ax[0].set_ylabel("height (m)"); ax[0].legend(fontsize=8, loc="center right")
+ax[1].plot(t, np.array(log["width"]) * 1000); ax[1].set_ylabel("finger width (mm)")
+ax[2].plot(t, log["squeeze"]); ax[2].set_ylabel("finger force (N)"); ax[2].set_xlabel("time (s)")
+starts = [0] + [i for i in range(1, len(t)) if log["state"][i] != log["state"][i - 1]]
+for i in starts:
+    for a in ax:
+        a.axvline(t[i], color="gray", lw=0.5)
+    ax[0].text(t[i] + 0.05, 0.54, log["state"][i], fontsize=7, rotation=90, va="top")
+ax[0].set_ylim(-0.01, 0.56)
+fig.tight_layout()
+fig.savefig(IMG / ("pick_and_place_weak.png" if WEAK else "pick_and_place_plot.png"), dpi=110)
+
+if want_video and not WEAK:
+    imageio.mimsave(IMG / "pick_and_place.mp4", frames, fps=30)
+    imageio.imwrite(IMG / "pick_and_place_frame.png", frames[len(frames) * 2 // 5])
+    print(f"video: {len(frames)} frames, {(IMG / 'pick_and_place.mp4').stat().st_size // 1024} KB")</code></pre>
+
+<p>Walking through the key ideas:</p>
+<ul>
+<li><strong>The scene</strong> comes from <code>make_scene</code> in <code>grasp_lab.py</code>: the Panda, a 0.1 kg cube at A, and
+— through the <code>extra</code> hook — two flat, non-colliding discs marking A (orange) and B (green). We use the stiffer
+gripper (kp = 1000 N/m, 10 N squeeze) for a comfortable safety margin (lesson 10.6).</li>
+<li><strong><code>STATES</code></strong> is a dictionary from state name to (x, y, z, gripper, duration); <code>*A</code> unpacks the
+two coordinates of A into the tuple. <code>NEXT</code> maps each state to the following one: <code>zip</code> pairs the list of
+names with the same list shifted by one.</li>
+<li><strong><code>enter(state)</code></strong> runs once when a state begins: it solves IK for that state's goal (on a private
+<code>MjData</code>, lesson 10.3) and stores the start time, start angles and goal angles. Every simulation step then just
+evaluates the minimum-jerk blend between them — cheap and smooth.</li>
+<li><strong>Transitions</strong> combine time ("the planned motion is over") with a check of the world ("the TCP really is
+there", "both fingers press on the cube"). Checking the world is what makes the controller robust: it waits if the arm is
+late, and notices when the cube is lost.</li>
+<li><strong>Success</strong> is judged after a 1 s settle: the cube must be within 1 cm of B (in x, y), resting on the floor
+(z within 3 mm of 2 cm), and no longer touched by the fingers.</li>
+</ul>
+
+<h2>Running it</h2>
+
+<pre><code class="language-powershell">.venv\Scripts\python.exe examples\ch10\pick_and_place.py --video</code></pre>
+
+<pre class="output">t= 1.50 s  approach -&gt; descend
+t= 2.50 s  descend  -&gt; close
+t= 3.00 s  close    -&gt; lift
+t= 4.01 s  lift     -&gt; move
+t= 6.01 s  move     -&gt; lower
+t= 7.01 s  lower    -&gt; release
+t= 7.51 s  release  -&gt; retreat
+t= 8.51 s  retreat  -&gt; done
+cube at [0.451 0.249 0.02 ]: 1.5 mm from B, on floor: True, released: True
+SUCCESS
+video: 256 frames, 245 KB</pre>
+
+<figure><video src="../img/ch10/pick_and_place.mp4" poster="../img/ch10/pick_and_place_frame.png" controls loop muted playsinline width="480"></video>
+<figcaption>The full pick-and-place, rendered offscreen at 30 fps (8.5 s).</figcaption></figure>
+
+<p>The cube ends 1.5 mm from the centre of B. The plot shows what happened inside:</p>
+
+<figure><img src="../img/ch10/pick_and_place_plot.png" alt="Three plots over 8.5 s with state boundaries: TCP and cube height, finger width, and total finger force" width="640">
+<figcaption>Top: TCP height and cube height — they move together between <em>lift</em> and <em>release</em>. Middle: finger
+width drops from 80 mm to the cube's 40 mm. Bottom: total finger contact force, about 20 N while holding.</figcaption></figure>
+
+<ul>
+<li>In the top plot, the cube's height stays at 0.02 m until <em>lift</em>, then follows the TCP up to 15 cm, across, and down
+again. The cube's centre is slightly above the TCP during the carry: the fingers hold it a little below its centre.</li>
+<li>The TCP during <em>descend</em> settles a few millimetres below the commanded 2.0 cm — the gravity sag of the position servos
+(lesson 9.3). It doesn't matter for this grasp, and it is why the "arrived" test uses a 1.5 cm tolerance.</li>
+<li>The finger force has a short spike when the fingers hit the cube, then settles at 2 × 9.9 ≈ 20 N, exactly the squeeze
+predicted in lesson 10.6.</li>
+</ul>
+
+<h2>When things go wrong: the recovery logic</h2>
+
+<p>Run it with <code>--weak</code>: Menagerie's default gripper (1 N per finger) and a 0.3 kg cube, which lesson 10.6
+predicted is too heavy (limit 0.2 kg).</p>
+
+<pre class="output">t= 1.50 s  approach -&gt; descend
+t= 2.50 s  descend  -&gt; close
+t= 3.00 s  close    -&gt; lift
+t= 3.31 s  lift: lost the cube (attempt 1)
+t= 3.31 s  lift     -&gt; approach
+t= 4.81 s  approach -&gt; descend
+t= 5.81 s  descend  -&gt; close
+t= 6.31 s  close    -&gt; lift
+t= 6.61 s  lift: lost the cube (attempt 2)
+t= 6.61 s  lift     -&gt; approach
+t= 8.12 s  approach -&gt; descend
+t= 9.12 s  descend  -&gt; close
+t= 9.62 s  close    -&gt; lift
+t= 9.92 s  lift: lost the cube (attempt 3)
+t= 9.92 s  lift     -&gt; done
+cube at [ 0.45  -0.245  0.02 ]: 494.7 mm from B, on floor: True, released: False
+FAILURE</pre>
+
+<figure><img src="../img/ch10/pick_and_place_weak.png" alt="The same three plots for the failing run: the TCP goes down and up three times while the cube height stays on the floor; finger force jitters around 2 N" width="640">
+<figcaption>The weak-gripper run: three attempts, the cube never leaves the floor.</figcaption></figure>
+
+<p>Each time, the grasp check succeeds after <em>close</em> (the fingers do touch the cube), but 0.3 s into <em>lift</em> the cube
+has slid out, <code>is_grasped</code> becomes false and the state machine goes back to <code>approach</code>. After three
+attempts it gives up and reports FAILURE instead of pretending. Without the check, the robot would have "placed" thin air
+at B.</p>
+
+<div class="callout best-practice"><div class="callout-title">Best practice</div>
+<p>Every state that can fail needs a check and a timeout. A robot program that only ever waits for timers works in
+simulation exactly once — the first time something takes longer than expected, it does the next step at the wrong moment.</p></div>
+
+<h2>Ideas for extending the project</h2>
+
+<ul>
+<li><strong>Randomise A and B</strong> (within reach, at least 10 cm apart) and run 20 trials in a loop: what's the success
+rate? Which positions fail, and why? This is exactly how you'd evaluate a learned policy in chapter 13.</li>
+<li><strong>Stack</strong>: put a second cube at B and place the first one on top (place height 6 cm).</li>
+<li><strong>Grasp orientation</strong>: rotate the cube by 30° about z and rotate the gripper's target quaternion to match
+(<code>mju_axisAngle2Quat</code> and <code>mju_mulQuat</code>).</li>
+<li><strong>Impedance for the place</strong>: use the torque-controlled Panda and the impedance controller of lesson 10.5
+during <em>lower</em>, so placing onto a slightly misjudged surface is gentle.</li>
+<li><strong>A viewer version</strong>: replace the <code>while</code> loop's video code with a passive viewer and
+<code>viewer.sync()</code> (lesson <a href="04-02-passive-viewer.html">4.2</a>) to watch it live.</li>
+</ul>
+
+<div class="callout ros2"><div class="callout-title">Looking ahead to ROS 2</div>
+<p>In a ROS 2 system this project splits into standard pieces: MoveIt 2 plans the arm motions (IK + collision-free
+trajectories), a gripper action server opens and closes the hand, and the state machine becomes a behaviour tree
+(BehaviorTree.CPP is common) or a Python node calling those actions in order. The logic — goals, checks, retries — is the
+same one you wrote here; ROS adds the plumbing to run it on real hardware.</p></div>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>A drone mission is a state machine too: arm → take off → fly waypoint 1 … → land, with checks ("altitude reached",
+"battery OK") and failsafes ("lost position → hover → return home"). PX4's flight modes and commander are a big, carefully
+engineered version of the loop above. Your obstacle-course project in <a href="11-09-obstacle-course.html">lesson 11.9</a>
+uses the same pattern.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>Why does <code>enter()</code> solve IK once per state instead of every
+simulation step?</p>
+<details class="solution"><summary>Show Solution</summary><p>The goal of a state doesn't change during the state, so one solve
+is enough; the joint trajectory is then a cheap interpolation. Solving IK 500 times per second would waste time (and
+re-solving from a moving start can make the solution jump between different arm configurations).</p></details></div>
+<div class="question"><p><strong>Question #2</strong></p><p>What would happen if the <em>lift</em> state had no grasp check and the
+grasp failed?</p>
+<details class="solution"><summary>Show Solution</summary><p>The state machine would continue through move, lower, release and
+retreat with an empty gripper and only discover the failure at the final success check (if at all).</p></details></div>
+<div class="question"><p><strong>Question #3</strong></p><p>The success check requires <code>abs(cube_z - 0.02) &lt; 0.003</code>.
+What failure does that catch that the x-y distance check doesn't?</p>
+<details class="solution"><summary>Show Solution</summary><p>A cube that is still in the gripper above B, or one that landed
+tilted on its edge (its centre is then higher than 2 cm).</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

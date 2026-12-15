@@ -1,0 +1,310 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="3.7">
+<article class="lesson">
+
+<p>In the last lesson you set initial states in Python: write <code>qpos</code>, write <code>qvel</code>, call
+<code>mj_forward</code>. That's fine for one experiment, but interesting states tend to get reused: "the robot standing",
+"the arm folded", "the drone hovering at 30 cm". Copying those numbers between scripts is error-prone. MuJoCo lets you
+store named states <em>inside the model</em>, as <strong>keyframes</strong>, and jump to any of them with one function
+call. Every robot in MuJoCo Menagerie ships with at least one.</p>
+
+<h2>Keyframes in XML</h2>
+
+<p>Keyframes live in a top-level <code>&lt;keyframe&gt;</code> section, one <code>&lt;key&gt;</code> per saved state. Here
+is the section from <code>double_pendulum.xml</code>:</p>
+
+<pre data-label="snippet"><code class="language-xml">&lt;keyframe&gt;
+  &lt;key name="hanging" qpos="0 0"/&gt;
+  &lt;key name="horizontal" qpos="1.5708 0"/&gt;
+  &lt;key name="bent" qpos="1.5708 -1.5708"/&gt;
+  &lt;key name="spinning" qpos="0 0" qvel="6 0"/&gt;
+  &lt;key name="pushed" qpos="0 0" ctrl="3"/&gt;
+&lt;/keyframe&gt;</code></pre>
+
+<p>A <code>&lt;key&gt;</code> can contain any part of the state. Anything you leave out gets its default value:</p>
+
+<table>
+<tr><th>Attribute</th><th>Numbers</th><th>Meaning</th><th>If omitted</th></tr>
+<tr><td><code>name</code></td><td>—</td><td>name to look the key up by</td><td>unnamed (use its index)</td></tr>
+<tr><td><code>time</code></td><td>1</td><td>simulation time</td><td>0</td></tr>
+<tr><td><code>qpos</code></td><td>nq</td><td>joint positions</td><td><code>qpos0</code>, the default pose</td></tr>
+<tr><td><code>qvel</code></td><td>nv</td><td>joint velocities</td><td>0</td></tr>
+<tr><td><code>ctrl</code></td><td>nu</td><td>actuator controls</td><td>0</td></tr>
+<tr><td><code>act</code></td><td>na</td><td>actuator activations (chapter 5)</td><td>0</td></tr>
+<tr><td><code>mpos</code>, <code>mquat</code></td><td>3 and 4 per mocap body</td><td>positions/orientations of mocap bodies</td>
+<td>their positions from the XML</td></tr>
+</table>
+
+<p>(Mocap bodies are bodies you move directly from code, like a puppet on strings; they appear in later chapters for
+targets and teleoperation. You can ignore <code>mpos</code>/<code>mquat</code> until then.)</p>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p>Keyframe numbers are <strong>raw <code>qpos</code> values</strong>: hinge angles are always in radians, even though
+<code>&lt;compiler angle="degree"/&gt;</code> is the default and every other angle in your XML (joint ranges,
+<code>euler</code> orientations) is in degrees. Writing <code>qpos="90 0"</code> to mean 90° gives you 90 radians
+(about 14 full turns). The quaternion parts of ball and free joints are written as quaternions, [w x y z].</p></div>
+
+<h2>Loading a keyframe: mj_resetDataKeyframe</h2>
+
+<p><code>mujoco.mj_resetDataKeyframe(model, data, key_id)</code> does a full <code>mj_resetData</code> and then copies the
+keyframe's values into <code>data</code>. It takes the keyframe's <em>index</em>, which you get from its name with
+<code>model.key("name").id</code>:</p>
+
+<pre data-file="examples/ch03/keyframes_basic.py"><code class="language-python">from pathlib import Path
+
+import mujoco
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "double_pendulum.xml"))
+data = mujoco.MjData(model)
+
+print("number of keyframes:", model.nkey)
+for k in range(model.nkey):
+    mujoco.mj_resetDataKeyframe(model, data, k)      # reset data, then copy keyframe k in
+    print(f"key {k} {model.key(k).name!r:13} qpos={data.qpos}  qvel={data.qvel}  ctrl={data.ctrl}")
+
+# Usually you know the name, not the number:
+key_id = model.key("horizontal").id
+mujoco.mj_resetDataKeyframe(model, data, key_id)
+mujoco.mj_step(model, data, 500)                     # simulate 0.5 s from that state
+print(f"\n0.5 s after 'horizontal': qpos = {data.qpos.round(3)}")
+
+mujoco.mj_resetDataKeyframe(model, data, key_id)     # ...and do exactly the same again
+mujoco.mj_step(model, data, 500)
+print(f"0.5 s after 'horizontal': qpos = {data.qpos.round(3)}   (identical: deterministic)")</code></pre>
+<pre class="output">number of keyframes: 5
+key 0 'hanging'     qpos=[0. 0.]  qvel=[0. 0.]  ctrl=[0.]
+key 1 'horizontal'  qpos=[1.5708 0.    ]  qvel=[0. 0.]  ctrl=[0.]
+key 2 'bent'        qpos=[ 1.5708 -1.5708]  qvel=[0. 0.]  ctrl=[0.]
+key 3 'spinning'    qpos=[0. 0.]  qvel=[6. 0.]  ctrl=[0.]
+key 4 'pushed'      qpos=[0. 0.]  qvel=[0. 0.]  ctrl=[3.]
+
+0.5 s after 'horizontal': qpos = [ 0.053 -0.505]
+0.5 s after 'horizontal': qpos = [ 0.053 -0.505]   (identical: deterministic)</pre>
+
+<p>Notes on the program:</p>
+<ul>
+<li><code>model.nkey</code> is the number of keyframes, and <code>model.key(k).name</code> gives each one's name
+(<code>!r</code> in the f-string prints the name with quotes, so empty names would be visible).</li>
+<li>Each keyframe set exactly what it specified: <code>spinning</code> starts with a shoulder velocity of 6 rad/s,
+<code>pushed</code> sets the motor's control to 3. Everything else was reset to defaults.</li>
+<li>Resetting to the same keyframe and simulating the same number of steps gives <em>exactly</em> the same result.
+MuJoCo is deterministic: same model, same starting state, same inputs → same numbers, bit for bit (on the same machine
+and MuJoCo version). That makes keyframes perfect for repeatable experiments.</li>
+</ul>
+
+<div class="callout tip"><div class="callout-title">Tip</div>
+<p>Like <code>mj_resetData</code>, <code>mj_resetDataKeyframe</code> does not compute positions. If you want to read
+<code>xpos</code>, <code>site_xpos</code> or sensors before the first step, call <code>mj_forward</code> after it.</p></div>
+
+<p>The keyframe's stored values are also available directly: <code>model.key("bent").qpos</code>,
+<code>.qvel</code>, <code>.ctrl</code>, <code>.time</code>, <code>.mpos</code>, <code>.mquat</code>. Underneath they are rows
+of the model arrays <code>model.key_qpos</code> (shape <code>(nkey, nq)</code>), <code>model.key_qvel</code>,
+<code>model.key_ctrl</code> and so on.</p>
+
+<h2>Three keyframe pitfalls</h2>
+
+<p>The program below builds a small two-hinge arm from a Python string (the <code>{keys}</code> placeholder is filled in
+with <code>str.format</code>) with three different keyframes:</p>
+
+<pre data-file="examples/ch03/keyframe_pitfalls.py"><code class="language-python">import mujoco
+
+ARM = """
+&lt;mujoco&gt;
+  &lt;worldbody&gt;
+    &lt;body name="upper" pos="0 0 1"&gt;
+      &lt;joint name="shoulder" axis="0 1 0" range="-90 90"/&gt;
+      &lt;geom type="capsule" fromto="0 0 0 0 0 -0.5" size="0.03"/&gt;
+      &lt;body name="lower" pos="0 0 -0.5"&gt;
+        &lt;joint name="elbow" axis="0 1 0"/&gt;
+        &lt;geom type="capsule" fromto="0 0 0 0 0 -0.5" size="0.03"/&gt;
+      &lt;/body&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+  &lt;keyframe&gt;
+    {keys}
+  &lt;/keyframe&gt;
+&lt;/mujoco&gt;
+"""
+
+# Pitfall 1: degrees. The joint range is converted to radians, the keyframe is NOT.
+model = mujoco.MjModel.from_xml_string(ARM.format(keys='&lt;key name="up" qpos="90 0"/&gt;'))
+print("shoulder range (converted):", model.joint("shoulder").range.round(4))
+print("key 'up' qpos (as written):", model.key("up").qpos)
+
+# Pitfall 2: too few numbers -&gt; the rest is silently taken from qpos0
+model = mujoco.MjModel.from_xml_string(ARM.format(keys='&lt;key name="short" qpos="1.0"/&gt;'))
+print("key 'short' qpos:", model.key("short").qpos)
+
+# Pitfall 3: too many numbers -&gt; compile error
+try:
+    mujoco.MjModel.from_xml_string(ARM.format(keys='&lt;key name="long" qpos="1.0 0.5 0.2"/&gt;'))
+except ValueError as err:
+    print("ValueError:", err)</code></pre>
+<pre class="output">shoulder range (converted): [-1.5708  1.5708]
+key 'up' qpos (as written): [90.  0.]
+key 'short' qpos: [1. 0.]
+ValueError: Error: keyframe 'long': invalid qpos size, expected 2, got 3
+Element name 'long', id 0</pre>
+
+<ol>
+<li><strong>Degrees.</strong> The joint range written as <code>-90 90</code> was converted to ±1.5708 rad, but the keyframe
+<code>90</code> stayed 90 — radians.</li>
+<li><strong>Too few numbers.</strong> A <code>qpos</code> with fewer than <code>nq</code> numbers compiles without any
+warning; the missing values are taken from <code>qpos0</code>. Handy sometimes, but if you add a joint to a model, old
+keyframes may keep compiling while no longer meaning what you intended.</li>
+<li><strong>Too many numbers</strong> is an error when the model is compiled, with a clear message. (<code>try</code> /
+<code>except ValueError as err</code> catches the error so the program can print it instead of stopping.) This is the
+error you'll see when you remove a joint from a model that has keyframes.</li>
+</ol>
+
+<h2>Saving the current state as a keyframe</h2>
+
+<p>Often you reach an interesting state by simulating, and want to keep it. There are several ways; this program shows
+three:</p>
+
+<pre data-file="examples/ch03/save_keyframe.py"><code class="language-python">from pathlib import Path
+
+import mujoco
+import numpy as np
+
+HERE = Path(__file__).parent
+XML_PATH = HERE / "double_pendulum.xml"
+
+model = mujoco.MjModel.from_xml_path(str(XML_PATH))
+data = mujoco.MjData(model)
+
+# Get into an interesting state: start bent, let it swing for 0.7 s
+mujoco.mj_resetDataKeyframe(model, data, model.key("bent").id)
+mujoco.mj_step(model, data, 700)
+print("state to save: time", round(data.time, 3), "qpos", data.qpos.round(4), "qvel", data.qvel.round(4))
+
+# Option 1: overwrite an existing keyframe slot in the in-memory model (the file is untouched)
+slot = model.key("hanging").id
+mujoco.mj_setKeyframe(model, data, slot)
+print("model.key('hanging').qpos is now", model.key("hanging").qpos.round(4))
+
+# Option 2: print a &lt;key&gt; line to paste into the XML yourself
+def fmt(values):
+    return " ".join(f"{x:.6g}" for x in values)
+
+
+print(f'&lt;key name="snapshot" time="{data.time:.6g}" qpos="{fmt(data.qpos)}" qvel="{fmt(data.qvel)}"/&gt;')
+
+# Option 3: add a keyframe with MjSpec (chapter 7) and write a new XML file
+spec = mujoco.MjSpec.from_file(str(XML_PATH))
+spec.add_key(name="snapshot", time=data.time, qpos=data.qpos.tolist(), qvel=data.qvel.tolist())
+new_model = spec.compile()
+out = HERE / "double_pendulum_snapshot.xml"
+out.write_text(spec.to_xml())
+print("saved", out.name, "with keys:", [new_model.key(k).name for k in range(new_model.nkey)])
+
+# Check: resetting to the saved key reproduces the state
+check = mujoco.MjData(new_model)
+mujoco.mj_resetDataKeyframe(new_model, check, new_model.key("snapshot").id)
+print("restored qpos equal:", np.allclose(check.qpos, data.qpos), " time:", round(check.time, 3))</code></pre>
+<pre class="output">state to save: time 0.7 qpos [-0.5482 -1.1471] qvel [ 0.4814 -9.7021]
+model.key('hanging').qpos is now [-0.5482 -1.1471]
+&lt;key name="snapshot" time="0.7" qpos="-0.548194 -1.14711" qvel="0.481399 -9.7021"/&gt;
+saved double_pendulum_snapshot.xml with keys: ['hanging', 'horizontal', 'bent', 'spinning', 'pushed', 'snapshot']
+restored qpos equal: True  time: 0.7</pre>
+
+<ol>
+<li><strong><code>mj_setKeyframe(model, data, k)</code></strong> copies the current state into existing keyframe slot
+<code>k</code> of the <em>in-memory</em> model. It overwrote <code>hanging</code> here. It's the opposite of
+<code>mj_resetDataKeyframe</code>, and great for "remember this state, come back to it later" within one program — but
+it can't add a new slot, and it doesn't touch the XML file.</li>
+<li><strong>Print a <code>&lt;key&gt;</code> element</strong> and paste it into your XML. Low-tech and effective. The
+<code>:.6g</code> format keeps 6 significant digits; use more if you need the state reproduced exactly.</li>
+<li><strong>MjSpec</strong>, MuJoCo's editable model description, can add a keyframe (<code>spec.add_key</code>),
+compile a new model and write a new XML file with <code>spec.to_xml()</code>. Chapter
+<a href="07-01-why-mjspec.html">7</a> covers <code>MjSpec</code> properly; here it's a three-line recipe. The program
+checks that resetting the new model to <code>snapshot</code> reproduces the state.</li>
+</ol>
+
+<p>The file written by option 3, <code>double_pendulum_snapshot.xml</code>, ends with:</p>
+
+<pre class="output">  &lt;keyframe&gt;
+    &lt;key name="hanging"/&gt;
+    &lt;key name="horizontal" qpos="1.5708 0"/&gt;
+    &lt;key name="bent" qpos="1.5708 -1.5708"/&gt;
+    &lt;key name="spinning" qvel="6 0"/&gt;
+    &lt;key name="pushed" ctrl="3"/&gt;
+    &lt;key name="snapshot" time="0.7" qpos="-0.548194 -1.14711" qvel="0.481399 -9.7021"/&gt;
+  &lt;/keyframe&gt;</pre>
+
+<p>It contains the original keys plus <code>snapshot</code>. (The writer leaves out values equal to the defaults, so
+<code>hanging</code> became an empty key — it was all zeros. The overwrite from option 1 isn't in this file: it only
+existed in the in-memory <code>model</code>, while the spec was read fresh from the XML file.)</p>
+
+<div class="callout tip"><div class="callout-title">Tip</div>
+<p>The interactive viewer (lesson <a href="04-01-interactive-viewer.html">4.1</a>) can do this too. In its
+<em>Simulation</em> panel, <strong>Copy state</strong> puts a <code>&lt;key&gt;</code> element describing the current state
+on the clipboard, ready to paste into your XML, and the <strong>Key</strong> slider with <strong>Load key</strong> /
+<strong>Save key</strong> loads a keyframe or overwrites it in the viewer's in-memory model. A nice workflow: drag the
+robot into a pose with the mouse, pause, Copy state, paste.</p></div>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>Menagerie's Skydio X2 ships with a <code>hover</code> keyframe that sets both the pose and the motor commands:</p>
+<pre data-file="examples/ch03/drone_hover_keyframe.py"><code class="language-python">from pathlib import Path
+
+import mujoco
+
+MENAGERIE = Path(__file__).resolve().parents[2] / "third_party" / "mujoco_menagerie"
+model = mujoco.MjModel.from_xml_path(str(MENAGERIE / "skydio_x2" / "scene.xml"))
+data = mujoco.MjData(model)
+
+hover = model.key("hover")
+print("hover qpos:", hover.qpos)             # free joint: x y z, qw qx qy qz
+print("hover ctrl:", hover.ctrl)             # thrust of the four rotors
+
+mujoco.mj_resetDataKeyframe(model, data, hover.id)
+for t in (0.5, 1.0, 2.0):
+    while data.time &lt; t:
+        mujoco.mj_step(model, data)
+    print(f"t={data.time:.1f} s  position = {data.qpos[:3].round(4)}")</code></pre>
+<pre class="output">hover qpos: [0.  0.  0.3 1.  0.  0.  0. ]
+hover ctrl: [3.2495625 3.2495625 3.2495625 3.2495625]
+t=0.5 s  position = [0.  0.  0.3]
+t=1.0 s  position = [0.  0.  0.3]
+t=2.0 s  position = [0.  0.  0.3]</pre>
+<p>The <code>qpos</code> is the free joint: position (0, 0, 0.3) and the identity quaternion (level). The
+<code>ctrl</code> gives each of the four rotors 3.2496 N of thrust: together 13.0 N, which balances the drone's weight
+(1.325 kg × 9.81 m/s²). Started from this keyframe, the drone hangs perfectly still at 30 cm. Nothing is correcting it —
+it's an open-loop balance, and the slightest disturbance would make it drift. Chapter 11 adds the controller that keeps
+it there for real.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>A model has a free joint followed by two hinges. Write a
+keyframe named <code>ready</code> that puts the body 0.5 m above the origin, level, with both hinges at 45°.</p>
+<details class="solution"><summary>Show Solution</summary><p>nq = 7 + 1 + 1 = 9, and the hinge angles must be in radians
+(45° = 0.7854):</p>
+<pre data-label="snippet"><code class="language-xml">&lt;key name="ready" qpos="0 0 0.5  1 0 0 0  0.7854 0.7854"/&gt;</code></pre></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>What is the difference between
+<code>mj_resetDataKeyframe(model, data, k)</code> and <code>mj_setKeyframe(model, data, k)</code>?</p>
+<details class="solution"><summary>Show Solution</summary><p>They copy in opposite directions.
+<code>mj_resetDataKeyframe</code> copies keyframe <code>k</code> (model) into the state (data), after resetting the data.
+<code>mj_setKeyframe</code> copies the current state (data) into keyframe <code>k</code> of the in-memory model. Neither
+changes the XML file on disk.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>After <code>mj_resetDataKeyframe(model, data,
+model.key("horizontal").id)</code> a student prints <code>data.site("tip").xpos</code> and gets <code>[0. 0. 0.]</code>.
+Why, and what's the fix?</p>
+<details class="solution"><summary>Show Solution</summary><p>Resetting clears all computed quantities, and loading the
+keyframe only sets the state. Nothing has computed positions yet. Call <code>mujoco.mj_forward(model, data)</code> after
+loading the keyframe.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

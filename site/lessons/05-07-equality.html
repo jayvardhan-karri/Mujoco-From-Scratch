@@ -1,0 +1,358 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="5.7">
+<article class="lesson">
+
+<p>A MuJoCo model is a <em>tree</em> of bodies (<a href="02-04-bodies-tree.html">lesson 2.4</a>): every body has
+exactly one parent. That covers most robots, but not all mechanisms. A four-bar linkage forms a closed loop. A gripper
+that picks up a box creates a connection that didn't exist a moment ago. Two gears force their joints to turn
+together. For all of these MuJoCo has <strong>equality constraints</strong>: extra conditions, declared in an
+<code>&lt;equality&gt;</code> section, that the solver enforces on top of the tree.</p>
+
+<h2>The equality constraint types</h2>
+
+<table>
+<tr><th>Element</th><th>What it enforces</th><th>Typical use</th></tr>
+<tr><td><code>connect</code></td><td>a point on body1 coincides with a point on body2 (rotation is free — a ball
+joint)</td><td>closing kinematic loops</td></tr>
+<tr><td><code>weld</code></td><td>body1 and body2 keep a fixed relative position <em>and</em> orientation</td>
+<td>grasping, attaching, fixing a body temporarily</td></tr>
+<tr><td><code>joint</code></td><td>joint1 = polynomial of joint2</td><td>gears, mimic joints (e.g. two gripper
+fingers)</td></tr>
+<tr><td><code>tendon</code></td><td>tendon1 length = polynomial of tendon2 length</td><td>coupled cable
+mechanisms</td></tr>
+<tr><td><code>flex</code>, <code>flexstrain</code></td><td>edge lengths / strain of a deformable flex object</td>
+<td>inextensible cloth and soft bodies (advanced)</td></tr>
+</table>
+
+<p>(MuJoCo 4.0 removed the <code>flexvert</code> equality type; if an older model uses it, it no longer compiles.)
+All of them share the attributes <code>name</code>, <code>active</code>, <code>solref</code> and
+<code>solimp</code>, which we'll meet below.</p>
+
+<h2>Closing a loop: the four-bar linkage</h2>
+
+<p>A four-bar linkage is four rigid links joined in a loop by four hinges: the ground, an input <em>crank</em>, a
+<em>coupler</em> and an output <em>rocker</em>. It turns the crank's continuous rotation into the rocker's
+back-and-forth swing — windscreen wipers, bicycle suspensions and walking toys all use it. You cannot write it as a
+tree. The trick is to <em>cut</em> the loop at one hinge, build the remaining open chain as a tree (crank → coupler, and
+separately the rocker), and glue the cut back together with a <code>connect</code> constraint:</p>
+
+<pre data-file="examples/ch05/fourbar.xml"><code class="language-xml">&lt;mujoco model="four_bar"&gt;
+  &lt;option timestep="0.001" gravity="0 0 -9.81"/&gt;
+  &lt;visual&gt;&lt;global offwidth="640" offheight="480"/&gt;&lt;/visual&gt;
+  &lt;asset&gt;
+    &lt;texture type="skybox" builtin="gradient" rgb1="0.95 0.95 0.97" rgb2="0.7 0.75 0.85" width="64" height="64"/&gt;
+  &lt;/asset&gt;
+  &lt;default&gt;
+    &lt;joint type="hinge" axis="0 1 0" damping="0.01"/&gt;
+    &lt;geom type="capsule" size="0.01" mass="0.2" contype="0" conaffinity="0"/&gt;
+  &lt;/default&gt;
+  &lt;worldbody&gt;
+    &lt;light pos="0 -1 2" dir="0 0.5 -1"/&gt;
+    &lt;!-- ground link: two fixed pivots A and D, 0.3 m apart --&gt;
+    &lt;geom name="ground" fromto="0 0.03 0.5 0.3 0.03 0.5" rgba="0.4 0.4 0.4 1"/&gt;
+    &lt;body name="crank" pos="0 0 0.5"&gt;                         &lt;!-- pivot A --&gt;
+      &lt;joint name="crank_joint"/&gt;
+      &lt;geom fromto="0 0 0 0 0 0.1" rgba="0.9 0.3 0.3 1"/&gt;       &lt;!-- A to B, 0.1 m --&gt;
+      &lt;body name="coupler" pos="0 0 0.1"&gt;                     &lt;!-- pivot B --&gt;
+        &lt;joint name="coupler_joint"/&gt;
+        &lt;geom fromto="0 0 0 0.3 0 0.1" rgba="0.3 0.6 0.9 1"/&gt;   &lt;!-- B to C, 0.316 m --&gt;
+        &lt;site name="coupler_end" pos="0.3 0 0.1" size="0.015"/&gt;
+      &lt;/body&gt;
+    &lt;/body&gt;
+    &lt;body name="rocker" pos="0.3 0 0.5"&gt;                      &lt;!-- pivot D --&gt;
+      &lt;joint name="rocker_joint"/&gt;
+      &lt;geom fromto="0 0 0 0 0 0.2" rgba="0.3 0.8 0.4 1"/&gt;       &lt;!-- D to C, 0.2 m --&gt;
+      &lt;site name="rocker_end" pos="0 0 0.2" size="0.015"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+  &lt;equality&gt;
+    &lt;!-- close the loop: point C of the coupler stays glued to the tip of the rocker --&gt;
+    &lt;connect name="close_loop" body1="coupler" body2="rocker" anchor="0.3 0 0.1"/&gt;
+  &lt;/equality&gt;
+  &lt;actuator&gt;
+    &lt;velocity name="crank_motor" joint="crank_joint" kv="0.5"/&gt;
+  &lt;/actuator&gt;
+&lt;/mujoco&gt;</code></pre>
+
+<p>The <code>connect</code> constraint says: the point <code>anchor="0.3 0 0.1"</code>, given in body1's
+(<code>coupler</code>'s) local frame, must stay at the same place as the matching point on body2
+(<code>rocker</code>). MuJoCo computes that matching point from the initial configuration, so the model must be
+assembled correctly at <code>qpos = 0</code> — here, point C of the coupler sits exactly on the rocker's tip. Hinges
+around y make it a planar mechanism, and the geoms don't collide (<code>contype="0"</code>) so links can pass each
+other.</p>
+
+<pre data-file="examples/ch05/fourbar.py"><code class="language-python">"""A four-bar linkage: a kinematic loop closed with a connect constraint."""
+from pathlib import Path
+
+import mujoco
+import numpy as np
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "fourbar.xml"))
+data = mujoco.MjData(model)
+print("nq =", model.nq, " neq =", model.neq, " (3 joints, but only 1 degree of freedom)")
+
+data.ctrl[0] = 2 * np.pi * 0.5                 # crank speed target: half a turn per second
+worst_gap, rocker = 0.0, []
+while data.time &lt; 4.0:
+    mujoco.mj_step(model, data)
+    gap = np.linalg.norm(data.site("coupler_end").xpos - data.site("rocker_end").xpos)
+    worst_gap = max(worst_gap, gap)
+    rocker.append(data.joint("rocker_joint").qpos[0])
+
+print(f"crank turned {np.degrees(data.joint('crank_joint').qpos[0]):.0f} deg")
+print(f"rocker swings between {np.degrees(min(rocker)):.1f} and {np.degrees(max(rocker)):.1f} deg")
+print(f"largest gap at the closed joint: {worst_gap * 1000:.3f} mm")
+
+data.eq_active[0] = 0                           # switch the constraint OFF at runtime...
+for _ in range(500):
+    mujoco.mj_step(model, data)
+gap = np.linalg.norm(data.site("coupler_end").xpos - data.site("rocker_end").xpos)
+print(f"0.5 s after disabling it, the gap is {gap * 1000:.0f} mm")</code></pre>
+<pre class="output">nq = 3  neq = 1  (3 joints, but only 1 degree of freedom)
+crank turned 683 deg
+rocker swings between -44.0 and 21.2 deg
+largest gap at the closed joint: 0.325 mm
+0.5 s after disabling it, the gap is 459 mm</pre>
+
+<figure><img src="../img/ch05/fourbar.png" alt="Three snapshots of the four-bar linkage: grey ground link, red crank, blue coupler and green rocker, in different positions as the crank rotates." width="640">
+<figcaption>The crank (red) turns all the way around; the rocker (green) only swings back and forth.</figcaption></figure>
+
+<p>There are three hinge joints (<code>nq = 3</code>), but the loop removes two degrees of freedom: once you know the
+crank angle, the positions of the other two links are determined. The crank turned almost two full revolutions while
+the rocker swung between −44° and +21°, and the two ends of the cut stayed within a third of a millimetre of each
+other. That small gap is the <em>softness</em> of the constraint (more below). Finally, the program sets
+<code>data.eq_active[0] = 0</code>: the constraint switches off, and within half a second the coupler and rocker fall
+apart by 46 cm.</p>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div>
+<p>Equality constraints are switched on and off at runtime through <code>data.eq_active</code> (one entry per
+constraint, 1 = on). Its initial value comes from the XML attribute <code>active</code>, stored in
+<code>model.eq_active0</code>; <code>mj_resetData</code> restores it. This simple switch is how you attach and
+detach things in simulation.</p></div>
+
+<h2>A magnet gripper: switching a weld on and off</h2>
+
+<p>Real grasping with fingers and friction is hard (it's lesson <a href="10-06-grippers.html">10.6</a>). For many
+experiments you just want "pick the object up when I say so" — a magnet. A <code>weld</code> constraint that is
+<code>active="false"</code> in the XML and switched on at the right moment does exactly that.</p>
+
+<p>To move the magnet we use a <strong>mocap body</strong>: a body with <code>mocap="true"</code>, no joints and no
+dynamics. It goes wherever you put it by writing <code>data.mocap_pos</code> (and <code>data.mocap_quat</code>), and
+anything welded or touching it is dragged along by the physics. Mocap bodies are the standard way to have a "hand of
+God" in a simulation.</p>
+
+<pre data-file="examples/ch05/magnet.xml"><code class="language-xml">&lt;mujoco model="magnet_gripper"&gt;
+  &lt;option timestep="0.002"/&gt;
+  &lt;visual&gt;&lt;global offwidth="640" offheight="480"/&gt;&lt;/visual&gt;
+  &lt;asset&gt;
+    &lt;texture type="skybox" builtin="gradient" rgb1="0.95 0.95 0.97" rgb2="0.7 0.75 0.85" width="64" height="64"/&gt;
+    &lt;texture name="grid" type="2d" builtin="checker" rgb1="0.85 0.85 0.85" rgb2="0.75 0.75 0.75" width="256" height="256"/&gt;
+    &lt;material name="grid" texture="grid" texrepeat="8 8"/&gt;
+  &lt;/asset&gt;
+  &lt;worldbody&gt;
+    &lt;light pos="0 -1 2" dir="0 0.5 -1"/&gt;
+    &lt;geom name="floor" type="plane" size="1 1 0.1" material="grid"/&gt;
+    &lt;!-- a mocap body: no joints, no physics; we move it by writing data.mocap_pos --&gt;
+    &lt;body name="magnet" mocap="true" pos="0 0 0.3"&gt;
+      &lt;geom type="cylinder" size="0.04 0.01" rgba="0.8 0.2 0.2 1" contype="0" conaffinity="0"/&gt;
+      &lt;geom type="cylinder" fromto="0 0 0.01 0 0 0.5" size="0.006" rgba="0.4 0.4 0.4 1"
+            contype="0" conaffinity="0"/&gt;
+    &lt;/body&gt;
+    &lt;body name="box" pos="0 0 0.03"&gt;
+      &lt;freejoint/&gt;
+      &lt;geom type="box" size="0.03 0.03 0.03" mass="0.2" rgba="0.2 0.5 0.9 1"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+  &lt;equality&gt;
+    &lt;!-- starts OFF; switched on when the magnet touches the box --&gt;
+    &lt;weld name="grab" body1="magnet" body2="box" active="false"/&gt;
+  &lt;/equality&gt;
+&lt;/mujoco&gt;</code></pre>
+
+<pre data-file="examples/ch05/magnet_weld.py"><code class="language-python">"""A 'magnet' gripper: switch a weld constraint on and off at runtime."""
+from pathlib import Path
+
+import mujoco
+import numpy as np
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "magnet.xml"))
+data = mujoco.MjData(model)
+grab = model.eq("grab").id
+
+
+def magnet_target(t):
+    """Where the magnet should be at time t: down, up, sideways."""
+    if t &lt; 1.0:
+        return np.array([0.0, 0.0, 0.3 - 0.23 * t])          # lower to z = 0.07
+    if t &lt; 2.0:
+        return np.array([0.3 * (t - 1.0), 0.0, 0.07 + 0.23 * (t - 1.0)])
+    return np.array([0.3, 0.0, 0.3])
+
+
+def switch_on_weld():
+    """Weld the box to the magnet in its CURRENT relative pose."""
+    p_mag, q_mag = data.body("magnet").xpos, data.body("magnet").xquat
+    p_box, q_box = data.body("box").xpos, data.body("box").xquat
+    q_mag_inv = np.zeros(4)
+    mujoco.mju_negQuat(q_mag_inv, q_mag)
+    rel_pos, rel_quat = np.zeros(3), np.zeros(4)
+    mujoco.mju_rotVecQuat(rel_pos, p_box - p_mag, q_mag_inv)  # box position in magnet frame
+    mujoco.mju_mulQuat(rel_quat, q_mag_inv, q_box)            # box orientation in magnet frame
+    model.eq_data[grab, 3:6] = rel_pos                         # relpose: position part
+    model.eq_data[grab, 6:10] = rel_quat                       # relpose: quaternion part
+    data.eq_active[grab] = 1
+
+
+state = "approach"
+while data.time &lt; 3.5:
+    data.mocap_pos[0] = magnet_target(data.time)
+    if state == "approach" and data.time &gt;= 1.0:
+        switch_on_weld()
+        state = "carry"
+        print(f"t={data.time:.2f} s  magnet ON,  box at {np.round(data.body('box').xpos, 3)}")
+    if state == "carry" and data.time &gt;= 2.5:
+        data.eq_active[grab] = 0
+        state = "released"
+        print(f"t={data.time:.2f} s  magnet OFF, box at {np.round(data.body('box').xpos, 3)}")
+    mujoco.mj_step(model, data)
+
+print(f"t={data.time:.2f} s  box rests at {np.round(data.body('box').xpos, 3)}")</code></pre>
+<pre class="output">t=1.00 s  magnet ON,  box at [0.   0.   0.03]
+t=2.50 s  magnet OFF, box at [0.3   0.    0.259]
+t=3.50 s  box rests at [0.3  0.   0.03]</pre>
+
+<figure><img src="../img/ch05/magnet_weld.png" alt="Three frames: the red magnet descending over a blue box on the floor; the box hanging under the magnet in the air; the box back on the floor after release." width="640">
+<figcaption>Approach (t = 0.5 s), carry (t = 2.0 s) and after the release (t = 3.5 s).</figcaption></figure>
+
+<p>The interesting part is <code>switch_on_weld()</code>. A weld keeps body2 at a fixed pose <em>relative to</em>
+body1, and that relative pose is stored in the constraint's data, <code>model.eq_data</code>: for a weld,
+<code>eq_data[3:6]</code> is the relative position and <code>eq_data[6:10]</code> the relative quaternion (the
+XML attribute <code>relpose</code>). By default it is the relative pose at <code>qpos = 0</code>, which is <em>not</em>
+what we want: when the magnet switches on, the box should stay exactly where it is. So the function computes the box's
+current pose in the magnet's frame — the inverse of the magnet's rotation applied to the position difference, and
+q<sub>magnet</sub><sup>−1</sup>·q<sub>box</sub> for the orientation, using the quaternion helpers from
+<a href="01-06-rotations.html">lesson 1.6</a> — writes it into <code>eq_data</code>, and then activates the
+constraint.</p>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p>If you skip the relative-pose update and just set <code>eq_active</code>, the weld tries to restore the
+relative pose from the initial configuration — the box 0.27 m <em>below</em> the magnet. With the magnet at
+z = 0.07 that is under the floor, so the weld jams the box into the floor (we tried it: the box ends at
+z = −0.016, pressed through the floor's surface, fighting the contact). Whenever a weld is activated at runtime, set its relative pose first. (A weld defined with
+<code>site1</code>/<code>site2</code> instead of bodies welds the two sites together, which is another convenient way
+to control the grasp pose.)</p></div>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>The same toggle gives you a <strong>payload drop</strong>: weld a package to the drone at the start, switch the weld
+off over the target. And a weld between the drone and the world (omit <code>body2</code>, which then defaults to the
+world) that you switch on and off is a virtual <strong>test stand</strong>: hold the drone still while its controller
+initialises and calibrates the gyro (<a href="05-05-noise-imu.html">lesson 5.5</a>), then release it.</p></div>
+
+<h2>Coupling joints: gears and mimic joints</h2>
+
+<p>A <code>joint</code> equality constrains joint1 to a polynomial of joint2, with up to five coefficients in
+<code>polycoef</code>:</p>
+
+<p style="text-align:center"><strong>y − y<sub>0</sub> = a<sub>0</sub> + a<sub>1</sub>(x − x<sub>0</sub>) +
+a<sub>2</sub>(x − x<sub>0</sub>)² + a<sub>3</sub>(x − x<sub>0</sub>)³ + a<sub>4</sub>(x − x<sub>0</sub>)⁴</strong></p>
+
+<p>where y is joint1, x is joint2 and the subscript 0 means "value at <code>qpos0</code>". With
+<code>polycoef="0 -2 0 0 0"</code> you get a gear pair with ratio −2:</p>
+
+<pre data-file="examples/ch05/joint_coupling.py"><code class="language-python">"""A joint equality as a gear pair: small = -2 * big."""
+import mujoco
+import numpy as np
+
+XML = """
+&lt;mujoco&gt;
+  &lt;option gravity="0 0 0"/&gt;
+  &lt;worldbody&gt;
+    &lt;body name="big_gear" pos="0 0 0"&gt;
+      &lt;joint name="big" type="hinge" axis="0 0 1"/&gt;
+      &lt;geom type="cylinder" size="0.10 0.01" mass="1"/&gt;
+    &lt;/body&gt;
+    &lt;body name="small_gear" pos="0.15 0 0"&gt;
+      &lt;joint name="small" type="hinge" axis="0 0 1"/&gt;
+      &lt;geom type="cylinder" size="0.05 0.01" mass="0.25"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+  &lt;equality&gt;
+    &lt;!-- joint1 = polynomial(joint2):  small - small0 = 0 + (-2) * (big - big0) --&gt;
+    &lt;joint joint1="small" joint2="big" polycoef="0 -2 0 0 0"/&gt;
+  &lt;/equality&gt;
+  &lt;actuator&gt;
+    &lt;motor name="drive" joint="big"/&gt;
+  &lt;/actuator&gt;
+&lt;/mujoco&gt;
+"""
+model = mujoco.MjModel.from_xml_string(XML)
+data = mujoco.MjData(model)
+
+data.ctrl[0] = 0.005                   # a small torque on the big gear only
+for second in range(1, 4):
+    while data.time &lt; second:
+        mujoco.mj_step(model, data)
+    big, small = data.joint("big").qpos[0], data.joint("small").qpos[0]
+    print(f"t={data.time:.1f} s  big {np.degrees(big):7.1f} deg   small {np.degrees(small):7.1f} deg"
+          f"   ratio {small / big:.3f}")</code></pre>
+<pre class="output">t=1.0 s  big    23.0 deg   small   -45.9 deg   ratio -2.000
+t=2.0 s  big    91.8 deg   small  -183.5 deg   ratio -2.000
+t=3.0 s  big   206.7 deg   small  -413.4 deg   ratio -2.000</pre>
+
+<p>Only the big gear is driven, yet the small one turns exactly twice as far, in the opposite direction. Grippers use this to make fingers mirror each other: Menagerie's Robotiq 2F-85
+(<code>robotiq_2f85/2f85.xml</code>) closes its finger linkages with two <code>connect</code> constraints and couples
+the left and right driver joints with <code>&lt;joint ... polycoef="0 1 0 0 0"&gt;</code> — all with a stiffer
+<code>solref="0.005 1"</code>. The <code>tendon</code> equality does the same for two tendon lengths.</p>
+
+<h2>Soft constraints: solref and solimp</h2>
+
+<p>Like joint limits and contacts, equality constraints are <em>soft</em>: the solver pulls the violation back to
+zero quickly but not instantly, and a large force can stretch them a little. You saw that as the 0.3 mm gap in the
+four-bar and the 1 mm sag of the carried box (it hung at 0.259 instead of 0.260). Each constraint's softness is set by
+its <code>solref</code> (roughly: a time constant and a damping ratio for how fast the violation is corrected) and
+<code>solimp</code> attributes. The defaults are sensible; if you need a stiffer weld, a smaller time constant such as
+<code>solref="0.005 1"</code> helps, but it should stay at least about twice the timestep. These two parameters are
+the same ones that control contacts, and <a href="06-04-solref-solimp.html">lesson 6.4</a> explains them
+properly.</p>
+
+<div class="callout tip"><div class="callout-title">Tip</div>
+<p>Equality constraints can all be disabled at once with <code>&lt;option&gt;&lt;flag equality="disable"/&gt;&lt;/option&gt;</code>
+— handy when you suspect a constraint is causing strange forces.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>Which equality type would you use for: (a) a door
+that is welded shut until a key is turned, (b) a parallelogram linkage in a robot arm, (c) a robot hand where the
+second knuckle always bends 0.8 times as much as the first?</p>
+<details class="solution"><summary>Show Solution</summary><p>(a) <code>weld</code> between door and frame, deactivated
+via <code>data.eq_active</code> when the key turns. (b) <code>connect</code> to close the loop. (c) A
+<code>joint</code> equality with joint1 = second knuckle, joint2 = first knuckle and
+<code>polycoef="0 0.8 0 0 0"</code>.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>A four-bar model behaves wildly as soon as the
+simulation starts: the links snap into a different shape. What is the most likely cause?</p>
+<details class="solution"><summary>Show Solution</summary><p>The loop is not assembled at <code>qpos0</code>: the two
+points that the <code>connect</code> constraint ties together are not at the same place in the initial configuration,
+so the solver drags them together on the first steps. Fix the geometry (or the initial joint angles) so the anchor
+points coincide.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>After grabbing the box with the magnet, you call
+<code>mujoco.mj_resetData(model, data)</code>. Is the weld still active?</p>
+<details class="solution"><summary>Show Solution</summary><p>No. <code>mj_resetData</code> resets
+<code>data.eq_active</code> to <code>model.eq_active0</code>, which is 0 because the XML says
+<code>active="false"</code>. (The relative pose you wrote into <code>model.eq_data</code> stays, since that lives in
+the model.)</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

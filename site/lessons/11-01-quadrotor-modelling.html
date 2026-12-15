@@ -1,0 +1,387 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="11.1">
+<article class="lesson">
+
+<p>Welcome to the chapter this whole course has been building towards. Over the next nine lessons you will build a
+quadrotor from nothing, make it hover, give it attitude and position control, fly the two drones that ship with MuJoCo
+Menagerie, put realistic sensors and wind on it, and finally fly it through an obstacle course. Everything you learned
+so far comes together here: MJCF (chapter 2), the simulation loop (chapter 3), rendering (chapter 4), actuators and
+sensors (chapter 5), contacts (chapter 6) and MjSpec (chapter 7).</p>
+
+<p>Before writing any XML, we need to answer a modelling question: <em>what exactly should the simulator simulate?</em>
+A real quadrotor has spinning propellers, electric motors, air flowing through the rotors, a flexing frame and a
+battery that sags. MuJoCo is a rigid-body simulator. This lesson explains the standard way to map a multirotor onto
+MuJoCo's building blocks, and why that mapping is a good one.</p>
+
+<h2>A quadrotor is a rigid body with four pushers</h2>
+
+<p>Strip a quadrotor down to its physics and you get a surprisingly simple picture:</p>
+<ul>
+<li>One <strong>rigid body</strong> (frame, battery, electronics, motors) that can move freely in 3D: three positions
+and three rotations. In MuJoCo that is a body with a <code>&lt;freejoint/&gt;</code> (lesson
+<a href="02-06-joints.html">2.6</a>), 6 degrees of freedom.</li>
+<li>Four <strong>rotors</strong>. Each one pushes the body along the rotor axis (the <em>thrust</em>) and, because
+spinning a propeller through air takes torque, twists the body the opposite way around that axis (the
+<em>reaction torque</em> or <em>drag torque</em>).</li>
+<li><strong>Gravity</strong> pulls everything down. Later (lesson <a href="11-08-wind-drag.html">11.8</a>) we add air
+drag and wind.</li>
+</ul>
+
+<p>That is the model used in nearly every quadrotor control paper and textbook, for example the tutorial by
+Mahony, Kumar and Corke, <a href="https://doi.org/10.1109/MRA.2012.2206474">"Multirotor Aerial Vehicles: Modeling,
+Estimation, and Control of Quadrotor"</a> (IEEE Robotics &amp; Automation Magazine, 2012), and Beard &amp; McLain's
+book <em>Small Unmanned Aircraft: Theory and Practice</em> (Princeton, 2012; code and slides at
+<a href="https://github.com/byu-magicc/mavsim_public">github.com/byu-magicc/mavsim_public</a>). Both are worth
+keeping open next to this chapter.</p>
+
+<h2>Why we don't simulate spinning propellers</h2>
+
+<p>Your first instinct might be to build a propeller as a body on a hinge joint, spin it with a motor, and let the
+simulator work out the thrust. That does not work, for three reasons:</p>
+<ol>
+<li><strong>MuJoCo has no propeller aerodynamics.</strong> A spinning geom does not push air. MuJoCo's fluid model
+(lesson <a href="11-08-wind-drag.html">11.8</a>) computes drag on bodies moving through air; it does not model a
+blade generating lift as it spins. A spinning propeller in MuJoCo would make zero thrust.</li>
+<li><strong>It would be very slow.</strong> Small propellers spin at roughly 100–300 revolutions per second. To resolve
+that rotation you would need timesteps of a few tenths of a millisecond, ten times smaller than we need for the
+body itself.</li>
+<li><strong>It would not be more accurate.</strong> The thing a controller cares about is the force and torque each
+rotor produces. Those are well described by a two-line formula (next section) whose coefficients you measure on a
+thrust stand.</li>
+</ol>
+
+<p>So we replace each rotor by <em>a force and a torque applied at the rotor's position</em>. Propeller geoms stay in
+the model purely as decoration: no mass, no collisions.</p>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div>
+<p>Good simulation is about choosing what <em>not</em> to simulate. For flight control, a quadrotor is "one rigid body
+plus four force/torque generators". Everything else (blade aerodynamics, motor electronics) is folded into a few
+measured coefficients.</p></div>
+
+<h2>The rotor model: thrust and torque both scale with ω²</h2>
+
+<p>For a fixed-pitch propeller spinning at angular speed ω (rad/s), both the thrust T and the aerodynamic torque Q are,
+to a very good approximation, proportional to ω²:</p>
+
+<pre data-label="rotor model"><code class="language-python">T = k_f * omega**2        # thrust [N]       k_f: thrust coefficient   [N s^2]
+Q = k_m * omega**2        # drag torque [Nm] k_m: torque coefficient   [N m s^2]
+# divide one by the other: the torque is a fixed fraction of the thrust
+Q = (k_m / k_f) * T = k * T          # k has units of metres; typically ~0.01-0.02 m</code></pre>
+
+<p>The last line is the important one for MuJoCo: <strong>the reaction torque is simply the thrust times a constant
+k</strong>. So one actuator per rotor can produce both, as long as we can tell MuJoCo "for every newton of thrust, also
+apply k newton-metres of torque". That is exactly what an actuator's <code>gear</code> does.</p>
+
+<h2>Thrust actuators on sites</h2>
+
+<p>In lesson <a href="05-01-actuators.html">5.1</a> you met actuators with a <em>site transmission</em>: instead of
+driving a joint, the actuator applies a force and torque at a site. The six numbers of <code>gear</code> say how much
+force (first three) and torque (last three) to apply, <em>in the site's own frame</em>, per unit of actuator force.
+For a rotor whose site z axis points along the rotor axis:</p>
+
+<pre data-label="snippet"><code class="language-xml">&lt;motor site="rotor1" gear="0 0 1  0 0 -0.016"/&gt;
+&lt;!--                        Fx Fy Fz Tx Ty Tz   (site frame) --&gt;</code></pre>
+
+<p>With <code>ctrl = 2</code> this pushes 2 N along the site's z axis and twists the body by
+−0.016 × 2 = −0.032 Nm about that axis. Let's check, with a single rotor on a box, 0.2 m in front of its centre:</p>
+
+<pre data-file="examples/ch11/thrust_site_demo.py"><code class="language-python">&quot;&quot;&quot;One rotor on a site: what force and torque does a site actuator create?&quot;&quot;&quot;
+import mujoco
+import numpy as np
+
+XML = &quot;&quot;&quot;
+&lt;mujoco&gt;
+  &lt;option gravity=&quot;0 0 0&quot;/&gt;
+  &lt;worldbody&gt;
+    &lt;body name=&quot;frame&quot; pos=&quot;0 0 1&quot;&gt;
+      &lt;freejoint/&gt;
+      &lt;geom type=&quot;box&quot; size=&quot;0.1 0.1 0.02&quot; mass=&quot;1&quot;/&gt;
+      &lt;site name=&quot;rotor&quot; pos=&quot;0.2 0 0&quot;/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+  &lt;actuator&gt;
+    &lt;motor name=&quot;thrust&quot; site=&quot;rotor&quot; gear=&quot;0 0 1 0 0 -0.016&quot;/&gt;
+  &lt;/actuator&gt;
+&lt;/mujoco&gt;
+&quot;&quot;&quot;
+model = mujoco.MjModel.from_xml_string(XML)
+data = mujoco.MjData(model)
+
+data.ctrl[0] = 2.0              # ask for 2 N of thrust
+mujoco.mj_forward(model, data)  # compute forces without stepping
+
+f = data.qfrc_actuator          # generalized force on the free joint
+print(&quot;force  (world frame):&quot;, f[:3])
+print(&quot;torque (body frame): &quot;, f[3:])
+
+# tilt the frame 30 degrees about x: the thrust tilts with it
+mujoco.mju_axisAngle2Quat(data.qpos[3:7], [1, 0, 0], np.radians(30))
+mujoco.mj_forward(model, data)
+print(&quot;tilted force (world):&quot;, data.qfrc_actuator[:3].round(3))</code></pre>
+<pre class="output">force  (world frame): [0. 0. 2.]
+torque (body frame):  [ 0.    -0.4   -0.032]
+tilted force (world): [ 0.    -1.     1.732]</pre>
+
+<p>Read the output line by line:</p>
+<ul>
+<li><code>data.qfrc_actuator</code> is the actuator force expressed on the joints. For a free joint, the first three
+entries are a force in the world frame and the last three a torque in the body frame (lesson
+<a href="03-03-generalized-coords.html">3.3</a>).</li>
+<li>The force is 2 N straight up, as requested.</li>
+<li>The torque has two parts. −0.4 Nm about y is the <em>lever-arm</em> effect: an upward push 0.2 m in front of the
+centre pitches the nose up (r × F = (0.2, 0, 0) × (0, 0, 2) = (0, −0.4, 0)). We did not ask for it; it simply
+follows from where the site is. −0.032 Nm about z is the reaction torque from the gear.</li>
+<li>When the body tilts, the thrust tilts with it. This is the single most important fact in quadrotor control:
+<strong>a quadrotor can only push along its own z axis, so to move sideways it has to tilt.</strong></li>
+</ul>
+
+<div class="callout note"><div class="callout-title">Note</div>
+<p><code>motor</code> is a shortcut for a <code>general</code> actuator with gain 1 and no bias. You can use either
+for rotors. We will use <code>general</code> because it also lets us add motor dynamics (below).</p></div>
+
+<h2>Spin directions and the X configuration</h2>
+
+<p>If all four propellers spun the same way, their reaction torques would add up and the drone would spin like a top.
+So quadrotors use two propellers spinning clockwise (CW) and two counter-clockwise (CCW), placed on the diagonals. In
+a hover the four reaction torques cancel. To <em>yaw</em> (turn), the controller speeds up one diagonal pair and slows
+the other: total thrust stays the same, but the torques no longer cancel.</p>
+
+<p>Which sign goes in the gear? A propeller spinning CCW (seen from above) needs the motor to push it CCW; by Newton's
+third law the motor pushes the body CW, i.e. about −z. So:</p>
+<ul>
+<li>CCW rotor → gear torque <code>-k</code></li>
+<li>CW rotor → gear torque <code>+k</code></li>
+</ul>
+
+<p>Most drones fly in the <em>X configuration</em>: the arms point diagonally, so the "front" is between two rotors.
+This is the layout we use for the whole chapter (body x forward, y left, z up):</p>
+
+<figure>
+<svg viewBox="0 0 440 400" width="440" role="img" aria-label="Top view of an X quadrotor with rotors numbered 1 front-right CCW, 2 front-left CW, 3 rear-left CCW, 4 rear-right CW" style="max-width:100%;height:auto;font-family:system-ui,sans-serif">
+  <defs>
+    <marker id="q11arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" style="fill:var(--text)"/>
+    </marker>
+    <marker id="q11spin" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" style="fill:var(--accent)"/>
+    </marker>
+  </defs>
+  <!-- arms -->
+  <line x1="220" y1="200" x2="320" y2="100" style="stroke:var(--text-soft);stroke-width:8;stroke-linecap:round"/>
+  <line x1="220" y1="200" x2="120" y2="100" style="stroke:var(--text-soft);stroke-width:8;stroke-linecap:round"/>
+  <line x1="220" y1="200" x2="120" y2="300" style="stroke:var(--text-soft);stroke-width:8;stroke-linecap:round"/>
+  <line x1="220" y1="200" x2="320" y2="300" style="stroke:var(--text-soft);stroke-width:8;stroke-linecap:round"/>
+  <!-- hub -->
+  <rect x="190" y="175" width="60" height="50" rx="6" style="fill:var(--bg-sunk);stroke:var(--text);stroke-width:2"/>
+  <!-- rotors -->
+  <g style="fill:var(--c-drone-bg);stroke:var(--c-drone-bd);stroke-width:2">
+    <circle cx="320" cy="100" r="52"/><circle cx="120" cy="100" r="52"/>
+    <circle cx="120" cy="300" r="52"/><circle cx="320" cy="300" r="52"/>
+  </g>
+  <!-- spin arrows: CCW for 1 and 3, CW for 2 and 4 -->
+  <g style="fill:none;stroke:var(--accent);stroke-width:2.5" marker-end="url(#q11spin)">
+    <path d="M 355 75 A 42 42 0 0 0 285 75" marker-end="url(#q11spin)"/>
+    <path d="M 85 75 A 42 42 0 0 1 155 75" marker-end="url(#q11spin)"/>
+    <path d="M 155 275 A 42 42 0 0 0 85 275" marker-end="url(#q11spin)"/>
+    <path d="M 285 275 A 42 42 0 0 1 355 275" marker-end="url(#q11spin)"/>
+  </g>
+  <g style="fill:var(--text);font-size:15px;font-weight:600" text-anchor="middle">
+    <text x="320" y="106">1</text><text x="120" y="106">2</text><text x="120" y="306">3</text><text x="320" y="306">4</text>
+  </g>
+  <g style="fill:var(--text-soft);font-size:12px" text-anchor="middle">
+    <text x="320" y="128">CCW, gear −k</text><text x="120" y="128">CW, gear +k</text>
+    <text x="120" y="328">CCW, gear −k</text><text x="320" y="328">CW, gear +k</text>
+  </g>
+  <!-- body axes -->
+  <line x1="220" y1="200" x2="220" y2="20" style="stroke:var(--text);stroke-width:2" marker-end="url(#q11arrow)"/>
+  <line x1="220" y1="200" x2="40" y2="200" style="stroke:var(--text);stroke-width:2" marker-end="url(#q11arrow)"/>
+  <g style="fill:var(--text);font-size:14px">
+    <text x="228" y="30">x (forward)</text>
+    <text x="30" y="192">y (left)</text>
+  </g>
+  <text x="220" y="385" text-anchor="middle" style="fill:var(--text-soft);font-size:12px">top view: z points out of the page (up); rotors at (±0.13, ±0.13) m</text>
+</svg>
+<figcaption>Our quadrotor seen from above. Rotors are numbered counter-clockwise starting front-right. Diagonal pairs
+spin the same way, so the reaction torques cancel in a hover.</figcaption>
+</figure>
+
+<div class="callout ros2"><div class="callout-title">Looking ahead to ROS 2</div>
+<p>PX4, the autopilot you will most likely meet in the ROS 2 world, uses the same spin directions for its "Quadrotor
+X" airframe but numbers the motors differently (1 front-right, 2 rear-left, 3 front-left, 4 rear-right). Motor
+numbering is pure convention; always check the airframe reference of the autopilot you use
+(<a href="https://docs.px4.io/main/en/airframes/airframe_reference.html">PX4 airframe reference</a>).</p></div>
+
+<h2>What does <code>ctrl</code> mean?</h2>
+
+<p>With a <code>motor</code> or plain <code>general</code> actuator, the force is <code>gain × ctrl</code> with gain 1,
+so <strong><code>ctrl</code> is the rotor thrust in newtons</strong>. That is the most convenient choice for a
+controller and the one Menagerie's Skydio X2 uses. Two common alternatives:</p>
+<ul>
+<li><strong>Normalised throttle</strong> 0…1: set <code>gainprm="6"</code> (for a 6 N motor) and
+<code>ctrlrange="0 1"</code>. Then ctrl = 0.5 means 3 N.</li>
+<li><strong>Motor speed ω</strong>: MuJoCo's actuator force is linear in ctrl (plus bias terms), so it cannot express
+k_f ω² directly. Do the conversion in Python instead: your controller decides the thrust T it wants, and if you need
+the motor speed (to send to a real ESC, or to log), compute <code>omega = np.sqrt(T / k_f)</code>.</li>
+</ul>
+<p>Always set <code>ctrlrange</code> (with <code>autolimits</code> on, as in lesson
+<a href="02-10-option-compiler.html">2.10</a>): real rotors cannot pull, so thrust is limited to 0…f_max. Those limits
+will matter a lot when we design the mixer in lesson <a href="11-04-attitude-mixer.html">11.4</a>.</p>
+
+<h2>Motor dynamics: a first-order lag</h2>
+
+<p>A real motor cannot change speed instantly; after a step command, its thrust rises roughly like
+1 − e<sup>−t/τ</sup> with a time constant τ of about 10–50 ms for small drones. That delay is what eventually limits how
+aggressive your controller can be, so we want it in the simulation.</p>
+
+<p>MuJoCo actuators can have their own internal state, called the <em>activation</em> <code>data.act</code>. With
+<code>dyntype="filter"</code> or <code>dyntype="filterexact"</code> and <code>dynprm="τ"</code>, the activation obeys</p>
+
+<pre data-label="actuator dynamics"><code class="language-python">d(act)/dt = (ctrl - act) / tau        # first-order low-pass filter
+force     = gain * act                # the force uses the filtered value</code></pre>
+
+<p>The two dyntypes differ only in how that equation is integrated over one timestep: <code>filter</code> uses a plain
+Euler step, <code>filterexact</code> uses the exact solution of the equation. Let's compare them at a normal timestep
+and at a deliberately too-large one:</p>
+
+<pre data-file="examples/ch11/motor_lag.py"><code class="language-python">&quot;&quot;&quot;Motor dynamics as a first-order lag: dyntype filter vs filterexact.&quot;&quot;&quot;
+import matplotlib.pyplot as plt
+import mujoco
+import numpy as np
+
+import plotstyle  # only sets colours/fonts for the figure
+
+XML = &quot;&quot;&quot;
+&lt;mujoco&gt;
+  &lt;option gravity=&quot;0 0 0&quot; timestep=&quot;{dt}&quot;/&gt;
+  &lt;worldbody&gt;
+    &lt;body&gt;
+      &lt;freejoint/&gt;
+      &lt;geom type=&quot;box&quot; size=&quot;0.1 0.1 0.02&quot; mass=&quot;1&quot;/&gt;
+      &lt;site name=&quot;rotor&quot;/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+  &lt;actuator&gt;
+    &lt;general name=&quot;filter&quot;      site=&quot;rotor&quot; gear=&quot;0 0 1 0 0 0&quot; dyntype=&quot;filter&quot;      dynprm=&quot;0.02&quot;/&gt;
+    &lt;general name=&quot;filterexact&quot; site=&quot;rotor&quot; gear=&quot;0 0 1 0 0 0&quot; dyntype=&quot;filterexact&quot; dynprm=&quot;0.02&quot;/&gt;
+  &lt;/actuator&gt;
+&lt;/mujoco&gt;
+&quot;&quot;&quot;
+tau = 0.02  # motor time constant [s]
+plotstyle.use()
+fig, axes = plt.subplots(1, 2, figsize=(9, 3.4), sharey=True)
+for ax, dt in zip(axes, [0.002, 0.03]):
+    model = mujoco.MjModel.from_xml_string(XML.format(dt=dt))
+    data = mujoco.MjData(model)
+    data.ctrl[:] = 3.0                 # step command: 3 N on both actuators
+    t, act = [0.0], [data.act.copy()]
+    while data.time &lt; 0.15:
+        mujoco.mj_step(model, data)
+        t.append(data.time)
+        act.append(data.act.copy())    # act = the motor&#x27;s current thrust
+    act = np.array(act)
+    tt = np.linspace(0, 0.15, 300)
+    ax.plot(tt, 3 * (1 - np.exp(-tt / tau)), &quot;--&quot;, color=plotstyle.REF, lw=1.2, label=&quot;exact solution&quot;)
+    ax.plot(t, act[:, 0], &quot;o-&quot;, ms=3, label=&quot;filter (Euler)&quot;)
+    ax.plot(t, act[:, 1], &quot;s-&quot;, ms=3, label=&quot;filterexact&quot;)
+    ax.set_title(f&quot;timestep = {dt*1000:.0f} ms, tau = 20 ms&quot;)
+    ax.set_xlabel(&quot;time [s]&quot;)
+    print(f&quot;dt={dt}: act after one step: filter={act[1,0]:.3f}  filterexact={act[1,1]:.3f}&quot;)
+axes[0].set_ylabel(&quot;rotor thrust (data.act) [N]&quot;)
+axes[0].legend()
+fig.savefig(plotstyle.IMG / &quot;motor_lag.png&quot;)</code></pre>
+<pre class="output">dt=0.002: act after one step: filter=0.300  filterexact=0.285
+dt=0.03: act after one step: filter=4.500  filterexact=2.331</pre>
+
+<figure><img src="../img/ch11/motor_lag.png" alt="Two plots of rotor thrust versus time after a 3 N step. Left, 2 ms timestep: filter and filterexact both follow the exact exponential. Right, 30 ms timestep: filter overshoots to 4.5 N and oscillates, filterexact stays on the exponential." width="640">
+<figcaption>Left: at a 2 ms timestep both versions match the exact exponential. Right: when the timestep is larger than
+the time constant, the Euler version (<code>filter</code>) overshoots to 4.5 N and oscillates; <code>filterexact</code>
+is still exact.</figcaption></figure>
+
+<p>After one step of 30 ms the Euler update gives act = 0 + (30/20)·(3 − 0) = 4.5 N, more than was commanded, while
+the exact update gives 3·(1 − e<sup>−1.5</sup>) = 2.331 N. With the 2 ms timestep we will actually use, the difference
+is tiny (0.300 vs 0.285 N after the first step), but <code>filterexact</code> costs nothing extra and can never go
+unstable.</p>
+
+<div class="callout best-practice"><div class="callout-title">Best practice</div>
+<p>Model rotor lag with <code>dyntype="filterexact" dynprm="τ"</code>. If you don't know τ, 20–30 ms is a sensible
+guess for a 0.5–2 kg drone; measure it on a thrust stand when you can.</p></div>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p>An actuator with dynamics adds an entry to <code>data.act</code>, and that entry is part of the simulation state.
+If you reset the drone to a hovering pose but leave <code>act</code> at zero, the motors start "switched off" and spin
+up over the first ~50 ms while the drone falls. Keyframes have an <code>act</code> attribute for exactly this reason;
+we will use it in the next lesson.</p></div>
+
+<div class="callout advanced"><div class="callout-title">For advanced readers</div>
+<p>By default the force in a given step uses the activation from <em>before</em> that step's update, which adds one
+timestep of delay. The actuator attribute <code>actearly="true"</code> makes MuJoCo use the already-updated activation
+instead. At a 2 ms timestep the extra delay is negligible next to a 20 ms motor lag, so we leave it off.</p></div>
+
+<h2>Propellers: visible, but massless and non-colliding</h2>
+
+<p>We still want propellers in pictures and videos, so we add a thin cylinder at each rotor with</p>
+<pre data-label="snippet"><code class="language-xml">&lt;geom type="cylinder" size="0.1 0.002" mass="0" contype="0" conaffinity="0" group="1"/&gt;</code></pre>
+<ul>
+<li><code>mass="0"</code>: real propellers weigh a few grams; we account for that mass in the motor geoms instead.</li>
+<li><code>contype="0" conaffinity="0"</code> (lesson <a href="06-02-collision-filtering.html">6.2</a>): a thin spinning disc
+should not produce contacts. The motors, arms and body still collide, so crashes are still detected.</li>
+<li><code>group="1"</code>: lets us hide the propellers in a particular camera view, which turns out to be useful for
+depth images in lesson <a href="11-07-drone-sensors.html">11.7</a>.</li>
+</ul>
+
+<h2>The complete mapping</h2>
+
+<div class="table-wrap"><table>
+<tr><th>Real drone</th><th>MuJoCo</th></tr>
+<tr><td>Frame, battery, electronics, motors</td><td>One body with a <code>freejoint</code>; mass/inertia from geoms</td></tr>
+<tr><td>Rotor thrust + reaction torque</td><td>One actuator per rotor, <code>site</code> transmission, <code>gear="0 0 1 0 0 ±k"</code></td></tr>
+<tr><td>Motor/ESC response time</td><td><code>dyntype="filterexact" dynprm="τ"</code></td></tr>
+<tr><td>Maximum thrust</td><td><code>ctrlrange="0 f_max"</code></td></tr>
+<tr><td>Propeller blades</td><td>Visual-only geoms (no mass, no contacts)</td></tr>
+<tr><td>IMU, GPS, rangefinder, cameras</td><td>Sensors and cameras attached to sites on the body (lessons 11.2 and 11.7)</td></tr>
+<tr><td>Air drag, wind</td><td><code>&lt;option density viscosity wind&gt;</code> + custom forces (lesson 11.8)</td></tr>
+</table></div>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>Some simulators (and the Crazyflie 2 model in Menagerie, lesson <a href="11-06-menagerie-drones.html">11.6</a>) go
+one step further and apply a single total thrust plus three body torques at the centre of mass, with no per-rotor
+actuators at all. That is easier to control but hides motor saturation. Per-rotor actuators, as above, keep the limits
+of each motor visible to your controller, which is what you want when you later move to real hardware.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>A rotor site sits at (−0.1, 0.1, 0) in the body frame
+(rear-left) and its actuator has <code>gear="0 0 1 0 0 0.02"</code>. With <code>ctrl = 3</code>, what torque does it
+apply to the body (body frame)?</p>
+<details class="solution"><summary>Show Solution</summary><p>Lever arm: r × F = (−0.1, 0.1, 0) × (0, 0, 3) =
+(0.1·3 − 0, 0 − (−0.1)·3, 0) = (0.3, 0.3, 0) Nm. Reaction torque from the gear: 0.02 × 3 = 0.06 Nm about z.
+Total: (0.3, 0.3, 0.06) Nm. A push on the rear-left lifts the left side (positive roll) and the rear (positive pitch,
+nose down), and since the gear torque is +k this is a CW rotor.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>Why does a quadrotor need two CW and two CCW
+propellers, and why are same-direction propellers placed on a diagonal?</p>
+<details class="solution"><summary>Show Solution</summary><p>Each propeller's reaction torque twists the body
+opposite to its spin. With two of each, the torques cancel in a hover. Putting same-direction propellers on a diagonal
+means that changing the speed of one diagonal pair changes only yaw torque (the pair's lever-arm torques cancel each
+other), so yaw can be controlled independently of roll and pitch.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>A friend models motor lag with
+<code>dyntype="filter" dynprm="0.005"</code> and a timestep of 0.01 s. What will happen and how do you fix it?</p>
+<details class="solution"><summary>Show Solution</summary><p>The Euler update multiplies the error by
+dt/τ = 2 each step, so act jumps to twice the command, then back, and so on: the filter oscillates without decaying
+(and diverges for dt/τ &gt; 2). Use <code>dyntype="filterexact"</code>, which is exact for any timestep, or reduce the
+timestep well below τ.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

@@ -1,0 +1,426 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="3.9">
+<article class="lesson">
+
+<p>The compiler does a lot of work between your XML and the <code>MjModel</code>: it applies default classes, converts
+degrees to radians, turns <code>fromto</code> into positions and orientations, computes masses and inertias from geoms, and
+fills in hundreds of values you never wrote. Sometimes you need to see the result — to debug a model that behaves
+strangely, to understand a robot someone else wrote, or to save a model you changed from Python. This lesson shows the
+tools for looking inside a model and data and for saving models back to files.</p>
+
+<h2>Printing everything: mj_printModel and mj_printData</h2>
+
+<p>Two functions write a complete, human-readable dump to a text file:</p>
+<ul>
+<li><code>mujoco.mj_printModel(model, filename)</code> — every size, option and per-object value in the model;</li>
+<li><code>mujoco.mj_printData(model, data, filename)</code> — every array in the data, for its current state.</li>
+</ul>
+
+<pre data-file="examples/ch03/print_model_data.py"><code class="language-python">from pathlib import Path
+
+import mujoco
+
+HERE = Path(__file__).parent
+OUT = HERE / "output"
+OUT.mkdir(exist_ok=True)                     # create the folder if it doesn't exist
+
+model = mujoco.MjModel.from_xml_path(str(HERE / "pendulum.xml"))
+data = mujoco.MjData(model)
+data.qpos[0] = 0.5
+mujoco.mj_forward(model, data)
+
+mujoco.mj_printModel(model, str(OUT / "pendulum_model.txt"))
+mujoco.mj_printData(model, data, str(OUT / "pendulum_data.txt"))
+
+for name in ("pendulum_model.txt", "pendulum_data.txt"):
+    lines = (OUT / name).read_text().splitlines()
+    print(f"{name}: {len(lines)} lines")</code></pre>
+<pre class="output">pendulum_model.txt: 514 lines
+pendulum_data.txt: 247 lines</pre>
+
+<p>(<code>OUT.mkdir(exist_ok=True)</code> creates the <code>output</code> folder next to the script, and does nothing if it
+already exists. <code>read_text().splitlines()</code> reads the file and splits it into a list of lines.)</p>
+
+<p>Over 500 lines for a one-joint pendulum! Open <code>examples/ch03/output/pendulum_model.txt</code> in VS Code and use
+<kbd>Ctrl</kbd> + <kbd>F</kbd> to jump around. The file is organised in sections: global sizes and options first, then one
+block per object. The top looks like this:</p>
+
+<pre class="output">MuJoCo version 4.1.0
+model name     pendulum
+
+MEMORY
+  total            77 KB
+  bvhs          256 bytes
+  textures         72 KB
+  other             5 KB
+
+SIZES
+  nq                  1
+  nv                  1
+  nbody               2
+  nbvh                4
+  nbvhstatic          4
+  njnt                1
+  ntree               1
+  nM                  1
+  nB                  2
+  nC                  1
+...</pre>
+
+<p>and here is the block for the pendulum body:</p>
+
+<pre class="output">BODY 1:
+  name                  pole
+  body_parentid         0 
+  body_rootid           1 
+  body_weldid           1 
+  body_mocapid          -1 
+  body_jntnum           1 
+  body_jntadr           0 
+  body_dofnum           1 
+  body_dofadr           0 
+  body_treeid           0 
+  body_geomnum          2 
+  body_geomadr          2 
+  body_simple           0 
+  body_sameframe        3 
+  body_pos              0         0         1.5      
+  body_quat             1         0         0         0        
+  body_ipos             0         0        -0.95     
+  body_iquat            1         0         0         0        
+  body_mass             1.1      
+  body_subtreemass      1.1      
+  body_inertia          0.034     0.034     0.0026   
+  body_invweight0       0.29      0.32     
+  body_gravcomp         0        
+  body_margin           0        
+...</pre>
+
+<p>This is where you see what the compiler computed. You wrote masses on the two geoms (0.1 kg rod, 1 kg ball); the compiler
+produced <code>body_mass</code> 1.1, the centre of mass <code>body_ipos</code> at z = −0.95 (just above the ball, because
+the rod pulls it up a little), and the principal moments of inertia <code>body_inertia</code>. You can also see the ids
+that tie things together: this body's joint starts at <code>body_jntadr</code> 0, its two geoms start at
+<code>body_geomadr</code> 2 (geoms 0 and 1 are the floor and post, which belong to the world body).</p>
+
+<p>The data dump works the same way. Its sections are named after the <code>data</code> arrays, in capitals:</p>
+
+<pre class="output">ENERGY =   7.1       0       
+
+TIME =  0       
+
+QPOS
+   0.5     
+
+QVEL
+   0       
+
+...
+XPOS
+   0         0         0       
+   0         0         1.5     
+
+XQUAT
+   1         0         0         0       
+   0.97      0         0.25      0       
+
+...</pre>
+
+<p>This is the state from the script: angle 0.5 rad, at rest, after <code>mj_forward</code>. <code>XPOS</code> has one row
+per body (the world, then the pole) and <code>XQUAT</code> shows the pole's orientation, a 0.5 rad turn about y.</p>
+
+<div class="callout tip"><div class="callout-title">Tip</div>
+<p>The default printout rounds to two or three significant digits (gravity appears as −9.8). For more precision use
+<code>mujoco.mj_printFormattedModel(model, "model.txt", "%12.6g")</code>; the third argument is a C-style number format
+(12 characters wide, 6 significant digits). There's a matching <code>mj_printFormattedData</code>.</p></div>
+
+<div class="callout tip"><div class="callout-title">Tip</div>
+<p>A very effective debugging trick: dump the data of a "good" run and a "bad" run to two files, then compare them in VS
+Code (right-click the first file → <em>Select for Compare</em>, right-click the second → <em>Compare with Selected</em>).
+The first section that differs often points straight at the problem.</p></div>
+
+<h2>Saving the compiled model as XML: mj_saveLastXML</h2>
+
+<p><code>mujoco.mj_saveLastXML(filename, model)</code> writes the <em>most recently loaded</em> XML back to a file,
+updated with the values currently in <code>model</code>. Note the argument order: file name first.</p>
+
+<pre data-file="examples/ch03/save_last_xml.py"><code class="language-python">from pathlib import Path
+
+import mujoco
+
+HERE = Path(__file__).parent
+OUT = HERE / "output"
+OUT.mkdir(exist_ok=True)
+
+model = mujoco.MjModel.from_xml_path(str(HERE / "double_pendulum.xml"))
+model.opt.timestep = 0.0005                  # a change made in Python...
+
+# Save the most recently loaded XML, updated with the model's current values
+mujoco.mj_saveLastXML(str(OUT / "double_pendulum_saved.xml"), model)
+
+text = (OUT / "double_pendulum_saved.xml").read_text()
+print(text[:text.index("&lt;worldbody&gt;")])       # just the top part</code></pre>
+<pre class="output">&lt;mujoco model="double_pendulum"&gt;
+  &lt;!-- Two links connected by hinges. Both swing about the y axis. --&gt;
+  &lt;compiler angle="radian"/&gt;
+
+  &lt;option timestep="0.0005"&gt;
+    &lt;flag energy="enable"/&gt;
+  &lt;/option&gt;
+
+  &lt;size nkey="5"/&gt;
+
+  &lt;asset&gt;
+    &lt;texture type="skybox" colorspace="auto" builtin="gradient" rgb1="0.55 0.7 0.9" rgb2="0.1 0.1 0.15" width="64" height="384"/&gt;
+  &lt;/asset&gt;
+
+  </pre>
+
+<p>Compare this with the original <code>double_pendulum.xml</code>:</p>
+<ul>
+<li>The timestep is 0.0005 — the change made in Python was saved. This is the main use of <code>mj_saveLastXML</code>: tune
+values interactively (in code or in the viewer), then save them.</li>
+<li>A <code>&lt;compiler angle="radian"/&gt;</code> line appeared: the saved file stores every angle in radians and says
+so.</li>
+<li>Some things are written in a normalised form: <code>&lt;size nkey="5"/&gt;</code> was added, and further down the file
+<code>fromto</code> capsules have become <code>pos</code> + <code>size</code> (plus <code>quat</code> when the capsule
+is tilted), and the
+<code>&lt;motor&gt;</code> has become an equivalent <code>&lt;general&gt;</code> actuator. Comments are kept.</li>
+</ul>
+
+<p>The "last loaded XML" rule matters when your program loads more than one model:</p>
+
+<pre data-file="examples/ch03/save_last_xml_wrong_model.py"><code class="language-python">from pathlib import Path
+
+import mujoco
+
+HERE = Path(__file__).parent
+(HERE / "output").mkdir(exist_ok=True)
+
+pendulum = mujoco.MjModel.from_xml_path(str(HERE / "pendulum.xml"))
+box = mujoco.MjModel.from_xml_path(str(HERE / "falling_box.xml"))   # now the "last" XML
+
+mujoco.mj_saveLastXML(str(HERE / "output" / "pendulum_saved.xml"), pendulum)</code></pre>
+<pre class="output">Traceback (most recent call last):
+  File "D:\Robotics\mujoco-from-scratch\examples\ch03\save_last_xml_wrong_model.py", line 11, in &lt;module&gt;
+    mujoco.mj_saveLastXML(str(HERE / "output" / "pendulum_saved.xml"), pendulum)
+mujoco.FatalError: XML Error: Error: incompatible models in CopyBack</pre>
+
+<p>MuJoCo remembers only the last XML it parsed (the box), and refuses to save it with the pendulum's model, because they
+don't match. <code>mujoco.FatalError</code> is MuJoCo's error type for problems like this. The fix is to save right after
+loading the model you want, or — more robust — to use <code>MjSpec</code>, which keeps its own copy of each model's
+description.</p>
+
+<h2>A preview of MjSpec: edit, recompile, write XML</h2>
+
+<p><a href="03-01-mjmodel-mjdata.html">Lesson 3.1</a> said that structural changes (bigger geoms, new bodies) need a
+recompile. <code>MjSpec</code> is the tool for that: an <em>editable</em> model description that you load from XML (or
+build from scratch), change from Python, compile into a fresh <code>MjModel</code>, and turn back into XML text.
+<a href="07-01-why-mjspec.html">Chapter 7</a> is devoted to it; here is just a taste:</p>
+
+<pre data-file="examples/ch03/spec_to_xml_preview.py"><code class="language-python">from pathlib import Path
+
+import mujoco
+
+HERE = Path(__file__).parent
+
+spec = mujoco.MjSpec.from_file(str(HERE / "pendulum.xml"))   # editable, not yet compiled
+
+# A change that is NOT safe on a compiled MjModel: make the ball bigger, add a body
+spec.geom("bob").size[0] = 0.15
+extra = spec.worldbody.add_body(name="marker", pos=[0.5, 0, 0.2])
+extra.add_geom(type=mujoco.mjtGeom.mjGEOM_SPHERE, size=[0.05, 0, 0], rgba=[0, 1, 0, 1])
+
+model = spec.compile()                    # new MjModel with the new sizes
+print("nbody:", model.nbody, " bob radius:", model.geom("bob").size[0])
+
+xml = spec.to_xml()                       # the edited model as MJCF text
+start = xml.index('&lt;body name="pole"')
+print(xml[start:])</code></pre>
+<pre class="output">nbody: 3  bob radius: 0.15
+&lt;body name="pole" pos="0 0 1.5"&gt;
+      &lt;joint name="hinge" axis="0 1 0"/&gt;
+      &lt;geom name="rod" size="0.015 0.5" pos="0 0 -0.5" type="capsule" rgba="0.3 0.5 0.8 1" mass="0.1"/&gt;
+      &lt;geom name="bob" size="0.15" pos="0 0 -1" rgba="0.9 0.4 0.2 1" mass="1"/&gt;
+      &lt;site name="tip" size="0.02" pos="0 0 -1"/&gt;
+    &lt;/body&gt;
+    &lt;body name="marker" pos="0.5 0 0.2"&gt;
+      &lt;geom size="0.05" rgba="0 1 0 1"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;</pre>
+
+<p><code>spec.geom("bob")</code> works like the named accessors you know. After <code>spec.compile()</code> the new model
+has an extra body and a bigger ball, and <code>spec.to_xml()</code> returns the whole edited model as a string (we print
+only the part from the pendulum body on, using <code>str.index</code> to find where it starts). Write it to a file with
+<code>Path("new.xml").write_text(xml)</code>, or use <code>spec.to_file("new.xml")</code>.</p>
+
+<h2>Binary models: mj_saveModel</h2>
+
+<p>MuJoCo also has a binary format, <code>.mjb</code>: a direct copy of the compiled model. It loads quickly because
+nothing has to be parsed or compiled:</p>
+
+<pre data-file="examples/ch03/save_binary.py"><code class="language-python">from pathlib import Path
+
+import mujoco
+
+HERE = Path(__file__).parent
+OUT = HERE / "output"
+OUT.mkdir(exist_ok=True)
+
+model = mujoco.MjModel.from_xml_path(str(HERE / "double_pendulum.xml"))
+mujoco.mj_saveModel(model, str(OUT / "double_pendulum.mjb"))     # compiled, binary
+
+loaded = mujoco.MjModel.from_binary_path(str(OUT / "double_pendulum.mjb"))
+print("file size:", (OUT / "double_pendulum.mjb").stat().st_size, "bytes")
+print("same sizes:", loaded.nq == model.nq and loaded.nbody == model.nbody,
+      "| keyframes:", loaded.nkey)</code></pre>
+<pre class="output">file size: 80872 bytes
+same sizes: True | keyframes: 5</pre>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p>An <code>.mjb</code> file is a snapshot of MuJoCo's internal memory layout, so it is tied to the MuJoCo version that
+wrote it. Don't use it to store or share models long-term; keep the XML as the source of truth and treat <code>.mjb</code>
+as a cache.</p></div>
+
+<h2>Your own model summary</h2>
+
+<p>The full printout is too long for a quick look. When you meet a new model, a short summary of the most useful facts is
+far handier. Here's a helper you can copy into your own projects:</p>
+
+<pre data-file="examples/ch03/model_summary.py"><code class="language-python">from pathlib import Path
+
+import mujoco
+
+HERE = Path(__file__).parent
+MENAGERIE = Path(__file__).resolve().parents[2] / "third_party" / "mujoco_menagerie"
+
+
+def names(model, kind, count):
+    """List the names of all objects of one kind ('' if an object has no name)."""
+    return [getattr(model, kind)(i).name for i in range(count)]   # e.g. model.body(i).name
+
+
+def summarize(model):
+    """Print a short overview of a compiled model."""
+    print(f"timestep {model.opt.timestep} s, integrator "
+          f"{mujoco.mjtIntegrator(model.opt.integrator).name}")
+    print(f"nq={model.nq} nv={model.nv} nu={model.nu} nbody={model.nbody} "
+          f"ngeom={model.ngeom} nsite={model.nsite} nsensor={model.nsensor} nkey={model.nkey}")
+    print("bodies:   ", names(model, "body", model.nbody))
+    print("joints:   ")
+    for j in range(model.njnt):
+        jtype = mujoco.mjtJoint(model.jnt_type[j]).name.removeprefix("mjJNT_").lower()
+        print(f"    {model.joint(j).name or '(unnamed)':12s} {jtype:6s} "
+              f"qpos[{model.jnt_qposadr[j]}...]  qvel[{model.jnt_dofadr[j]}...]")
+    print("actuators:", names(model, "actuator", model.nu))
+    print("sensors:  ", names(model, "sensor", model.nsensor))
+    print("keyframes:", names(model, "key", model.nkey))
+    print(f"total mass {model.body_subtreemass[0]:.3f} kg")
+
+
+print("=== double_pendulum.xml")
+summarize(mujoco.MjModel.from_xml_path(str(HERE / "double_pendulum.xml")))
+print("\n=== Skydio X2 (Menagerie)")
+summarize(mujoco.MjModel.from_xml_path(str(MENAGERIE / "skydio_x2" / "scene.xml")))</code></pre>
+<pre class="output">=== double_pendulum.xml
+timestep 0.001 s, integrator mjINT_EULER
+nq=2 nv=2 nu=1 nbody=3 ngeom=4 nsite=1 nsensor=2 nkey=5
+bodies:    ['world', 'upper', 'lower']
+joints:   
+    shoulder     hinge  qpos[0...]  qvel[0...]
+    elbow        hinge  qpos[1...]  qvel[1...]
+actuators: ['shoulder_motor']
+sensors:   ['elbow_angle', 'tip_pos']
+keyframes: ['hanging', 'horizontal', 'bent', 'spinning', 'pushed']
+total mass 2.000 kg
+
+=== Skydio X2 (Menagerie)
+timestep 0.01 s, integrator mjINT_EULER
+nq=7 nv=6 nu=4 nbody=2 ngeom=11 nsite=5 nsensor=3 nkey=1
+bodies:    ['world', 'x2']
+joints:   
+    (unnamed)    free   qpos[0...]  qvel[0...]
+actuators: ['thrust1', 'thrust2', 'thrust3', 'thrust4']
+sensors:   ['body_gyro', 'body_linacc', 'body_quat']
+keyframes: ['hover']
+total mass 1.325 kg</pre>
+
+<p>The only new Python here is <code>getattr(model, kind)</code>, which fetches an attribute whose name is in a variable:
+<code>getattr(model, "body")</code> is the same as <code>model.body</code>. That lets one small function list bodies,
+actuators, sensors and keyframes. <code>body_subtreemass[0]</code> is the mass of everything attached to the world — the
+total mass of the model. (<code>removeprefix</code> strips the <code>mjJNT_</code> from the joint type name.)</p>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>The summary tells you most of what you need to start controlling Menagerie's Skydio X2: one free joint (so
+<code>qpos[0:7]</code> is the pose, lesson <a href="03-03-generalized-coords.html">3.3</a>), four actuators named
+<code>thrust1</code>–<code>thrust4</code>, a gyro, an accelerometer and an orientation sensor, a <code>hover</code>
+keyframe, a total mass of 1.325 kg — and a 10 ms timestep. Run the helper on
+<code>bitcraze_crazyflie_2/scene.xml</code> to compare the two drones you'll fly in lesson
+<a href="11-06-menagerie-drones.html">11.6</a>.</p></div>
+
+<h2>Which version am I running?</h2>
+
+<p>Finally, the simplest inspection of all. When you ask for help online or report a bug, always include your versions:</p>
+
+<pre data-file="examples/ch03/version_info.py"><code class="language-python">import sys
+
+import mujoco
+import numpy as np
+
+print(f"{'Python':20s} {sys.version.split()[0]}")
+print(f"{'mujoco.__version__':20s} {mujoco.__version__}")          # the Python package
+print(f"{'mj_versionString()':20s} {mujoco.mj_versionString()}")   # the C library inside it
+print(f"{'mj_version()':20s} {mujoco.mj_version()}")               # same, as an integer
+print(f"{'numpy':20s} {np.__version__}")</code></pre>
+<pre class="output">Python               3.12.13
+mujoco.__version__   4.1.0
+mj_versionString()   4.1.0
+mj_version()         4001000
+numpy                2.5.5</pre>
+
+<p><code>mujoco.__version__</code> is the version of the Python package; <code>mj_versionString()</code> asks the C
+library inside it. With pip-installed MuJoCo they always match. <code>mj_version()</code> is the same as a number
+(4.1.0 → 4001000), handy for comparisons in code.</p>
+
+<div class="callout mj4"><div class="callout-title">MuJoCo 4 note</div>
+<p>Text dumps from <code>mj_printModel</code>/<code>mj_printData</code> change between versions as fields are added or
+removed (MuJoCo 4.1, for example, added <code>xiquat</code>, <code>geom_xquat</code> and <code>site_xquat</code> to
+<code>mjData</code>, and you can see them in the data dump). If you compare a dump with one from a 3.x tutorial, expect
+extra and missing lines; it doesn't mean anything is broken.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>You loaded <code>arm.xml</code>, tuned
+<code>model.dof_damping</code> in Python until the arm behaved well, and want to keep the values. Which function saves them
+into an XML file, and what must you be careful about?</p>
+<details class="solution"><summary>Show Solution</summary><p><code>mujoco.mj_saveLastXML("arm_tuned.xml", model)</code>.
+It saves the most recently loaded XML, so it must be called before any other model is loaded (otherwise it fails with
+"incompatible models"). Save to a new file name rather than overwriting the original, and expect the saved XML to be
+written in a normalised form (radians, no <code>fromto</code>, etc.).</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>A model behaves as if a body were much heavier than you
+intended. Which section of the <code>mj_printModel</code> output would you check, and which fields?</p>
+<details class="solution"><summary>Show Solution</summary><p>The <code>BODY n:</code> block for that body:
+<code>body_mass</code> (and <code>body_subtreemass</code> for everything below it), plus <code>body_inertia</code> and
+<code>body_ipos</code>. Then the <code>GEOM</code> blocks of its geoms, since masses are usually computed from geom sizes
+and density.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>Why might a colleague be unable to load an <code>.mjb</code>
+file you send them, while the XML works fine?</p>
+<details class="solution"><summary>Show Solution</summary><p>The binary format is a copy of MuJoCo's in-memory layout for
+one specific version. If your colleague runs a different MuJoCo version, the layouts differ and loading fails. XML is the
+portable format.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

@@ -1,0 +1,16 @@
+<mujoco model="lights: headlight">
+  <!-- Lesson 2.9: no light elements: only the viewer's headlight -->
+  <asset>
+    <texture name="grid" type="2d" builtin="checker" rgb1="0.7 0.7 0.7" rgb2="0.6 0.6 0.6"
+             width="200" height="200"/>
+    <material name="floor" texture="grid" texrepeat="4 4" texuniform="true"/>
+  </asset>
+
+  <worldbody>
+    <!-- no <light> here -->
+    <geom name="floor" type="plane" size="2 2 0.1" material="floor"/>
+    <geom name="crate" type="box" size="0.2 0.2 0.2" pos="-0.6 0 0.2" rgba="0.8 0.6 0.3 1"/>
+    <geom name="ball" type="sphere" size="0.2" pos="0 0 0.2" rgba="0.8 0.1 0.1 1"/>
+    <geom name="pole" type="capsule" size="0.05 0.4" pos="0.6 0 0.45" rgba="0.3 0.5 0.9 1"/>
+  </worldbody>
+</mujoco>

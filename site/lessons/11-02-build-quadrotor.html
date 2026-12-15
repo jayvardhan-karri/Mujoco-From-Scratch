@@ -1,0 +1,431 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="11.2">
+<article class="lesson">
+
+<p>In this lesson you write the drone you will fly for the rest of the chapter: a roughly 0.9 kg X-frame quadrotor,
+similar in size to a typical 450-class hobby or research drone. You will design its mass budget, write the MJCF file
+piece by piece, attach sensors and cameras, compute the hover thrust, and then discover, by running it, why a drone
+cannot fly without feedback.</p>
+
+<h2>Design first: a mass and thrust budget</h2>
+
+<p>Engineers start a drone design on paper, and so should you. Here is ours:</p>
+
+<div class="table-wrap"><table>
+<tr><th>Part</th><th>Shape in MuJoCo</th><th>Mass</th></tr>
+<tr><td>Hub (flight controller, ESCs, frame plates)</td><td>box 12 × 9 × 4 cm</td><td>350 g</td></tr>
+<tr><td>Battery (underneath the hub)</td><td>box 10 × 5 × 3 cm</td><td>200 g</td></tr>
+<tr><td>4 arms, carbon tubes 18 cm long</td><td>capsules</td><td>4 × 30 g</td></tr>
+<tr><td>4 motors (propeller mass included)</td><td>cylinders</td><td>4 × 50 g</td></tr>
+<tr><td>4 landing legs, nose/tail markers</td><td>capsules, small boxes</td><td>44 g</td></tr>
+<tr><td><strong>Total</strong></td><td></td><td><strong>≈ 0.91 kg</strong></td></tr>
+</table></div>
+
+<p>Each motor can make up to <strong>6 N</strong> of thrust, so the four together make 24 N against a weight of about
+9 N: a <em>thrust-to-weight ratio</em> of about 2.7. Anything below 2 leaves little margin for manoeuvring and wind;
+racing drones go far above 5. The rotors sit at (±0.13, ±0.13) m, i.e. 18.4 cm from the centre, with 20 cm (8-inch)
+propellers. For the reaction torque we use k = 0.016 m, in the usual 0.01–0.02 m range (lesson
+<a href="11-01-quadrotor-modelling.html">11.1</a>).</p>
+
+<div class="callout tip"><div class="callout-title">Tip</div>
+<p>Let MuJoCo compute the inertia from the geoms (the default, lesson <a href="02-07-mass-inertia.html">2.7</a>) by
+giving every geom a realistic <code>mass</code>. That way the inertia automatically stays consistent when you move
+the battery or change an arm length. Use an explicit <code>&lt;inertial&gt;</code> only when you have measured values,
+as the Crazyflie model in Menagerie does.</p></div>
+
+<h2>The model file</h2>
+
+<p>Here is the complete file. It is longer than anything you have written so far, but every element is something you
+already know; we walk through it below. Save it as <code>examples/ch11/quadrotor.xml</code>.</p>
+
+<pre data-file="examples/ch11/quadrotor.xml"><code class="language-xml">&lt;!-- A ~1 kg X-configuration quadrotor, built from scratch in lesson 11.2.
+     Body frame: x = forward, y = left, z = up.  Rotor numbering (seen from above):
+       1 = front-right (CCW)   2 = front-left (CW)
+       3 = rear-left   (CCW)   4 = rear-right (CW)
+     Each motor is a thrust actuator on a site: ctrl = desired thrust in newtons. --&gt;
+&lt;mujoco model=&quot;quadrotor&quot;&gt;
+  &lt;compiler autolimits=&quot;true&quot;/&gt;
+
+  &lt;option timestep=&quot;0.002&quot; integrator=&quot;implicitfast&quot;/&gt;
+
+  &lt;visual&gt;
+    &lt;global offwidth=&quot;1280&quot; offheight=&quot;720&quot; azimuth=&quot;-130&quot; elevation=&quot;-20&quot;/&gt;
+    &lt;headlight ambient=&quot;0.35 0.35 0.35&quot; diffuse=&quot;0.6 0.6 0.6&quot; specular=&quot;0 0 0&quot;/&gt;
+    &lt;quality shadowsize=&quot;4096&quot;/&gt;
+  &lt;/visual&gt;
+
+  &lt;default&gt;
+    &lt;default class=&quot;quad&quot;&gt;
+      &lt;geom contype=&quot;1&quot; conaffinity=&quot;1&quot; rgba=&quot;0.15 0.15 0.17 1&quot;/&gt;
+      &lt;site group=&quot;5&quot;/&gt;
+      &lt;!-- thrust in N; first-order motor lag with time constant 20 ms --&gt;
+      &lt;general dyntype=&quot;filterexact&quot; dynprm=&quot;0.02&quot; ctrlrange=&quot;0 6&quot;/&gt;
+      &lt;default class=&quot;prop&quot;&gt;
+        &lt;!-- propeller discs: visual only, no collisions, no mass --&gt;
+        &lt;geom type=&quot;cylinder&quot; size=&quot;0.1 0.002&quot; mass=&quot;0&quot; contype=&quot;0&quot; conaffinity=&quot;0&quot; group=&quot;1&quot;/&gt;
+      &lt;/default&gt;
+      &lt;default class=&quot;arm&quot;&gt;
+        &lt;geom type=&quot;capsule&quot; size=&quot;0.008&quot; mass=&quot;0.03&quot; rgba=&quot;0.2 0.2 0.22 1&quot;/&gt;
+      &lt;/default&gt;
+      &lt;default class=&quot;motor&quot;&gt;
+        &lt;geom type=&quot;cylinder&quot; size=&quot;0.016 0.012&quot; mass=&quot;0.05&quot; rgba=&quot;0.6 0.6 0.65 1&quot;/&gt;
+      &lt;/default&gt;
+      &lt;default class=&quot;leg&quot;&gt;
+        &lt;geom type=&quot;capsule&quot; size=&quot;0.005&quot; mass=&quot;0.01&quot; rgba=&quot;0.1 0.1 0.1 1&quot;/&gt;
+      &lt;/default&gt;
+    &lt;/default&gt;
+  &lt;/default&gt;
+
+  &lt;asset&gt;
+    &lt;texture type=&quot;skybox&quot; builtin=&quot;gradient&quot; rgb1=&quot;0.45 0.65 0.9&quot; rgb2=&quot;0.1 0.15 0.25&quot; width=&quot;512&quot; height=&quot;3072&quot;/&gt;
+    &lt;texture type=&quot;2d&quot; name=&quot;grid&quot; builtin=&quot;checker&quot; mark=&quot;edge&quot; rgb1=&quot;0.32 0.42 0.3&quot; rgb2=&quot;0.27 0.36 0.25&quot;
+             markrgb=&quot;0.8 0.8 0.8&quot; width=&quot;300&quot; height=&quot;300&quot;/&gt;
+    &lt;material name=&quot;ground&quot; texture=&quot;grid&quot; texuniform=&quot;true&quot; texrepeat=&quot;2 2&quot; reflectance=&quot;0.05&quot;/&gt;
+    &lt;material name=&quot;pad&quot; rgba=&quot;0.85 0.55 0.1 1&quot;/&gt;
+  &lt;/asset&gt;
+
+  &lt;worldbody&gt;
+    &lt;light pos=&quot;0 0 6&quot; dir=&quot;0 0 -1&quot; directional=&quot;true&quot; diffuse=&quot;0.6 0.6 0.6&quot; castshadow=&quot;true&quot;/&gt;
+    &lt;geom name=&quot;floor&quot; type=&quot;plane&quot; size=&quot;0 0 0.05&quot; material=&quot;ground&quot;/&gt;
+    &lt;geom name=&quot;pad&quot; type=&quot;cylinder&quot; size=&quot;0.3 0.001&quot; material=&quot;pad&quot; contype=&quot;0&quot; conaffinity=&quot;0&quot;/&gt;
+    &lt;camera name=&quot;side&quot; pos=&quot;1.6 -1.6 1.5&quot; xyaxes=&quot;1 1 0 -0.3 0.3 0.9&quot;/&gt;
+
+    &lt;body name=&quot;quad&quot; pos=&quot;0 0 0.075&quot; childclass=&quot;quad&quot;&gt;
+      &lt;freejoint name=&quot;root&quot;/&gt;
+
+      &lt;!-- central hub (flight controller, ESCs) and battery underneath --&gt;
+      &lt;geom name=&quot;hub&quot; type=&quot;box&quot; size=&quot;0.06 0.045 0.02&quot; mass=&quot;0.35&quot;/&gt;
+      &lt;geom name=&quot;battery&quot; type=&quot;box&quot; size=&quot;0.05 0.025 0.015&quot; pos=&quot;0 0 -0.035&quot; mass=&quot;0.2&quot; rgba=&quot;0.15 0.3 0.6 1&quot;/&gt;
+      &lt;!-- small red/green &quot;nose&quot; markers so you can tell front from back --&gt;
+      &lt;geom name=&quot;nose&quot; type=&quot;box&quot; size=&quot;0.01 0.03 0.006&quot; pos=&quot;0.06 0 0.02&quot; mass=&quot;0.002&quot; rgba=&quot;0.9 0.1 0.1 1&quot;/&gt;
+      &lt;geom name=&quot;tail&quot; type=&quot;box&quot; size=&quot;0.01 0.03 0.006&quot; pos=&quot;-0.06 0 0.02&quot; mass=&quot;0.002&quot; rgba=&quot;0.1 0.8 0.2 1&quot;/&gt;
+
+      &lt;!-- four arms at 45 degrees (X configuration), arm length 0.184 m --&gt;
+      &lt;geom name=&quot;arm1&quot; class=&quot;arm&quot; fromto=&quot;0 0 0  0.13 -0.13 0&quot;/&gt;
+      &lt;geom name=&quot;arm2&quot; class=&quot;arm&quot; fromto=&quot;0 0 0  0.13  0.13 0&quot;/&gt;
+      &lt;geom name=&quot;arm3&quot; class=&quot;arm&quot; fromto=&quot;0 0 0 -0.13  0.13 0&quot;/&gt;
+      &lt;geom name=&quot;arm4&quot; class=&quot;arm&quot; fromto=&quot;0 0 0 -0.13 -0.13 0&quot;/&gt;
+
+      &lt;!-- motors --&gt;
+      &lt;geom name=&quot;motor1&quot; class=&quot;motor&quot; pos=&quot; 0.13 -0.13 0.006&quot;/&gt;
+      &lt;geom name=&quot;motor2&quot; class=&quot;motor&quot; pos=&quot; 0.13  0.13 0.006&quot;/&gt;
+      &lt;geom name=&quot;motor3&quot; class=&quot;motor&quot; pos=&quot;-0.13  0.13 0.006&quot;/&gt;
+      &lt;geom name=&quot;motor4&quot; class=&quot;motor&quot; pos=&quot;-0.13 -0.13 0.006&quot;/&gt;
+
+      &lt;!-- propellers (front ones orange, rear ones grey) --&gt;
+      &lt;geom name=&quot;prop1&quot; class=&quot;prop&quot; pos=&quot; 0.13 -0.13 0.02&quot; rgba=&quot;1 0.5 0.1 0.45&quot;/&gt;
+      &lt;geom name=&quot;prop2&quot; class=&quot;prop&quot; pos=&quot; 0.13  0.13 0.02&quot; rgba=&quot;1 0.5 0.1 0.45&quot;/&gt;
+      &lt;geom name=&quot;prop3&quot; class=&quot;prop&quot; pos=&quot;-0.13  0.13 0.02&quot; rgba=&quot;0.7 0.7 0.75 0.45&quot;/&gt;
+      &lt;geom name=&quot;prop4&quot; class=&quot;prop&quot; pos=&quot;-0.13 -0.13 0.02&quot; rgba=&quot;0.7 0.7 0.75 0.45&quot;/&gt;
+
+      &lt;!-- landing legs --&gt;
+      &lt;geom name=&quot;leg_fl&quot; class=&quot;leg&quot; fromto=&quot; 0.04  0.035 -0.02  0.06  0.06 -0.07&quot;/&gt;
+      &lt;geom name=&quot;leg_fr&quot; class=&quot;leg&quot; fromto=&quot; 0.04 -0.035 -0.02  0.06 -0.06 -0.07&quot;/&gt;
+      &lt;geom name=&quot;leg_rl&quot; class=&quot;leg&quot; fromto=&quot;-0.04  0.035 -0.02 -0.06  0.06 -0.07&quot;/&gt;
+      &lt;geom name=&quot;leg_rr&quot; class=&quot;leg&quot; fromto=&quot;-0.04 -0.035 -0.02 -0.06 -0.06 -0.07&quot;/&gt;
+
+      &lt;!-- sites: where thrust acts, where the IMU sits, where the rangefinder looks from --&gt;
+      &lt;site name=&quot;rotor1&quot; pos=&quot; 0.13 -0.13 0.02&quot;/&gt;
+      &lt;site name=&quot;rotor2&quot; pos=&quot; 0.13  0.13 0.02&quot;/&gt;
+      &lt;site name=&quot;rotor3&quot; pos=&quot;-0.13  0.13 0.02&quot;/&gt;
+      &lt;site name=&quot;rotor4&quot; pos=&quot;-0.13 -0.13 0.02&quot;/&gt;
+      &lt;site name=&quot;imu&quot; pos=&quot;0 0 0&quot;/&gt;
+      &lt;site name=&quot;range&quot; pos=&quot;0 0 -0.05&quot; quat=&quot;0 1 0 0&quot;/&gt;
+
+      &lt;!-- cameras: first-person (looks forward, tilted 15 deg down), downward, and a chase camera --&gt;
+      &lt;camera name=&quot;fpv&quot; pos=&quot;0.075 0 -0.01&quot; xyaxes=&quot;0 -1 0 0.259 0 0.966&quot; fovy=&quot;90&quot;/&gt;
+      &lt;camera name=&quot;down&quot; pos=&quot;0 0 -0.055&quot; xyaxes=&quot;0 -1 0 1 0 0&quot; fovy=&quot;70&quot;/&gt;
+      &lt;camera name=&quot;chase&quot; pos=&quot;-1.4 0 0.6&quot; xyaxes=&quot;0 -1 0 0.4 0 1&quot; mode=&quot;trackcom&quot; fovy=&quot;50&quot;/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+
+  &lt;actuator&gt;
+    &lt;!-- gear = [force_x force_y force_z torque_x torque_y torque_z] in the site frame.
+         Thrust along +z; reaction (drag) torque = -/+ 0.016 m * thrust about z.
+         CCW-spinning rotors push the body clockwise (-z), CW rotors push it counter-clockwise (+z). --&gt;
+    &lt;general name=&quot;motor1&quot; class=&quot;quad&quot; site=&quot;rotor1&quot; gear=&quot;0 0 1 0 0 -0.016&quot;/&gt;
+    &lt;general name=&quot;motor2&quot; class=&quot;quad&quot; site=&quot;rotor2&quot; gear=&quot;0 0 1 0 0  0.016&quot;/&gt;
+    &lt;general name=&quot;motor3&quot; class=&quot;quad&quot; site=&quot;rotor3&quot; gear=&quot;0 0 1 0 0 -0.016&quot;/&gt;
+    &lt;general name=&quot;motor4&quot; class=&quot;quad&quot; site=&quot;rotor4&quot; gear=&quot;0 0 1 0 0  0.016&quot;/&gt;
+  &lt;/actuator&gt;
+
+  &lt;sensor&gt;
+    &lt;gyro          name=&quot;gyro&quot;   site=&quot;imu&quot;/&gt;
+    &lt;accelerometer name=&quot;accel&quot;  site=&quot;imu&quot;/&gt;
+    &lt;framequat     name=&quot;quat&quot;   objtype=&quot;site&quot; objname=&quot;imu&quot;/&gt;
+    &lt;framepos      name=&quot;pos&quot;    objtype=&quot;site&quot; objname=&quot;imu&quot;/&gt;
+    &lt;framelinvel   name=&quot;linvel&quot; objtype=&quot;site&quot; objname=&quot;imu&quot;/&gt;
+    &lt;rangefinder   name=&quot;range&quot;  site=&quot;range&quot;/&gt;
+  &lt;/sensor&gt;
+
+  &lt;keyframe&gt;
+    &lt;!-- hovering at 1 m with every motor already spun up to hover thrust (filled in by lesson 11.2) --&gt;
+    &lt;key name=&quot;hover&quot; qpos=&quot;0 0 1 1 0 0 0&quot; ctrl=&quot;2.241585 2.241585 2.241585 2.241585&quot; act=&quot;2.241585 2.241585 2.241585 2.241585&quot;/&gt;
+  &lt;/keyframe&gt;
+&lt;/mujoco&gt;</code></pre>
+
+<h3>Defaults keep it short</h3>
+<p>The <code>quad</code> default class (lesson <a href="02-11-defaults.html">2.11</a>) holds everything the parts share.
+The nested classes <code>prop</code>, <code>arm</code>, <code>motor</code> and <code>leg</code> carry the shape, size,
+mass and colour of each kind of part, so each individual geom only needs its position. The actuator defaults live
+here too: every <code>general</code> actuator in class <code>quad</code> gets the 20 ms motor lag
+(<code>dyntype="filterexact" dynprm="0.02"</code>) and the 0–6 N thrust range.</p>
+
+<h3>The body</h3>
+<ul>
+<li><code>&lt;body name="quad" pos="0 0 0.075"&gt;</code> with <code>&lt;freejoint name="root"/&gt;</code>: at
+z = 0.075 m the legs just touch the floor. <code>childclass="quad"</code> applies the defaults to everything inside.</li>
+<li>Arms use <code>fromto</code> (lesson <a href="02-03-geoms.html">2.3</a>) from the centre to the rotor positions,
+which is much easier than computing a position and orientation for each capsule.</li>
+<li>The red <em>nose</em> and green <em>tail</em> markers, plus orange front propellers, make the heading obvious in
+every picture. Trust me: you will want this the first time your drone flies backwards.</li>
+</ul>
+
+<h3>Sites: where things happen</h3>
+<ul>
+<li><code>rotor1</code>…<code>rotor4</code> sit at the propeller centres with the default orientation, so their z axis
+is the body's z axis: thrust points "up" in the body frame.</li>
+<li><code>imu</code> at the body origin carries the gyro, accelerometer and the ground-truth frame sensors.</li>
+<li><code>range</code>, 5 cm below the body, is rotated by <code>quat="0 1 0 0"</code> (180° about x) so that its
+z axis points <em>down</em>. A rangefinder measures along its site's +z axis; we use it in lesson
+<a href="11-07-drone-sensors.html">11.7</a>.</li>
+</ul>
+
+<h3>Cameras</h3>
+<ul>
+<li><code>fpv</code> ("first-person view") looks forward and 15° down. MuJoCo cameras look along their own −z axis
+with +y up (lesson <a href="04-04-xml-cameras.html">4.4</a>); <code>xyaxes="0 -1 0 0.259 0 0.966"</code> puts the
+image's x axis along the drone's right (−y) and the image's up direction mostly along body z, tipped forward by 15°.</li>
+<li><code>down</code> looks straight down, with the top of the image towards the nose.</li>
+<li><code>chase</code> uses <code>mode="trackcom"</code>: it follows the drone's centre of mass but keeps its world
+orientation, which gives a steady, non-dizzying view for videos.</li>
+</ul>
+
+<h3>Actuators, sensors, keyframe</h3>
+<p>The four <code>general</code> actuators follow lesson <a href="11-01-quadrotor-modelling.html">11.1</a> exactly:
+site transmission, thrust along z, reaction torque −0.016 for the CCW rotors 1 and 3 and +0.016 for the CW rotors
+2 and 4. The sensors are the IMU pair (<code>gyro</code>, <code>accelerometer</code>, lesson
+<a href="05-05-noise-imu.html">5.5</a>) plus three <em>ground-truth</em> frame sensors (<code>framequat</code>,
+<code>framepos</code>, <code>framelinvel</code>) that a real drone does not have but that make the first controllers
+easy. The <code>hover</code> keyframe needs the hover thrust, which we compute next.</p>
+
+<h2>Inspecting the model</h2>
+
+<pre data-file="examples/ch11/inspect_quadrotor.py"><code class="language-python">&quot;&quot;&quot;Load quadrotor.xml and print the numbers a flight controller needs.&quot;&quot;&quot;
+from pathlib import Path
+
+import mujoco
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / &quot;quadrotor.xml&quot;))
+quad = model.body(&quot;quad&quot;)
+
+mass = model.body_subtreemass[quad.id]   # body + all its children
+g = -model.opt.gravity[2]
+print(f&quot;total mass      : {mass:.3f} kg&quot;)
+print(f&quot;centre of mass  : {quad.ipos.round(4)} m (in body frame)&quot;)
+print(f&quot;principal inertia: {quad.inertia.round(5)} kg m^2&quot;)
+print(f&quot;weight          : {mass * g:.3f} N&quot;)
+print(f&quot;hover thrust    : {mass * g / model.nu:.4f} N per rotor&quot;)
+
+print(&quot;\nactuators:&quot;)
+for i in range(model.nu):
+    act = model.actuator(i)
+    site = model.site(model.actuator_trnid[i, 0]).name
+    print(f&quot;  {act.name}: site={site:6s} gear={act.gear.round(3)} &quot;
+          f&quot;ctrlrange={act.ctrlrange} tau={act.dynprm[0]}&quot;)
+
+print(&quot;\nsensors:&quot;)
+for i in range(model.nsensor):
+    s = model.sensor(i)
+    print(f&quot;  {s.name:7s} dim={s.dim[0]}  starts at sensordata[{s.adr[0]}]&quot;)
+
+max_total = model.actuator_ctrlrange[:, 1].sum()
+print(f&quot;\nthrust-to-weight ratio: {max_total / (mass * g):.2f}&quot;)</code></pre>
+<pre class="output">total mass      : 0.914 kg
+centre of mass  : [ 0.      0.     -0.0082] m (in body frame)
+principal inertia: [0.00926 0.00515 0.00482] kg m^2
+weight          : 8.966 N
+hover thrust    : 2.2416 N per rotor
+
+actuators:
+  motor1: site=rotor1 gear=[ 0.     0.     1.     0.     0.    -0.016] ctrlrange=[0. 6.] tau=0.02
+  motor2: site=rotor2 gear=[0.    0.    1.    0.    0.    0.016] ctrlrange=[0. 6.] tau=0.02
+  motor3: site=rotor3 gear=[ 0.     0.     1.     0.     0.    -0.016] ctrlrange=[0. 6.] tau=0.02
+  motor4: site=rotor4 gear=[0.    0.    1.    0.    0.    0.016] ctrlrange=[0. 6.] tau=0.02
+
+sensors:
+  gyro    dim=3  starts at sensordata[0]
+  accel   dim=3  starts at sensordata[3]
+  quat    dim=4  starts at sensordata[6]
+  pos     dim=3  starts at sensordata[10]
+  linvel  dim=3  starts at sensordata[13]
+  range   dim=1  starts at sensordata[16]
+
+thrust-to-weight ratio: 2.68</pre>
+
+<p>Some things worth noticing:</p>
+<ul>
+<li>The total mass, 0.914 kg, is exactly the sum of our budget. <code>body_subtreemass</code> includes child bodies,
+which will matter when you hang a payload off the drone (lesson <a href="11-x-summary.html">11.x</a>).</li>
+<li>The centre of mass is 8 mm <em>below</em> the body origin because the battery hangs underneath.</li>
+<li>The "principal inertia" values come out sorted with a rotation <code>body_iquat</code>, as explained in lesson
+<a href="02-07-mass-inertia.html">2.7</a>. In the body frame the inertia is diag(0.00482, 0.00515, 0.00926): the
+drone is easiest to roll, slightly harder to pitch (the hub is longer than wide), and hardest to yaw. In lesson
+11.4 we let <code>quadlib.body_inertia()</code> do that conversion for us.</li>
+<li><strong>Hover thrust</strong>: in a hover, total thrust equals weight, so each rotor makes
+m·g/4 = 0.914 × 9.81 / 4 = <strong>2.2416 N</strong>. That number, at 37 % of the motor's maximum, goes into the
+keyframe's <code>ctrl</code> <em>and</em> <code>act</code>.</li>
+</ul>
+
+<h2>Rendering the drone</h2>
+
+<p>A quick look from three cameras (lesson <a href="04-06-offscreen-renderer.html">4.6</a>). The rangefinder draws a
+yellow ray in renderings by default, so we switch that visualisation flag off:</p>
+
+<pre data-file="examples/ch11/render_quadrotor.py"><code class="language-python">&quot;&quot;&quot;Render the quadrotor from a free camera, the chase camera and the FPV camera.&quot;&quot;&quot;
+from pathlib import Path
+
+import mujoco
+from PIL import Image
+
+HERE = Path(__file__).resolve().parent
+IMG = HERE.parents[1] / &quot;site&quot; / &quot;img&quot; / &quot;ch11&quot;
+
+model = mujoco.MjModel.from_xml_path(str(HERE / &quot;quadrotor.xml&quot;))
+data = mujoco.MjData(model)
+mujoco.mj_resetDataKeyframe(model, data, model.key(&quot;hover&quot;).id)
+mujoco.mj_forward(model, data)
+
+# hide the yellow rangefinder ray for these pictures
+opt = mujoco.MjvOption()
+opt.flags[mujoco.mjtVisFlag.mjVIS_RANGEFINDER] = False
+
+free = mujoco.MjvCamera()                 # a free camera close to the drone
+free.lookat[:] = data.body(&quot;quad&quot;).xpos
+free.distance, free.azimuth, free.elevation = 0.8, -135, -28
+
+with mujoco.Renderer(model, height=400, width=600) as renderer:
+    for name, camera in [(&quot;quad_closeup&quot;, free), (&quot;quad_chase&quot;, &quot;chase&quot;), (&quot;quad_fpv&quot;, &quot;fpv&quot;)]:
+        renderer.update_scene(data, camera=camera, scene_option=opt)
+        Image.fromarray(renderer.render()).save(IMG / f&quot;{name}.png&quot;)
+        print(&quot;saved&quot;, name)</code></pre>
+<pre class="output">saved quad_closeup
+saved quad_chase
+saved quad_fpv</pre>
+
+<figure><img src="../img/ch11/quad_closeup.png" alt="Close-up of the quadrotor: black hub with red nose and green tail marker, four arms, two orange front propellers and two grey rear propellers" width="600">
+<figcaption>Free camera close-up. Orange propellers and the red marker are at the front.</figcaption></figure>
+
+<figure><img src="../img/ch11/quad_chase.png" alt="The quadrotor seen from behind and above, hovering over a checkered floor with an orange landing pad" width="600">
+<figcaption>The <code>chase</code> camera: behind and above, following the centre of mass.</figcaption></figure>
+
+<figure><img src="../img/ch11/quad_fpv.png" alt="First-person view: checkered ground and horizon, with the two front propeller discs visible at the top corners" width="600">
+<figcaption>The <code>fpv</code> camera. Just like on a real FPV drone, the front propellers are in view.</figcaption></figure>
+
+<h2>Does it hover?</h2>
+
+<p>Let's test the hover thrust: start from the keyframe at 1 m, apply exactly m·g/4 to every motor and do nothing
+else. Then repeat with motor 1 making just 1 % more thrust than the others, about the difference between two
+"identical" motors off the shelf:</p>
+
+<pre data-file="examples/ch11/open_loop_hover.py"><code class="language-python">&quot;&quot;&quot;Open-loop hover: exact hover thrust on every motor, no feedback at all.&quot;&quot;&quot;
+from pathlib import Path
+
+import mujoco
+import numpy as np
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / &quot;quadrotor.xml&quot;))
+data = mujoco.MjData(model)
+quad_id = model.body(&quot;quad&quot;).id
+hover = model.body_subtreemass[quad_id] * 9.81 / 4   # N per rotor
+steps_per_second = round(1.0 / model.opt.timestep)
+
+
+def fly(extra_on_motor1, seconds=4):
+    mujoco.mj_resetDataKeyframe(model, data, model.key(&quot;hover&quot;).id)
+    data.ctrl[:] = hover
+    data.ctrl[0] *= 1 + extra_on_motor1      # e.g. 0.01 -&gt; motor 1 is 1 % stronger
+    for step in range(seconds * steps_per_second):
+        mujoco.mj_step(model, data)
+        if (step + 1) % steps_per_second == 0:          # once per simulated second
+            z_axis = data.xmat[quad_id].reshape(3, 3)[:, 2]  # body z in world frame
+            tilt = np.degrees(np.arccos(z_axis[2]))
+            print(f&quot;  t={data.time:.0f}s  pos={data.qpos[:3].round(4)}  tilt={tilt:5.1f} deg&quot;)
+
+
+print(&quot;perfect motors:&quot;)
+fly(0.0)
+print(&quot;motor 1 makes 1 % more thrust:&quot;)
+fly(0.01)</code></pre>
+<pre class="output">perfect motors:
+  t=1s  pos=[0. 0. 1.]  tilt=  0.0 deg
+  t=2s  pos=[0. 0. 1.]  tilt=  0.0 deg
+  t=3s  pos=[0. 0. 1.]  tilt=  0.0 deg
+  t=4s  pos=[0. 0. 1.]  tilt=  0.0 deg
+motor 1 makes 1 % more thrust:
+  t=1s  pos=[-0.2139  0.2314  0.9863]  tilt= 22.7 deg
+  t=2s  pos=[-2.7989  3.1343  0.2201]  tilt= 26.1 deg
+  t=3s  pos=[-3.0788  6.1253  0.1212]  tilt=142.3 deg
+  t=4s  pos=[-2.74    5.9503  0.0259]  tilt=180.0 deg</pre>
+
+<p>With perfect motors the drone hangs at exactly 1 m. Our hover thrust is right, and because the model is perfectly
+symmetric, nothing disturbs it.</p>
+
+<p>With a 1 % error, the drone is on the floor upside down within three seconds. Here is what happened. The extra
+0.022 N on the front-right rotor, 0.13 m from the centre, makes a torque of about 0.003 Nm. That is tiny, but nothing
+opposes it: the angular velocity grows linearly and the tilt angle quadratically. After one second the drone is tilted
+23°, so part of the thrust points sideways (it moves to the rear-left, away from the stronger rotor) and the vertical
+part no longer balances gravity (it sinks). Within two seconds it is 4 m away and falling.</p>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div>
+<p>A hovering quadrotor is not stable on its own: its attitude has no restoring force at all, and any tilt turns into
+sideways acceleration. Real drones always have small asymmetries (motors, propellers, centre of mass, wind), so
+<strong>a drone cannot fly without a feedback controller</strong> measuring its attitude hundreds of times per second.
+The next three lessons build that controller, from the inside out.</p></div>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p>Remember the <code>act</code> attribute in the keyframe. If you reset to a keyframe with <code>act</code> left at zero,
+the motors start at zero thrust and need about 50 ms to spin up. When they have caught up, thrust equals weight again,
+but the drone has gained a downward speed of roughly g·τ ≈ 0.2 m/s that nothing removes: in our test it was 0.41 m
+lower after 2 s, and still sinking. "My open-loop hover slowly falls" is almost always this bug.</p></div>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>Real flight controllers spend a lot of effort on exactly the quantities you just computed. PX4, for example, has a
+"hover thrust" parameter it estimates in flight, and its controllers use it as a feed-forward term: the same idea as
+our m·g/4, which you will meet again as <em>gravity feed-forward</em> in the next lesson.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>You add a 150 g camera gimbal to the hub. What is the new
+hover thrust per rotor and the new thrust-to-weight ratio?</p>
+<details class="solution"><summary>Show Solution</summary><p>New mass 1.064 kg. Hover thrust = 1.064 × 9.81 / 4 =
+2.61 N per rotor. Thrust-to-weight = 24 / (1.064 × 9.81) = 2.30. Still flyable, but with less margin.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>What is wrong with this rangefinder site, if the drone
+should measure its height above the ground?</p>
+<pre data-label="snippet"><code class="language-xml">&lt;site name="range" pos="0 0 -0.05"/&gt;
+...
+&lt;rangefinder name="range" site="range"/&gt;</code></pre>
+<details class="solution"><summary>Show Solution</summary><p>A rangefinder measures along the site's +z axis. Without
+a rotation the site's z axis points up, so the sensor looks at the sky and returns −1 ("nothing hit"). Rotate the site
+by 180° about x (<code>quat="0 1 0 0"</code>) so its z axis points down.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>In the 1 % experiment, motor 1 (front-right) was stronger.
+Explain why the drone ended up moving towards −x and +y.</p>
+<details class="solution"><summary>Show Solution</summary><p>Extra thrust at the front-right lifts the front and the
+right side. Lifting the front tilts the thrust vector backwards (−x); lifting the right side tilts it to the left
+(+y). The drone accelerates in the direction its thrust is tilted.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

@@ -1,0 +1,715 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="14.3">
+<article class="lesson">
+
+<p>In this lesson you build architecture (a) from lesson <a href="14-01-big-picture.html">14.1</a>: a ROS 2 node, written
+in Python, that owns a MuJoCo simulation. It steps the physics at a fixed rate, publishes the simulated time on
+<code>/clock</code> and the robot's state on <code>/joint_states</code>, and copies commands arriving on a topic into
+<code>data.ctrl</code>. Then you build a drone version that publishes <code>/odom</code>, <code>/imu</code> and a tf
+transform instead.</p>
+
+<p>The key design decision comes first, because it is what makes this lesson possible on a Windows machine without ROS:
+<strong>split the code into a pure-Python simulation class and a thin ROS wrapper.</strong></p>
+
+<h2>Design: a plain Sim class plus a thin ROS node</h2>
+
+<table>
+<tr><th>File</th><th>Imports</th><th>Job</th><th>Runs on Windows?</th></tr>
+<tr><td><code>bridge_core.py</code></td><td>mujoco, numpy</td><td>load, step at a fixed rate, read state as plain Python lists/dicts, apply commands</td><td>yes — tested below</td></tr>
+<tr><td><code>arm_bridge_node.py</code></td><td>rclpy + messages + bridge_core</td><td>timers, publishers, subscribers; converts dicts ↔ messages</td><td>no (needs ROS 2 Jazzy)</td></tr>
+<tr><td><code>drone_bridge_node.py</code></td><td>rclpy + messages + tf2_ros + bridge_core</td><td>same for a quadrotor</td><td>no (needs ROS 2 Jazzy)</td></tr>
+</table>
+
+<p>The core file knows nothing about ROS. It returns things like
+<code>{"name": [...], "position": [...], ...}</code> — exactly the fields of a ROS message, but as ordinary Python. That
+gives you three benefits: you can test all the physics with a normal script; a bug in the ROS layer can only be a
+translation bug; and the same class can later sit behind a different interface (a Gymnasium environment, a test
+harness, a different middleware).</p>
+
+<h2>The MuJoCo side: <code>bridge_core.py</code></h2>
+
+<p>The arm used here is a small two-joint arm with <code>position</code> actuators (lesson
+<a href="05-01-actuators.html">5.1</a>), saved as <code>examples/ch14/two_link_arm.xml</code>:</p>
+
+<pre data-file="examples/ch14/two_link_arm.xml"><code class="language-xml">&lt;mujoco model="two_link_arm"&gt;
+  &lt;!-- A 2-joint arm used by the ROS 2 bridge examples in chapter 14.
+       Joint names (shoulder, elbow) are the names ROS will see in /joint_states. --&gt;
+  &lt;option timestep="0.002"/&gt;
+
+  &lt;default&gt;
+    &lt;joint damping="0.5" range="-170 170"/&gt;
+    &lt;geom type="capsule" size="0.03" rgba="0.8 0.5 0.2 1"/&gt;
+    &lt;position kp="40" dampratio="1" ctrlrange="-2.9 2.9"/&gt;
+  &lt;/default&gt;
+
+  &lt;worldbody&gt;
+    &lt;light pos="0 -1 2" dir="0 1 -1"/&gt;
+    &lt;geom name="floor" type="plane" size="1 1 0.1" rgba="0.3 0.3 0.35 1"/&gt;
+    &lt;!-- contype/conaffinity 0: the pedestal is visual only, so the arm can't hit it --&gt;
+    &lt;geom name="pedestal" type="cylinder" size="0.05 0.25" pos="0 0 0.25" rgba="0.4 0.4 0.4 1"
+          contype="0" conaffinity="0"/&gt;
+    &lt;body name="upper_arm" pos="0 0 0.55"&gt;
+      &lt;joint name="shoulder" type="hinge" axis="0 1 0"/&gt;
+      &lt;geom fromto="0 0 0 0.3 0 0" mass="1.0"/&gt;
+      &lt;body name="forearm" pos="0.3 0 0"&gt;
+        &lt;joint name="elbow" type="hinge" axis="0 1 0"/&gt;
+        &lt;geom fromto="0 0 0 0.25 0 0" mass="0.6"/&gt;
+        &lt;site name="tool" pos="0.25 0 0" size="0.015" rgba="0.2 0.8 0.2 1"/&gt;
+      &lt;/body&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+
+  &lt;actuator&gt;
+    &lt;position name="shoulder" joint="shoulder"/&gt;
+    &lt;position name="elbow" joint="elbow"/&gt;
+  &lt;/actuator&gt;
+&lt;/mujoco&gt;</code></pre>
+
+<p>Its joint names, <code>shoulder</code> and <code>elbow</code>, are what ROS will see in <code>/joint_states</code>. Now the
+core module:</p>
+
+<pre data-file="examples/ch14/bridge_core.py"><code class="language-python">"""MuJoCo side of a MuJoCo &lt;-&gt; ROS 2 bridge. Pure Python: NO ROS imports.
+
+Everything in this file runs (and is tested) on Windows without ROS.
+The ROS 2 nodes in arm_bridge_node.py and drone_bridge_node.py only
+translate the plain Python values returned here into ROS messages.
+"""
+import mujoco
+import numpy as np
+
+
+# ---------------------------------------------------------------- helpers
+def quat_wxyz_to_xyzw(q):
+    """MuJoCo stores quaternions as [w, x, y, z]; ROS messages use x, y, z, w."""
+    w, x, y, z = q
+    return [float(x), float(y), float(z), float(w)]
+
+
+def quat_xyzw_to_wxyz(q):
+    """The opposite direction: a ROS (x, y, z, w) quaternion -&gt; MuJoCo [w, x, y, z]."""
+    x, y, z, w = q
+    return [float(w), float(x), float(y), float(z)]
+
+
+def sim_time_to_stamp(t):
+    """Split a time in seconds into (sec, nanosec), the two fields of builtin_interfaces/Time."""
+    total_ns = int(round(t * 1e9))
+    return total_ns // 1_000_000_000, total_ns % 1_000_000_000
+
+
+class _SimBase:
+    """Loading, fixed-rate stepping and command clipping shared by both sims."""
+
+    def __init__(self, xml_path):
+        self.model = mujoco.MjModel.from_xml_path(str(xml_path))
+        self.data = mujoco.MjData(self.model)
+        self._target_time = 0.0
+
+    @property
+    def time(self):
+        return float(self.data.time)
+
+    def advance(self, duration):
+        """Step until simulated time has advanced by `duration` seconds (no drift)."""
+        self._target_time += duration
+        dt = self.model.opt.timestep
+        n = 0
+        while self.data.time &lt; self._target_time - 0.5 * dt:
+            mujoco.mj_step(self.model, self.data)
+            n += 1
+        return n
+
+    def set_ctrl(self, values):
+        """Copy commands into data.ctrl, checking the length and clipping to ctrlrange."""
+        values = np.asarray(values, dtype=float)
+        if values.shape != (self.model.nu,):
+            raise ValueError(f"expected {self.model.nu} commands, got shape {values.shape}")
+        lo, hi = self.model.actuator_ctrlrange.T
+        limited = self.model.actuator_ctrllimited.astype(bool)
+        self.data.ctrl[:] = np.where(limited, np.clip(values, lo, hi), values)
+
+
+# ---------------------------------------------------------------- robot arm
+class ArmSim(_SimBase):
+    """A fixed-base robot whose joints are all hinges or slides (one number each)."""
+
+    def __init__(self, xml_path):
+        super().__init__(xml_path)
+        m = self.model
+        one_dof = (mujoco.mjtJoint.mjJNT_HINGE, mujoco.mjtJoint.mjJNT_SLIDE)
+        joints = [j for j in range(m.njnt) if m.jnt_type[j] in one_dof]
+        self.joint_names = [m.joint(j).name for j in joints]
+        self._qadr = [int(m.jnt_qposadr[j]) for j in joints]
+        self._dadr = [int(m.jnt_dofadr[j]) for j in joints]
+        self.actuator_names = [m.actuator(i).name for i in range(m.nu)]
+        mujoco.mj_forward(m, self.data)
+
+    def joint_state(self):
+        """Plain-Python version of sensor_msgs/JointState (minus the header)."""
+        d = self.data
+        return {
+            "name": list(self.joint_names),
+            "position": [float(d.qpos[a]) for a in self._qadr],
+            "velocity": [float(d.qvel[a]) for a in self._dadr],
+            "effort": [float(d.qfrc_actuator[a]) for a in self._dadr],
+        }
+
+
+# ---------------------------------------------------------------- drone
+class DroneSim(_SimBase):
+    """A free-flying body (e.g. Menagerie's Skydio X2) with an IMU site."""
+
+    def __init__(self, xml_path, body="x2", keyframe="hover",
+                 gyro="body_gyro", accel="body_linacc", quat="body_quat"):
+        super().__init__(xml_path)
+        m, d = self.model, self.data
+        if keyframe is not None:
+            mujoco.mj_resetDataKeyframe(m, d, m.key(keyframe).id)
+        self._target_time = float(d.time)
+        self.body_id = m.body(body).id
+        self._sensors = {"gyro": gyro, "accel": accel, "quat": quat}
+        mujoco.mj_forward(m, d)
+
+    def odometry(self):
+        """Plain-Python nav_msgs/Odometry: pose in the world, twist in the BODY frame."""
+        m, d, b = self.model, self.data, self.body_id
+        vel = np.zeros(6)  # [angular(3), linear(3)], body frame because flg_local=1
+        mujoco.mj_objectVelocity(m, d, mujoco.mjtObj.mjOBJ_XBODY, b, vel, 1)
+        return {
+            "position": [float(v) for v in d.xpos[b]],
+            "orientation_xyzw": quat_wxyz_to_xyzw(d.xquat[b]),
+            "linear_velocity_body": [float(v) for v in vel[3:]],
+            "angular_velocity_body": [float(v) for v in vel[:3]],
+        }
+
+    def imu(self):
+        """Plain-Python sensor_msgs/Imu, read from the model's sensors."""
+        s = {k: self.data.sensor(name).data for k, name in self._sensors.items()}
+        return {
+            "orientation_xyzw": quat_wxyz_to_xyzw(s["quat"]),
+            "angular_velocity": [float(v) for v in s["gyro"]],
+            "linear_acceleration": [float(v) for v in s["accel"]],
+        }</code></pre>
+
+<p>The pieces worth a closer look:</p>
+<ul>
+<li><strong><code>quat_wxyz_to_xyzw</code></strong> exists because MuJoCo orders quaternions <code>[w, x, y, z]</code> while
+ROS messages have fields <code>x, y, z, w</code>. More on that below.</li>
+<li><strong><code>sim_time_to_stamp</code></strong> splits <code>data.time</code> into whole seconds and nanoseconds, the two
+integer fields of a ROS time stamp (<code>builtin_interfaces/msg/Time</code>). Working in integer nanoseconds avoids
+floating-point surprises such as <code>nanosec = 1000000000</code>.</li>
+<li><strong><code>advance(duration)</code></strong> keeps a running <em>target time</em> and steps until
+<code>data.time</code> reaches it. If the bridge period (say 10 ms) is not an exact multiple of the timestep, the
+rounding errors do not pile up: simulated time never drifts away from "number of ticks × period".</li>
+<li><strong><code>set_ctrl</code></strong> checks the length and clips to <code>ctrlrange</code>. Commands come from other
+programs over the network; never trust them blindly.</li>
+<li><strong><code>ArmSim.joint_state</code></strong> reads one number per hinge/slide joint using the address arrays
+<code>jnt_qposadr</code> and <code>jnt_dofadr</code> (lesson <a href="03-03-generalized-coords.html">3.3</a>). The
+"effort" is <code>data.qfrc_actuator</code>: the generalized force the actuators apply at each joint (N·m for hinges).
+Converting to <code>float</code> matters because ROS message fields reject NumPy scalar types in some cases.</li>
+<li><strong><code>DroneSim.odometry</code></strong> uses <code>mj_objectVelocity</code> with <code>flg_local=1</code> to get
+the velocity in the <em>body</em> frame. That is what the <code>twist</code> of a <code>nav_msgs/Odometry</code> message
+means (it is expressed in the <code>child_frame_id</code> frame), whereas the <code>pose</code> is in the world/odom
+frame. <code>mjOBJ_XBODY</code> means "the body's own frame" (<code>mjOBJ_BODY</code> would use its centre-of-mass
+frame).</li>
+</ul>
+
+<h3>Testing it without ROS</h3>
+<p>This script does exactly what the ROS node will do — tick every 10 ms, apply the latest command, advance, read state
+— except that the "timer" is a <code>for</code> loop. It also checks the body-frame velocity against a hand computation
+and the quaternion conversion:</p>
+
+<pre data-file="examples/ch14/test_bridge_core.py"><code class="language-python">"""Exercise the ROS-free core of the bridge exactly as the ROS node would.
+
+The 'timer' here is a plain for-loop: every 10 ms of simulated time we
+(1) apply the latest command, (2) advance the sim, (3) read what we'd publish.
+"""
+from pathlib import Path
+
+import numpy as np
+
+from bridge_core import ArmSim, DroneSim, quat_wxyz_to_xyzw, sim_time_to_stamp
+
+HERE = Path(__file__).resolve().parent
+MENAGERIE = Path(__file__).resolve().parents[2] / "third_party" / "mujoco_menagerie"
+
+PERIOD = 0.01  # 100 Hz bridge rate
+
+# --- arm: what /joint_states would contain -------------------------------
+arm = ArmSim(HERE / "two_link_arm.xml")
+print("joints:", arm.joint_names, " actuators:", arm.actuator_names)
+arm.set_ctrl([0.8, -1.2])          # as if a Float64MultiArray arrived
+for tick in range(1, 201):          # 2 seconds
+    arm.advance(PERIOD)
+    if tick % 50 == 0:
+        js = arm.joint_state()
+        sec, nsec = sim_time_to_stamp(arm.time)
+        pos = np.round(js["position"], 3)
+        print(f"/clock {sec}.{nsec:09d}  position={pos}  effort={np.round(js['effort'], 2)}")
+
+try:
+    arm.set_ctrl([0.1, 0.2, 0.3])   # wrong length -&gt; clear error, not a crash later
+except ValueError as e:
+    print("ValueError:", e)
+
+# --- drone: what /odom and /imu would contain ------------------------------
+drone = DroneSim(MENAGERIE / "skydio_x2" / "scene.xml")
+drone.advance(1.0)
+odom, imu = drone.odometry(), drone.imu()
+print("odom position   :", np.round(odom["position"], 3))
+print("odom orientation:", np.round(odom["orientation_xyzw"], 3), "(x, y, z, w)")
+print("imu accel       :", np.round(imu["linear_acceleration"], 2))
+
+# sanity check: body-frame linear velocity == R^T * (world velocity of the free joint)
+drone.data.qvel[:3] = [1.0, 0.0, 0.0]   # push it along world +x ...
+drone.data.qvel[3:] = [0.0, 0.0, 0.5]   # ... while yawing
+drone.advance(0.5)
+R = drone.data.xmat[drone.body_id].reshape(3, 3)
+v_world = drone.data.qvel[:3]
+print("twist linear (body):", np.round(drone.odometry()["linear_velocity_body"], 4))
+print("R^T @ v_world       :", np.round(R.T @ v_world, 4))
+print("wxyz [1,0,0,0] -&gt; xyzw", quat_wxyz_to_xyzw([1, 0, 0, 0]))</code></pre>
+<pre class="output">joints: ['shoulder', 'elbow']  actuators: ['shoulder', 'elbow']
+/clock 0.500000000  position=[ 0.869 -1.183]  effort=[-2.75 -0.69]
+/clock 1.000000000  position=[ 0.87  -1.182]  effort=[-2.79 -0.7 ]
+/clock 1.500000000  position=[ 0.87  -1.182]  effort=[-2.79 -0.7 ]
+/clock 2.000000000  position=[ 0.87  -1.182]  effort=[-2.79 -0.7 ]
+ValueError: expected 2 commands, got shape (3,)
+odom position   : [0.  0.  0.3]
+odom orientation: [0. 0. 0. 1.] (x, y, z, w)
+imu accel       : [0.   0.   9.81]
+twist linear (body): [ 0.9646 -0.2415  0.0021]
+R^T @ v_world       : [ 0.9646 -0.2415  0.0021]
+wxyz [1,0,0,0] -&gt; xyzw [0.0, 0.0, 0.0, 1.0]</pre>
+
+<p>What happened: the arm settles near the commanded <code>[0.8, -1.2]</code> rad within half a second. It stays about
+0.07 rad short at the shoulder because a pure position servo needs an error to produce the torque that holds the arm
+against gravity — the "effort" column shows that holding torque. A wrong-length command produces a clear
+<code>ValueError</code> instead of corrupting <code>data.ctrl</code>. The Skydio X2 from Menagerie (loaded from
+<code>third_party/mujoco_menagerie</code>; <code>pip install mujoco-menagerie</code> is an alternative) hovers at its
+<code>hover</code> keyframe, its accelerometer reads +9.81 m/s² upward exactly like a real IMU at rest, and the
+body-frame velocity from <code>mj_objectVelocity</code> matches <code>Rᵀ·v</code>.</p>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div>
+<p>Everything that can go wrong with the physics (wrong joint order, wrong frames, wrong units, clipping) is now tested
+on your laptop. When you move to Ubuntu, the only new things are ROS plumbing — and ROS has excellent command-line
+tools (<code>ros2 topic echo</code>, <code>ros2 topic hz</code>) for checking plumbing.</p></div>
+
+<h2>The ROS 2 wrapper: <code>arm_bridge_node.py</code></h2>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p><strong>Not executed by the author — requires ROS 2 Jazzy on Ubuntu 24.04.</strong> The code follows the Jazzy
+<code>rclpy</code> API and the patterns of the official ROS 2 examples. The author ran its callbacks against stand-in
+("fake") ROS classes to catch typos, which proves the MuJoCo side and the message filling, but not the real ROS
+transport. If something does not work on your machine, the ROS CLI tools below will tell you where.</p></div>
+
+<pre data-file="examples/ch14/arm_bridge_node.py"><code class="language-python"># check_site: skip  (needs rclpy = ROS 2 Jazzy on Ubuntu 24.04)
+# NOT EXECUTED BY THE AUTHOR: written against the ROS 2 Jazzy rclpy API.
+"""Minimal MuJoCo &lt;-&gt; ROS 2 bridge for a fixed-base arm.
+
+Publishes  /clock         rosgraph_msgs/msg/Clock      (simulated time)
+           /joint_states  sensor_msgs/msg/JointState
+Subscribes /joint_commands std_msgs/msg/Float64MultiArray -&gt; data.ctrl
+
+Run (Ubuntu 24.04, ROS 2 Jazzy, venv from lesson 14.2):
+    source /opt/ros/jazzy/setup.bash
+    source .venv/bin/activate
+    python3 arm_bridge_node.py            # add --viewer for a MuJoCo window
+"""
+import sys
+from pathlib import Path
+
+import rclpy
+from builtin_interfaces.msg import Time
+from rclpy.executors import ExternalShutdownException
+from rclpy.node import Node
+from rosgraph_msgs.msg import Clock
+from sensor_msgs.msg import JointState
+from std_msgs.msg import Float64MultiArray
+
+from bridge_core import ArmSim, sim_time_to_stamp
+
+HERE = Path(__file__).resolve().parent
+
+
+def stamp(t):
+    sec, nanosec = sim_time_to_stamp(t)
+    return Time(sec=sec, nanosec=nanosec)
+
+
+class ArmBridge(Node):
+    def __init__(self, use_viewer=False):
+        super().__init__("mujoco_arm_bridge")
+        self.declare_parameter("rate_hz", 100.0)
+        self.period = 1.0 / self.get_parameter("rate_hz").value
+
+        self.sim = ArmSim(HERE / "two_link_arm.xml")
+        self.pending_cmd = None  # latest command, applied at the next tick
+
+        self.clock_pub = self.create_publisher(Clock, "/clock", 10)
+        self.js_pub = self.create_publisher(JointState, "/joint_states", 10)
+        self.create_subscription(Float64MultiArray, "/joint_commands", self.on_command, 10)
+        # This node IS the clock source: its timer must run on wall time,
+        # so never start it with use_sim_time:=true.
+        self.timer = self.create_timer(self.period, self.on_tick)
+
+        self.viewer = None
+        if use_viewer:
+            import mujoco.viewer
+            self.viewer = mujoco.viewer.launch_passive(self.sim.model, self.sim.data)
+
+        self.get_logger().info(f"joints {self.sim.joint_names}, bridge at {1 / self.period:.0f} Hz")
+
+    def on_command(self, msg):
+        if len(msg.data) != self.sim.model.nu:
+            self.get_logger().warn(f"need {self.sim.model.nu} values, got {len(msg.data)}")
+            return
+        self.pending_cmd = list(msg.data)
+
+    def on_tick(self):
+        if self.pending_cmd is not None:
+            self.sim.set_ctrl(self.pending_cmd)
+            self.pending_cmd = None
+        self.sim.advance(self.period)
+
+        now = stamp(self.sim.time)
+        self.clock_pub.publish(Clock(clock=now))
+
+        js = self.sim.joint_state()
+        msg = JointState()
+        msg.header.stamp = now
+        msg.name = js["name"]
+        msg.position = js["position"]
+        msg.velocity = js["velocity"]
+        msg.effort = js["effort"]
+        self.js_pub.publish(msg)
+
+        if self.viewer is not None:
+            if self.viewer.is_running():
+                self.viewer.sync()
+            else:
+                raise SystemExit  # window closed -&gt; stop the node
+
+
+def main():
+    rclpy.init()
+    node = ArmBridge(use_viewer="--viewer" in sys.argv)
+    try:
+        rclpy.spin(node)
+    except (KeyboardInterrupt, ExternalShutdownException, SystemExit):
+        pass
+    finally:
+        if node.viewer is not None:
+            node.viewer.close()
+        node.destroy_node()
+        rclpy.try_shutdown()
+
+
+if __name__ == "__main__":
+    main()</code></pre>
+
+<p>Walking through it:</p>
+<ol>
+<li><strong>The class inherits from <code>Node</code></strong> and gives itself a name with
+<code>super().__init__("mujoco_arm_bridge")</code>. (A class that "inherits" gets all the abilities of its parent — here
+creating publishers, timers and so on — and adds its own.)</li>
+<li><strong>A parameter</strong> <code>rate_hz</code> (default 100) sets the bridge period. Override it at start-up with
+<code>--ros-args -p rate_hz:=200.0</code>.</li>
+<li><strong>Two publishers</strong> (<code>/clock</code>, <code>/joint_states</code>) and <strong>one subscription</strong>
+(<code>/joint_commands</code>), each with queue depth 10 and default QoS (reliable).</li>
+<li><strong>The subscription callback only stores the command.</strong> It does not touch <code>data</code>. The timer
+callback applies it at the start of the next tick. That keeps all MuJoCo access in one place.</li>
+<li><strong>The timer callback</strong> does one bridge tick: apply command → <code>advance(period)</code> → publish
+<code>/clock</code> and <code>/joint_states</code> stamped with the <em>simulated</em> time → optionally sync the viewer.</li>
+<li><strong><code>main()</code></strong> is the standard rclpy lifecycle: <code>rclpy.init()</code>, create the node,
+<code>rclpy.spin(node)</code> (process callbacks until shut down), then clean up. Catching
+<code>KeyboardInterrupt</code> and <code>ExternalShutdownException</code> makes <kbd>Ctrl</kbd>+<kbd>C</kbd> exit quietly.</li>
+</ol>
+
+<h3>Running it on Ubuntu</h3>
+<p>Terminal 1 (with the environment from lesson <a href="14-02-ubuntu-ros-python.html">14.2</a>):</p>
+<pre><code class="language-bash">source /opt/ros/jazzy/setup.bash
+source ~/mujoco_course/.venv/bin/activate
+cd ~/mujoco_course/examples/ch14
+python arm_bridge_node.py --viewer</code></pre>
+<p>Terminal 2 (ROS sourced; no venv needed for the CLI tools):</p>
+<pre><code class="language-bash">ros2 topic list                      # expect /clock, /joint_states, /joint_commands
+ros2 topic hz /clock                 # about 100 Hz
+ros2 topic echo /joint_states --once
+ros2 topic pub --once /joint_commands std_msgs/msg/Float64MultiArray "{data: [0.8, -1.2]}"</code></pre>
+<p>After the <code>pub</code> command the arm in the MuJoCo window swings to the new pose and the positions in
+<code>/joint_states</code> follow — the same numbers as in the test above.</p>
+
+<h3>Real time, and what <code>/clock</code> is for</h3>
+<p>The ROS timer fires every 10 ms of <em>wall-clock</em> time, and each tick advances the simulation by 10 ms of
+<em>simulated</em> time, so the simulation runs in real time — as long as a tick takes less than 10 ms to compute. If
+the physics is too slow (a big model, a slow laptop), ticks pile up and the simulation runs slower than real time. That
+is not an error: because everyone with <code>use_sim_time:=true</code> follows <code>/clock</code>, controllers and
+time stamps stay consistent with the simulation; things just happen in slow motion. Lesson
+<a href="04-03-real-time.html">4.3</a> discussed the same idea without ROS.</p>
+
+<h3>Threads: why there is no lock</h3>
+<p><code>rclpy.spin(node)</code> uses a <strong>single-threaded executor</strong>: it runs one callback at a time, so
+<code>on_command</code> can never run while <code>on_tick</code> is stepping <code>data</code>. That is why this node needs
+no lock. If you later switch to a <code>MultiThreadedExecutor</code>, run the physics in your own thread, or touch
+<code>data</code> from a GUI, protect every access to <code>model</code>/<code>data</code> with a
+<code>threading.Lock</code>. MuJoCo itself does no locking for you.</p>
+
+<div class="callout tip"><div class="callout-title">Tip</div>
+<p>The optional passive viewer (lesson <a href="04-02-passive-viewer.html">4.2</a>) runs its rendering in a background
+thread of its own, but it only copies the state during <code>viewer.sync()</code>, which we call from the timer
+callback. So the viewer and the physics never read and write <code>data</code> at the same moment. Closing the window
+stops the node.</p></div>
+
+<h2>Quaternions: the bug every bridge has once</h2>
+
+<p>Here is the mistake in its purest form. A body yawed by 90° has MuJoCo quaternion
+<code>[0.7071, 0, 0, 0.7071]</code>. Copy those four numbers in order into a ROS <code>x, y, z, w</code> message and ROS
+receives a <em>different rotation</em>. SciPy uses the same scalar-last order as ROS, so it can show us what ROS would
+see:</p>
+
+<pre data-file="examples/ch14/quat_order_mistake.py"><code class="language-python">"""The #1 bridge bug: copying a MuJoCo quaternion into a ROS message without reordering.
+
+SciPy, like ROS, stores quaternions scalar-LAST (x, y, z, w), so it shows what ROS would think.
+"""
+import mujoco
+import numpy as np
+from scipy.spatial.transform import Rotation
+
+from bridge_core import quat_wxyz_to_xyzw
+
+q_mj = np.zeros(4)
+mujoco.mju_euler2Quat(q_mj, np.radians([0, 0, 90]), "xyz")   # yaw 90 deg, MuJoCo order w,x,y,z
+print("MuJoCo quat [w x y z]  :", q_mj.round(4))
+
+wrong = list(q_mj)                    # BUG: copied as-is into x, y, z, w
+right = quat_wxyz_to_xyzw(q_mj)       # reordered
+
+for label, q in [("wrong (copied)", wrong), ("right (reordered)", right)]:
+    r = Rotation.from_quat(q)         # SciPy expects x, y, z, w -- just like ROS
+    print(f"{label:18s} x,y,z,w={np.round(q, 4)}  euler xyz (deg) = {r.as_euler('xyz', degrees=True).round(1)}")</code></pre>
+<pre class="output">MuJoCo quat [w x y z]  : [0.7071 0.     0.     0.7071]
+wrong (copied)     x,y,z,w=[0.7071 0.     0.     0.7071]  euler xyz (deg) = [90.  0.  0.]
+right (reordered)  x,y,z,w=[0.     0.     0.7071 0.7071]  euler xyz (deg) = [ 0.  0. 90.]</pre>
+
+<p>The copied quaternion is a 90° <em>roll</em> instead of a 90° yaw. Nothing crashes: RViz happily draws your robot
+lying on its side, and an estimator happily fuses a nonsense orientation. The fix is one function, used everywhere, and
+the reverse conversion (<code>quat_xyzw_to_wxyz</code>) for anything flowing from ROS into MuJoCo, such as a target
+pose.</p>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p>Identity is the dangerous test case: <code>[1, 0, 0, 0]</code> copied into <code>x, y, z, w</code> gives
+<code>x = 1, w = 0</code>, a 180° flip — but a <em>valid</em> quaternion, so no library complains. Always test bridges with
+a non-trivial rotation.</p></div>
+
+<h2>The drone variant: Odometry, Imu and tf</h2>
+
+<p>For a free-flying robot there are no joint states to speak of. A drone bridge publishes instead:</p>
+<ul>
+<li><code>/odom</code> (<code>nav_msgs/msg/Odometry</code>): pose of <code>base_link</code> in the <code>odom</code> frame,
+plus its twist expressed in <code>base_link</code>.</li>
+<li>a tf transform <code>odom → base_link</code> with the same pose, so RViz and other nodes can look it up.</li>
+<li><code>/imu</code> (<code>sensor_msgs/msg/Imu</code>): orientation, angular velocity (gyro) and linear acceleration
+(accelerometer) from the MJCF sensors of the X2 model.</li>
+</ul>
+<p>and it accepts four motor thrusts (newtons) on <code>/motor_thrusts</code>. Same warning as before: <strong>not
+executed by the author — requires ROS 2 Jazzy</strong>.</p>
+
+<pre data-file="examples/ch14/drone_bridge_node.py"><code class="language-python"># check_site: skip  (needs rclpy = ROS 2 Jazzy on Ubuntu 24.04)
+# NOT EXECUTED BY THE AUTHOR: written against the ROS 2 Jazzy rclpy API.
+"""MuJoCo &lt;-&gt; ROS 2 bridge for a quadrotor (Menagerie Skydio X2).
+
+Publishes  /clock  rosgraph_msgs/msg/Clock
+           /odom   nav_msgs/msg/Odometry   (pose in 'odom', twist in 'base_link')
+           /imu    sensor_msgs/msg/Imu     (frame 'base_link')
+           tf      odom -&gt; base_link
+Subscribes /motor_thrusts std_msgs/msg/Float64MultiArray  (4 thrusts in newtons)
+"""
+from pathlib import Path
+
+import rclpy
+from builtin_interfaces.msg import Time
+from geometry_msgs.msg import TransformStamped
+from nav_msgs.msg import Odometry
+from rclpy.executors import ExternalShutdownException
+from rclpy.node import Node
+from rosgraph_msgs.msg import Clock
+from sensor_msgs.msg import Imu
+from std_msgs.msg import Float64MultiArray
+from tf2_ros import TransformBroadcaster
+
+from bridge_core import DroneSim, sim_time_to_stamp
+
+MENAGERIE = Path(__file__).resolve().parents[2] / "third_party" / "mujoco_menagerie"
+
+
+def stamp(t):
+    sec, nanosec = sim_time_to_stamp(t)
+    return Time(sec=sec, nanosec=nanosec)
+
+
+def set_xyz(vec_msg, values):
+    vec_msg.x, vec_msg.y, vec_msg.z = (float(v) for v in values)
+
+
+def set_quat(q_msg, xyzw):
+    q_msg.x, q_msg.y, q_msg.z, q_msg.w = (float(v) for v in xyzw)
+
+
+class DroneBridge(Node):
+    def __init__(self):
+        super().__init__("mujoco_drone_bridge")
+        self.sim = DroneSim(MENAGERIE / "skydio_x2" / "scene.xml")
+        self.period = self.sim.model.opt.timestep  # X2 model: 0.01 s -&gt; 100 Hz
+        self.pending_cmd = None
+
+        self.clock_pub = self.create_publisher(Clock, "/clock", 10)
+        self.odom_pub = self.create_publisher(Odometry, "/odom", 10)
+        self.imu_pub = self.create_publisher(Imu, "/imu", 10)
+        self.tf_broadcaster = TransformBroadcaster(self)
+        self.create_subscription(Float64MultiArray, "/motor_thrusts", self.on_command, 10)
+        self.create_timer(self.period, self.on_tick)
+
+    def on_command(self, msg):
+        if len(msg.data) == 4:
+            self.pending_cmd = list(msg.data)
+
+    def on_tick(self):
+        if self.pending_cmd is not None:
+            self.sim.set_ctrl(self.pending_cmd)
+            self.pending_cmd = None
+        self.sim.advance(self.period)
+        now = stamp(self.sim.time)
+        self.clock_pub.publish(Clock(clock=now))
+
+        o = self.sim.odometry()
+        odom = Odometry()
+        odom.header.stamp = now
+        odom.header.frame_id = "odom"
+        odom.child_frame_id = "base_link"
+        set_xyz(odom.pose.pose.position, o["position"])
+        set_quat(odom.pose.pose.orientation, o["orientation_xyzw"])
+        set_xyz(odom.twist.twist.linear, o["linear_velocity_body"])
+        set_xyz(odom.twist.twist.angular, o["angular_velocity_body"])
+        self.odom_pub.publish(odom)
+
+        tf = TransformStamped()
+        tf.header = odom.header
+        tf.child_frame_id = "base_link"
+        set_xyz(tf.transform.translation, o["position"])
+        set_quat(tf.transform.rotation, o["orientation_xyzw"])
+        self.tf_broadcaster.sendTransform(tf)
+
+        i = self.sim.imu()
+        imu = Imu()
+        imu.header.stamp = now
+        imu.header.frame_id = "base_link"
+        set_quat(imu.orientation, i["orientation_xyzw"])
+        set_xyz(imu.angular_velocity, i["angular_velocity"])
+        set_xyz(imu.linear_acceleration, i["linear_acceleration"])
+        self.imu_pub.publish(imu)
+
+
+def main():
+    rclpy.init()
+    node = DroneBridge()
+    try:
+        rclpy.spin(node)
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass
+    finally:
+        node.destroy_node()
+        rclpy.try_shutdown()
+
+
+if __name__ == "__main__":
+    main()</code></pre>
+
+<p>Two small helpers, <code>set_xyz</code> and <code>set_quat</code>, keep the message filling readable and make the
+quaternion order explicit at the one place where it matters. The period is the X2 model's own timestep (0.01 s), so
+each tick is exactly one <code>mj_step</code>. The IMU site sits 2 cm above the body origin; for a real IMU you would
+publish a static transform <code>base_link → imu_link</code> and stamp the IMU message with <code>imu_link</code>.</p>
+
+<p>Try it from a second terminal (hover thrust for the X2 is about 3.25 N per motor; a little more makes it climb):</p>
+<pre><code class="language-bash">ros2 topic echo /odom --once
+ros2 topic pub --rate 10 /motor_thrusts std_msgs/msg/Float64MultiArray "{data: [3.4, 3.4, 3.4, 3.4]}"
+ros2 run tf2_ros tf2_echo odom base_link</code></pre>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>This is the setup for testing a controller from chapter <a href="11-05-position-waypoints.html">11</a> — or an RL
+policy from chapter <a href="13-04-sb3-ppo.html">13</a> — as a separate ROS node: subscribe to <code>/odom</code> and
+<code>/imu</code>, publish <code>/motor_thrusts</code>. The bridge stays dumb; all the intelligence lives in nodes that
+could later talk to a real flight stack instead.</p></div>
+
+<div class="callout ros2"><div class="callout-title">Looking ahead to ROS 2</div>
+<p>Once this works, natural next steps are: a launch file that starts the bridge together with
+<code>robot_state_publisher</code> (lesson <a href="14-04-urdf-mjcf.html">14.4</a> provides the URDF), RViz with
+<code>use_sim_time:=true</code>, and recording runs with <code>ros2 bag record -a</code>. For arms, lesson
+<a href="14-05-ros2-control.html">14.5</a> replaces this hand-written node with mujoco_ros2_control.</p></div>
+
+<h2>Summary</h2>
+<ul>
+<li>Put all MuJoCo logic in a ROS-free class (<code>ArmSim</code>, <code>DroneSim</code>) and test it with plain
+scripts.</li>
+<li>The ROS node: one timer (wall clock) that applies the latest command, advances the sim by one period, and
+publishes <code>/clock</code> plus state messages stamped with <em>simulated</em> time.</li>
+<li>Subscriptions only store commands; MuJoCo is touched in one callback, so the single-threaded executor needs no
+lock.</li>
+<li>Reorder quaternions: MuJoCo <code>[w, x, y, z]</code> → ROS <code>x, y, z, w</code>; test with a non-trivial
+rotation.</li>
+<li><code>Odometry</code>: pose in the world/odom frame, twist in the body frame
+(<code>mj_objectVelocity(..., mjOBJ_XBODY, ..., flg_local=1)</code>).</li>
+</ul>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>A teammate moves <code>sim.set_ctrl(msg.data)</code> into
+the subscription callback "to reduce latency". With the default executor, is that a race condition? Is it still a
+good idea?</p>
+<details class="solution"><summary>Show Solution</summary><p>With the single-threaded executor it is not a race: callbacks
+never overlap. It is still worse design: MuJoCo is now touched in two places, and the day someone switches to a
+multi-threaded executor it becomes a real race. The latency gain is at most one bridge period.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>The bridge period is 0.01 s and the model timestep 0.003 s.
+How many <code>mj_step</code> calls does <code>advance(0.01)</code> make on the first three ticks, and why does the
+time not drift?</p>
+<details class="solution"><summary>Show Solution</summary><p><code>advance</code> keeps stepping while
+<code>time &lt; target − dt/2</code>. Tick 1 (target 0.010, threshold 0.0085): 0.003, 0.006, 0.009 → <strong>3
+steps</strong>, ends at 0.009. Tick 2 (target 0.020, threshold 0.0185): 0.012, 0.015, 0.018, 0.021 → <strong>4
+steps</strong> (0.018 is still below 0.0185), ends at 0.021. Tick 3 (target 0.030): 0.024, 0.027, 0.030 → <strong>3
+steps</strong>. Because each tick aims at the absolute target <code>k × 0.01</code>, the simulated time always stays
+within half a timestep of it; a fixed "3 steps per tick" would instead lose 1 ms every tick.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>In RViz your drone appears upside down whenever it is level,
+but rotates "correctly" when it yaws. What is the bug?</p>
+<details class="solution"><summary>Show Solution</summary><p>The quaternion was copied without reordering. Level
+attitude is MuJoCo <code>[1, 0, 0, 0]</code>, which, copied into <code>x, y, z, w</code>, becomes a 180° rotation about x
+— upside down. Use <code>quat_wxyz_to_xyzw</code>.</p></details></div>
+
+<div class="question"><p><strong>Question #4</strong></p><p>Write a function <code>joint_state_for(sim, names)</code> that
+returns the <code>joint_state()</code> dictionary but only for the joints listed in <code>names</code>, in that order
+(ROS consumers often expect a specific order). Test it with <code>["elbow", "shoulder"]</code>.</p>
+<details class="solution"><summary>Show Solution</summary>
+<pre><code class="language-python">def joint_state_for(sim, names):
+    js = sim.joint_state()
+    idx = [js["name"].index(n) for n in names]   # ValueError if a name is missing
+    return {key: [js[key][i] for i in idx] for key in js}
+
+# from bridge_core import ArmSim; sim = ArmSim("two_link_arm.xml")
+# joint_state_for(sim, ["elbow", "shoulder"])["name"]  ->  ['elbow', 'shoulder']</code></pre>
+<p>Using names instead of positions makes the bridge robust when the MJCF gains a joint (for example a gripper)
+earlier in the tree.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

@@ -1,0 +1,390 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="2.6">
+<article class="lesson">
+
+<p>In <a href="02-04-bodies-tree.html">lesson 2.4</a> you learned that a body without a joint is welded to its parent.
+A <strong>joint</strong> removes that weld in a controlled way: it says how a body is allowed to move relative to its
+parent. A door gets one hinge, a drawer one slide, a shoulder a ball joint, and a drone a free joint. This lesson covers
+the four joint types, how many numbers each one adds to the simulation state, and the attributes that make joints behave
+like real hardware: limits, damping, springs, friction and armature.</p>
+
+<h2>Where a joint lives</h2>
+
+<p>A joint is written <em>inside the child body</em> and connects that body to its parent. You never write "joint
+between A and B" as in URDF; the tree already says who the parent is:</p>
+
+<pre><code class="language-xml">&lt;body name="upper_arm" pos="0 0 1"&gt;
+  &lt;joint name="shoulder" type="hinge" axis="0 1 0"/&gt;   &lt;!-- upper_arm moves relative to its parent --&gt;
+  &lt;geom .../&gt;
+&lt;/body&gt;</code></pre>
+
+<p>The joint's <code>pos</code> (where the pivot is) and <code>axis</code> (which way it turns or slides) are written in
+the <strong>body's own frame</strong>. Both have defaults: <code>pos="0 0 0"</code> (the body's origin) and
+<code>axis="0 0 1"</code> (the body's z axis). A very common layout, used below, is to put the body's origin at the
+pivot so the joint needs no <code>pos</code> at all.</p>
+
+<h2>The four joint types</h2>
+
+<table>
+<tr><th>type</th><th>Motion</th><th>Degrees of freedom</th><th>qpos numbers (nq)</th><th>qvel numbers (nv)</th></tr>
+<tr><td><code>hinge</code> (default)</td><td>rotation about <code>axis</code></td><td>1</td><td>1: angle in radians</td><td>1</td></tr>
+<tr><td><code>slide</code></td><td>translation along <code>axis</code></td><td>1</td><td>1: distance in metres</td><td>1</td></tr>
+<tr><td><code>ball</code></td><td>any rotation about <code>pos</code></td><td>3</td><td>4: a quaternion</td><td>3: angular velocity</td></tr>
+<tr><td><code>free</code></td><td>any position and orientation</td><td>6</td><td>7: x, y, z + quaternion</td><td>6: linear + angular velocity</td></tr>
+</table>
+
+<p>Each joint adds numbers to the simulation state: positions to <code>data.qpos</code> (<code>model.nq</code> of them)
+and velocities to <code>data.qvel</code> (<code>model.nv</code>). For hinges and slides the two counts are equal. For
+ball and free joints they differ because orientation is stored as a 4-number quaternion, while angular velocity needs
+only 3 numbers. Let's confirm by compiling one body with each kind of joint:</p>
+
+<pre data-file="examples/ch02/joint_dofs.py"><code class="language-python">"""How many numbers does each joint type add to qpos (nq) and qvel (nv)? (lesson 2.6)"""
+import mujoco
+
+TEMPLATE = '&lt;mujoco&gt;&lt;worldbody&gt;&lt;body&gt;{joints}&lt;geom size="0.1"/&gt;&lt;/body&gt;&lt;/worldbody&gt;&lt;/mujoco&gt;'
+
+for joints in ['',
+               '&lt;joint type="hinge"/&gt;',
+               '&lt;joint type="slide"/&gt;',
+               '&lt;joint type="ball"/&gt;',
+               '&lt;joint type="free"/&gt;',
+               '&lt;freejoint/&gt;',
+               '&lt;joint type="hinge"/&gt;&lt;joint type="slide"/&gt;']:
+    model = mujoco.MjModel.from_xml_string(TEMPLATE.format(joints=joints))
+    label = joints or "(no joint)"
+    print(f"{label:42s} nq = {model.nq}  nv = {model.nv}  qpos0 = {model.qpos0}")</code></pre>
+
+<pre class="output">(no joint)                                 nq = 0  nv = 0  qpos0 = []
+&lt;joint type="hinge"/&gt;                      nq = 1  nv = 1  qpos0 = [0.]
+&lt;joint type="slide"/&gt;                      nq = 1  nv = 1  qpos0 = [0.]
+&lt;joint type="ball"/&gt;                       nq = 4  nv = 3  qpos0 = [1. 0. 0. 0.]
+&lt;joint type="free"/&gt;                       nq = 7  nv = 6  qpos0 = [0. 0. 0. 1. 0. 0. 0.]
+&lt;freejoint/&gt;                               nq = 7  nv = 6  qpos0 = [0. 0. 0. 1. 0. 0. 0.]
+&lt;joint type="hinge"/&gt;&lt;joint type="slide"/&gt; nq = 2  nv = 2  qpos0 = [0. 0.]</pre>
+
+<p><code>qpos0</code> is the joint's starting value: 0 for hinges and slides, the identity quaternion
+[1, 0, 0, 0] for a ball, and for a free joint the body's own position and orientation from the XML. Two more facts from
+the output: <code>&lt;freejoint/&gt;</code> is simply a shorthand for <code>&lt;joint type="free"/&gt;</code>, and a body
+may have several joints (the hinge plus slide gives 2 DOF). <a href="03-03-generalized-coords.html">Lesson 3.3</a>
+explains how all these numbers are laid out in <code>qpos</code> and <code>qvel</code>.</p>
+
+<h2>A pendulum</h2>
+
+<p>The simplest interesting joint model: a rod with a ball on the end, hinged to the world at a height of 1 m. The rod
+is written pointing along +x, so at the starting angle (0) it is horizontal and gravity will make it swing:</p>
+
+<pre data-file="examples/ch02/pendulum.xml"><code class="language-xml">&lt;mujoco model="pendulum"&gt;
+  &lt;!-- Lesson 2.6: a rod with a ball on the end, hinged at a fixed pivot.
+       At qpos = 0 the rod is horizontal, so gravity makes it swing. --&gt;
+  &lt;worldbody&gt;
+    &lt;light pos="0 -1 3" dir="0 0.3 -1"/&gt;
+    &lt;geom type="plane" size="1 1 0.1" rgba="0.85 0.85 0.8 1"/&gt;
+    &lt;!-- a post and an axle to look at; contype/conaffinity 0 = no collisions (lesson 6.2) --&gt;
+    &lt;geom name="post" type="cylinder" fromto="0 0.12 0  0 0.12 1" size="0.02" rgba="0.3 0.3 0.3 1"
+          contype="0" conaffinity="0"/&gt;
+    &lt;geom name="axle" type="cylinder" fromto="0 0 1  0 0.12 1" size="0.01" rgba="0.3 0.3 0.3 1"
+          contype="0" conaffinity="0"/&gt;
+
+    &lt;body name="pole" pos="0 0 1"&gt;
+      &lt;joint name="swing" type="hinge" axis="0 1 0"/&gt;       &lt;!-- rotate about the y axis --&gt;
+      &lt;geom type="capsule" fromto="0 0 0  0.5 0 0" size="0.015" rgba="0.3 0.5 0.9 1"/&gt;
+      &lt;geom type="sphere" pos="0.5 0 0" size="0.05" rgba="0.9 0.3 0.3 1"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;</code></pre>
+
+<pre data-file="examples/ch02/pendulum.py"><code class="language-python">"""Let the pendulum swing and print its angle (lesson 2.6)."""
+from pathlib import Path
+
+import mujoco
+import numpy as np
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "pendulum.xml"))
+data = mujoco.MjData(model)
+print(f"nq = {model.nq}, nv = {model.nv}")
+
+while data.time &lt; 2.0:
+    mujoco.mj_step(model, data)
+    step = round(data.time / model.opt.timestep)
+    if step % 125 == 0:                                 # every 0.25 s
+        angle = np.degrees(data.qpos[0])                # qpos is in radians
+        print(f"t = {data.time:4.2f} s   angle = {angle:6.1f} deg")</code></pre>
+
+<pre class="output">nq = 1, nv = 1
+t = 0.25 s   angle =   37.9 deg
+t = 0.50 s   angle =  126.0 deg
+t = 0.75 s   angle =  178.3 deg
+t = 1.00 s   angle =  156.2 deg
+t = 1.25 s   angle =   72.7 deg
+t = 1.50 s   angle =    6.7 deg
+t = 1.75 s   angle =   12.8 deg
+t = 2.00 s   angle =   87.6 deg</pre>
+
+<p>One position number, one velocity number: a single hinge. The angle starts at 0 (horizontal), passes through about
+90° (hanging straight down) and reaches almost 180° on the other side before swinging back. With no friction or damping
+in the model, it keeps doing this. The sign convention
+is the right-hand rule around the axis: point your right thumb along +y and your fingers curl from +x down
+towards −z, which is why falling gives positive angles.</p>
+
+<p>Open it in the viewer to watch it swing. A double-click on the ball selects it, and <kbd>Ctrl</kbd> + right-drag
+pushes it (as in <a href="00-08-first-viewer.html">lesson 0.8</a>).</p>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p>Forget the <code>axis</code> and the hinge turns about the body's z axis, which here is vertical. The rod then
+spins like a turntable in a horizontal plane, gravity produces no torque about that axis, and the "pendulum" just hangs
+there horizontally forever. If a joint "doesn't move", check its axis first.</p></div>
+
+<div class="callout note"><div class="callout-title">Note</div>
+<p>The post and axle in this model have <code>contype="0" conaffinity="0"</code>, which turns off their collisions.
+Without it, the swinging ball would hit the post. <a href="06-02-collision-filtering.html">Lesson 6.2</a> explains
+these attributes; for now treat the pair as "visual only".</p></div>
+
+<h2>A double pendulum</h2>
+
+<p>Put a second hinged body at the end of the first and you have a double pendulum, the textbook example of chaotic
+motion. The <code>lower</code> body is a child of <code>upper</code>, placed at its tip, with its own hinge:</p>
+
+<pre data-file="examples/ch02/double_pendulum.xml"><code class="language-xml">&lt;mujoco model="double pendulum"&gt;
+  &lt;!-- Lesson 2.6: a second hinged link attached to the end of the first. --&gt;
+  &lt;worldbody&gt;
+    &lt;light pos="0 -1 3" dir="0 0.3 -1"/&gt;
+    &lt;geom type="plane" size="1 1 0.1" rgba="0.85 0.85 0.8 1"/&gt;
+    &lt;!-- a post and an axle to look at; contype/conaffinity 0 = no collisions (lesson 6.2) --&gt;
+    &lt;geom name="post" type="cylinder" fromto="0 0.12 0  0 0.12 1.2" size="0.02" rgba="0.3 0.3 0.3 1"
+          contype="0" conaffinity="0"/&gt;
+    &lt;geom name="axle" type="cylinder" fromto="0 0 1.2  0 0.12 1.2" size="0.01" rgba="0.3 0.3 0.3 1"
+          contype="0" conaffinity="0"/&gt;
+
+    &lt;body name="upper" pos="0 0 1.2"&gt;
+      &lt;joint name="shoulder" type="hinge" axis="0 1 0"/&gt;
+      &lt;geom type="capsule" fromto="0 0 0  0.4 0 0" size="0.02" rgba="0.3 0.5 0.9 1"/&gt;
+
+      &lt;body name="lower" pos="0.4 0 0"&gt;                  &lt;!-- at the end of the upper link --&gt;
+        &lt;joint name="elbow" type="hinge" axis="0 1 0"/&gt;
+        &lt;geom type="capsule" fromto="0 0 0  0.4 0 0" size="0.02" rgba="0.3 0.7 0.4 1"/&gt;
+        &lt;geom type="sphere" pos="0.4 0 0" size="0.04" rgba="0.9 0.3 0.3 1"/&gt;
+      &lt;/body&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;</code></pre>
+
+<pre class="output">loaded examples\ch02\double_pendulum.xml
+bodies: 3   geoms: 6   joints: 2
+nq: 2   nv: 2   timestep: 0.002 s</pre>
+
+<figure><img src="../img/ch02/double_pendulum.png" alt="A double pendulum hanging from a dark post: blue upper link angled up to the left, green lower link angled further up, red ball at the tip" width="640"><figcaption>double_pendulum.xml after 1 s of simulation. Each link has its own hinge; the elbow joint rides along with the upper link.</figcaption></figure>
+
+<p>Two hinges, so <code>nq = nv = 2</code>. This is a two-link robot arm with no motors, and it's what you will
+control in chapter 5. The elbow's axis is written in the <em>lower</em> body's frame, and since that frame moves with the
+upper link, the elbow axis is carried along automatically.</p>
+
+<h2>Making joints realistic</h2>
+
+<p>An ideal hinge has no friction, no stops and no inertia of its own. Real joints have all of these. MuJoCo models them
+with a handful of attributes. To see what each one does, here are six identical pendulums, each with one attribute
+changed:</p>
+
+<pre data-file="examples/ch02/joint_params.xml"><code class="language-xml">&lt;mujoco model="six pendulums"&gt;
+  &lt;!-- Lesson 2.6: six identical pendulums whose hinges differ in one attribute each.
+       All start horizontal (qpos = 0) and fall under gravity. --&gt;
+  &lt;worldbody&gt;
+    &lt;light pos="0 -1 3" dir="0 0.3 -1"/&gt;
+    &lt;geom type="plane" size="1 1.2 0.1" rgba="0.85 0.85 0.8 1"/&gt;
+
+    &lt;body name="plain" pos="0 -0.75 1"&gt;
+      &lt;joint name="plain" axis="0 1 0"/&gt;
+      &lt;geom type="capsule" fromto="0 0 0  0.3 0 0" size="0.01"/&gt;
+      &lt;geom type="sphere" pos="0.3 0 0" size="0.04" rgba="0.6 0.6 0.6 1"/&gt;
+    &lt;/body&gt;
+    &lt;body name="damped" pos="0 -0.45 1"&gt;
+      &lt;joint name="damped" axis="0 1 0" damping="0.02"/&gt;
+      &lt;geom type="capsule" fromto="0 0 0  0.3 0 0" size="0.01"/&gt;
+      &lt;geom type="sphere" pos="0.3 0 0" size="0.04" rgba="0.9 0.3 0.3 1"/&gt;
+    &lt;/body&gt;
+    &lt;body name="spring" pos="0 -0.15 1"&gt;
+      &lt;joint name="spring" axis="0 1 0" stiffness="2" springref="0"/&gt;
+      &lt;geom type="capsule" fromto="0 0 0  0.3 0 0" size="0.01"/&gt;
+      &lt;geom type="sphere" pos="0.3 0 0" size="0.04" rgba="0.95 0.6 0.2 1"/&gt;
+    &lt;/body&gt;
+    &lt;body name="friction" pos="0 0.15 1"&gt;
+      &lt;joint name="friction" axis="0 1 0" frictionloss="0.3"/&gt;
+      &lt;geom type="capsule" fromto="0 0 0  0.3 0 0" size="0.01"/&gt;
+      &lt;geom type="sphere" pos="0.3 0 0" size="0.04" rgba="0.9 0.8 0.2 1"/&gt;
+    &lt;/body&gt;
+    &lt;body name="limited" pos="0 0.45 1"&gt;
+      &lt;joint name="limited" axis="0 1 0" range="-45 45"/&gt;
+      &lt;geom type="capsule" fromto="0 0 0  0.3 0 0" size="0.01"/&gt;
+      &lt;geom type="sphere" pos="0.3 0 0" size="0.04" rgba="0.3 0.7 0.4 1"/&gt;
+    &lt;/body&gt;
+    &lt;body name="armature" pos="0 0.75 1"&gt;
+      &lt;joint name="armature" axis="0 1 0" armature="0.05"/&gt;
+      &lt;geom type="capsule" fromto="0 0 0  0.3 0 0" size="0.01"/&gt;
+      &lt;geom type="sphere" pos="0.3 0 0" size="0.04" rgba="0.3 0.5 0.9 1"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;</code></pre>
+
+<pre data-file="examples/ch02/joint_params.py"><code class="language-python">"""Compare six pendulums that differ in one joint attribute each (lesson 2.6)."""
+from pathlib import Path
+
+import mujoco
+import numpy as np
+
+model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "joint_params.xml"))
+data = mujoco.MjData(model)
+
+names = [model.joint(j).name for j in range(model.njnt)]
+print("angles in degrees")
+print(" t (s) " + "".join(f"{n:&gt;9s}" for n in names))
+
+while data.time &lt; 4.0:
+    mujoco.mj_step(model, data)
+    step = round(data.time / model.opt.timestep)
+    if step % 250 == 0:                                   # every 0.5 s
+        angles = np.degrees(data.qpos)                    # one hinge = one qpos each
+        print(f"{data.time:5.1f}  " + "".join(f"{a:9.1f}" for a in angles))</code></pre>
+
+<pre class="output">angles in degrees
+ t (s)     plain   damped   spring friction  limited armature
+  0.5      162.7    147.6     24.4    119.5     45.0     80.9
+  1.0       66.8     65.4     47.4     97.8     45.0    178.5
+  1.5       51.5     90.9     19.2     86.3     45.0    117.5
+  2.0      170.6    103.1      0.6     86.4     45.0      6.1
+  2.5        1.3     69.9     30.0     86.5     45.0     45.6
+  3.0      151.8    112.3     46.1     86.5     45.0    166.2
+  3.5       84.1     68.3     13.9     86.6     45.0    149.2
+  4.0       36.8    109.4      2.4     86.6     45.0     24.5</pre>
+
+<p>Reading the columns:</p>
+
+<ul>
+<li><strong>plain</strong> swings between about 0° and 180° for ever, as before.</li>
+<li><strong>damped</strong>: <code>damping="0.02"</code> adds a torque −0.02·(angular velocity), in N·m per rad/s. The
+swings shrink towards 90° (straight down). Damping is the single most useful attribute for making models calm and
+stable.</li>
+<li><strong>spring</strong>: <code>stiffness="2"</code> adds a torque −2·(angle − <code>springref</code>), in N·m per
+rad. The spring pulls towards 0° (horizontal) while gravity pulls down, so the pendulum oscillates around an angle in
+between. <code>springref</code> is the spring's rest angle (in degrees in this file).</li>
+<li><strong>friction</strong>: <code>frictionloss="0.3"</code> is dry friction: a resisting torque of up to 0.3 N·m. The
+pendulum swings once, then sticks near 86°, where gravity's torque has become too small to overcome the friction. It
+creeps by 0.1° every half second because MuJoCo's friction is slightly soft
+(<a href="06-04-solref-solimp.html">lesson 6.4</a>).</li>
+<li><strong>limited</strong>: <code>range="-45 45"</code> adds joint stops, in degrees. The pendulum falls to 45°, hits
+the limit and stays there.</li>
+<li><strong>armature</strong>: <code>armature="0.05"</code> adds rotational inertia (kg·m²) to the joint itself, as if a
+heavy flywheel were spinning on the axle. The pendulum is visibly slower: the plain one is already at 163° after
+0.5 s, while this one needs about 1 s to reach the far side.</li>
+</ul>
+
+<h3>Ranges and autolimits</h3>
+
+<p>In old MuJoCo versions, a joint range only took effect if you also wrote <code>limited="true"</code>, and you will
+still see that in older models. Today the compiler option <code>autolimits</code> is on by default: giving a <code>range</code> automatically makes the joint
+limited. If a model switches autolimits off and has a range without <code>limited</code>, the compiler refuses:</p>
+
+<pre data-file="examples/ch02/autolimits_error.py"><code class="language-python">"""What happens with range but no limits? (lesson 2.6)"""
+import mujoco
+
+XML = """
+&lt;mujoco&gt;
+  &lt;compiler autolimits="false"/&gt;
+  &lt;worldbody&gt;
+    &lt;body&gt;
+      &lt;joint type="hinge" range="-90 90"/&gt;
+      &lt;geom size="0.1"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;
+"""
+try:
+    mujoco.MjModel.from_xml_string(XML)
+except ValueError as err:
+    print(err)</code></pre>
+
+<pre class="output">Error: joint has `range` but not `limited`. set the autolimits="true" compiler option, specify `limited` explicitly ("true" or "false"), or remove the `range` attribute.
+Element name '', id 0, line 6</pre>
+
+<p>Ranges are in degrees for hinges (unless <code>&lt;compiler angle="radian"/&gt;</code>), in metres for slides. For
+a ball joint, <code>range="0 60"</code> limits the total tilt to a 60° cone, and the first number must be 0. Free
+joints are never limited (a range on a free joint is ignored).</p>
+
+<h3>Why armature matters</h3>
+
+<p>Armature looks like an obscure attribute, but you'll see it in almost every real robot model. An electric motor
+driving a joint through a gearbox has a spinning rotor, and its inertia, multiplied by the gear ratio squared, is felt at
+the joint. For a small arm joint that reflected inertia can be larger than the link's own inertia. Armature also makes
+simulations more stable, because it keeps the effective inertia of light links from becoming tiny. Menagerie arm models
+set it on most joints.</p>
+
+<div class="callout tip"><div class="callout-title">Tip</div>
+<p>Two more attributes you may meet: <code>ref</code> sets the joint value that corresponds to the pose written in the
+XML (default 0), and <code>springdamper="period ratio"</code> sets stiffness and damping from a natural period and a
+damping ratio, which is often easier to reason about than raw numbers.</p></div>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p>Joint <em>values</em> in Python are always radians (and metres for slides). The XML range <code>"-45 45"</code> is
+stored in the compiled model as [−0.785, 0.785]. The degree/radian switch only affects how the XML text is read.</p></div>
+
+<h2>Rules worth remembering</h2>
+
+<ul>
+<li>A free joint can only go in a direct child of the world (<code>free joint can only be used on top level</code>), and
+it cannot share its body with another joint (<code>more than 6 dofs in body</code>).</li>
+<li>A joint axis of zero length is an error (<code>axis too small in joint</code>); any other length is normalised for
+you.</li>
+<li>A body that can move must have mass. A joint on a massless body fails to compile; that's the next lesson.</li>
+</ul>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div>
+<p>A drone is a single body with a free joint: 7 position numbers (x, y, z and the attitude quaternion) and 6 velocity
+numbers (linear and angular velocity). That's exactly the state a flight controller estimates. Propellers are usually
+<em>not</em> modelled as spinning hinge joints; instead, their thrust is applied as a force at the rotor positions (lesson
+2.12 marks them, chapter 11 applies the forces). A camera gimbal under the drone, on the other hand, is two or three
+hinges in a chain, just like the double pendulum.</p></div>
+
+<div class="callout ros2"><div class="callout-title">Looking ahead to ROS 2</div>
+<p>URDF joint types map onto MJCF like this: <code>revolute</code> → hinge with a range, <code>continuous</code> → hinge
+without a range, <code>prismatic</code> → slide, <code>fixed</code> → no joint (bodies welded), <code>floating</code> →
+free. URDF has no ball joint; it chains revolute joints instead.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>A model has a free-floating drone body, a robot arm with six
+hinges fixed to the ground, and a ball joint for a camera mount on the arm. What are <code>nq</code> and
+<code>nv</code>?</p>
+<details class="solution"><summary>Show Solution</summary><p>Free joint 7 + 6 hinges 6 + ball 4 = <code>nq = 17</code>.
+Free 6 + hinges 6 + ball 3 = <code>nv = 15</code>.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>What is wrong with this drawer?</p>
+<pre><code class="language-xml">&lt;body name="drawer" pos="0 0 0.5"&gt;
+  &lt;joint type="slide" range="0 40"/&gt;
+  &lt;geom type="box" size="0.2 0.25 0.05"/&gt;
+&lt;/body&gt;</code></pre>
+<details class="solution"><summary>Show Solution</summary><p>Two problems. The slide has no <code>axis</code>, so it
+slides along the body's z axis: the drawer moves up and down instead of in and out (and falls under gravity). And the
+range is in metres for slide joints, so <code>"0 40"</code> is 40 m. Probably intended: <code>axis="1 0 0"
+range="0 0.4"</code>.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>In <code>pendulum.xml</code>, add damping so that the
+pendulum comes almost to rest (within a few degrees of 90°) after about 5 seconds. Try values and check with
+<code>pendulum.py</code> (change <code>2.0</code> to <code>5.0</code>).</p>
+<details class="solution"><summary>Show Solution</summary><p>Add <code>damping="0.5"</code> to the joint:</p>
+<pre><code class="language-xml">&lt;joint name="swing" type="hinge" axis="0 1 0" damping="0.5"/&gt;</code></pre>
+<p>We measured: with 0.5 the angle is within 2° of 90° from t = 2.5 s on, and 90.0° at 5 s. With 0.1 it is still
+swinging ±20° at 5 s; with 1.0 it settles in about 2 s. Damping is in N·m·s/rad, and the right value depends on the
+pendulum's inertia: this pendulum is heavier and longer than the ones in <code>joint_params.xml</code>, so it needs
+more.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

@@ -1,0 +1,370 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="13.2">
+<article class="lesson">
+
+<p>In <a href="13-01-rl-in-one-page.html">lesson 13.1</a> you wrote <code>reset()</code> and <code>step()</code>
+functions by hand. Every RL library needs exactly those functions, so the community agreed on one standard interface
+for them: <strong>Gymnasium</strong>. Almost every RL course uses it. Gymnasium also ships a set of classic
+MuJoCo benchmark environments — the Hopper, HalfCheetah, Ant and Humanoid you will see in nearly every RL paper since
+2016.</p>
+
+<p>In this lesson you'll run those environments, learn the API, record a video, and then open one up to see that it is
+nothing but an <code>MjModel</code>, an <code>MjData</code> and a few short functions.</p>
+
+<div class="callout note"><div class="callout-title">Note</div><p>Gymnasium is maintained by the Farama Foundation. It
+is the continuation of OpenAI's <code>gym</code>, which is no longer maintained; code that does <code>import gym</code>
+is old. The course venv has Gymnasium 1.4.0. On a fresh machine you would install it with
+<code>pip install "gymnasium[mujoco]"</code>. Documentation:
+<a href="https://gymnasium.farama.org/environments/mujoco/">gymnasium.farama.org/environments/mujoco</a>.</p></div>
+
+<h2>The environments</h2>
+
+<p>Every Gymnasium environment has an ID like <code>"Hopper-v5"</code>: a name and a version. The version changes whenever
+the environment's behaviour changes (reward, observation, model), so published results stay comparable. This program
+lists the MuJoCo ones:</p>
+
+<pre data-file="examples/ch13/gym_list_envs.py"><code class="language-python">"""Lesson 13.2: list Gymnasium's MuJoCo v5 environments with their spaces."""
+import gymnasium as gym
+
+names = sorted(env_id for env_id, spec in gym.registry.items()
+               if env_id.endswith("-v5") and "mujoco" in str(spec.entry_point))
+print(f"{'environment':26s} {'obs':&gt;5s} {'act':&gt;4s}  max_steps  dt [s]")
+for env_id in names:
+    env = gym.make(env_id)
+    print(f"{env_id:26s} {env.observation_space.shape[0]:5d} {env.action_space.shape[0]:4d}"
+          f"  {env.spec.max_episode_steps:9d}  {env.unwrapped.dt:.3f}")
+    env.close()</code></pre>
+<pre class="output">WARNING: compiler attribute 'settotalmass' is deprecated and will be removed in a future release: scale the masses and densities in the model, or call mj_setTotalmass and mj_setConst on the compiled model
+
+environment                  obs  act  max_steps  dt [s]
+Ant-v5                       105    8       1000  0.050
+HalfCheetah-v5                17    6       1000  0.050
+Hopper-v5                     11    3       1000  0.008
+Humanoid-v5                  348   17       1000  0.015
+HumanoidStandup-v5           348   17       1000  0.015
+InvertedDoublePendulum-v5      9    1       1000  0.050
+InvertedPendulum-v5            4    1       1000  0.040
+Pusher-v5                     23    7        100  0.050
+Reacher-v5                    10    2         50  0.020
+Swimmer-v5                     8    2       1000  0.040
+Walker2d-v5                   17    6       1000  0.008</pre>
+
+<p><code>gym.registry</code> is a dictionary of every registered environment; we keep the <code>-v5</code> ones whose
+entry point lives in Gymnasium's MuJoCo package, create each one with <code>gym.make</code>, and print the sizes of its
+observation and action vectors, its time limit and its <code>dt</code> (seconds of simulated time per
+<code>step()</code>).</p>
+
+<figure><img src="../img/ch13/gym_gallery.png" alt="Eight small renders: inverted pendulum, inverted double pendulum, reacher, pusher, hopper, walker, half cheetah and ant" width="640">
+<figcaption>Top: InvertedPendulum, InvertedDoublePendulum, Reacher, Pusher. Bottom: Hopper, Walker2d, HalfCheetah, Ant.</figcaption></figure>
+
+<table>
+<tr><th>Group</th><th>Environments</th><th>Task</th></tr>
+<tr><td>Balancing</td><td>InvertedPendulum, InvertedDoublePendulum</td><td>keep a pole (or two) up on a cart; the easiest</td></tr>
+<tr><td>Arms</td><td>Reacher, Pusher</td><td>move a fingertip to a target / push an object to a goal</td></tr>
+<tr><td>Locomotion (2D)</td><td>Hopper, Walker2d, HalfCheetah, Swimmer</td><td>move forward as fast as possible in a vertical plane</td></tr>
+<tr><td>Locomotion (3D)</td><td>Ant, Humanoid, HumanoidStandup</td><td>walk forward / stand up; the hardest</td></tr>
+</table>
+
+<div class="callout mj4"><div class="callout-title">MuJoCo 4 note</div><p>Gymnasium 1.4's MuJoCo environments work with
+MuJoCo 4. Two things you'll notice: the <code>settotalmass</code> warning above comes from HalfCheetah's XML file (that
+attribute has been deprecated since MuJoCo 3.16) and is harmless; and the Gymnasium team reports that Ant and Humanoid
+observations differ slightly from MuJoCo 3.3.7, so learning curves may not match old papers to the decimal. Use the
+<strong>v5</strong> environments: v4 is kept only for reproducing old results, and v2/v3 (which needed the dead
+<code>mujoco-py</code>) were moved out to the separate <code>gymnasium-robotics</code> package.</p></div>
+
+<h2>The standard loop</h2>
+
+<p>Here is the loop you will write a hundred times in any RL course, with a random policy:</p>
+
+<pre data-file="examples/ch13/gym_first_loop.py"><code class="language-python">"""Lesson 13.2: the standard Gymnasium loop on Hopper-v5 with a random policy."""
+import gymnasium as gym
+import numpy as np
+
+env = gym.make("Hopper-v5")
+print("observation space:", env.observation_space)
+print("action space     :", env.action_space)
+
+obs, info = env.reset(seed=42)       # seeds the env's random generator (initial states)
+env.action_space.seed(42)              # seeds action_space.sample() separately
+print("first observation:", np.round(obs, 3))
+print("reset info       :", info)
+
+episode_return, episode_len, returns, lengths = 0.0, 0, [], []
+for t in range(2000):
+    action = env.action_space.sample()                 # random policy
+    obs, reward, terminated, truncated, info = env.step(action)
+    episode_return += reward
+    episode_len += 1
+    if terminated or truncated:
+        returns.append(episode_return)
+        lengths.append(episode_len)
+        obs, info = env.reset()
+        episode_return, episode_len = 0.0, 0
+
+print(f"\n{len(returns)} episodes in 2000 steps")
+print("returns:", np.round(returns[:8], 1), "...")
+print("lengths:", lengths[:8], "...")
+print(f"mean return {np.mean(returns):.1f}, last info keys: {sorted(info)}")
+env.close()</code></pre>
+<pre class="output">observation space: Box(-inf, inf, (11,), float64)
+action space     : Box(-1.0, 1.0, (3,), float32)
+first observation: [ 1.249e+00  4.000e-03  2.000e-03 -4.000e-03  5.000e-03  3.000e-03
+  3.000e-03 -4.000e-03 -0.000e+00 -1.000e-03  4.000e-03]
+reset info       : {'x_position': np.float64(0.0027395604855596336), 'z_distance_from_origin': np.float64(-0.0006112156024795645)}
+
+94 episodes in 2000 steps
+returns: [35.3  9.1 18.4 13.5 56.1 15.4 17.8 12.1] ...
+lengths: [35, 14, 20, 26, 48, 18, 24, 15] ...
+mean return 16.2, last info keys: ['reward_ctrl', 'reward_forward', 'reward_survive', 'x_position', 'x_velocity', 'z_distance_from_origin']</pre>
+
+<p>The pieces:</p>
+<ul>
+<li><code>gym.make(id)</code> creates the environment.</li>
+<li><strong>Spaces</strong> describe valid observations and actions. A <code>Box(low, high, shape, dtype)</code> is an
+array of numbers with bounds. The Hopper observes 11 unbounded <code>float64</code> numbers and takes 3 actions in
+[−1, 1] (the torques of its thigh, leg and foot motors).</li>
+<li><code>env.reset(seed=42)</code> starts an episode and returns <code>(observation, info)</code>. Passing a seed once
+makes the environment's randomness reproducible. The action space has its <em>own</em> random generator, seeded
+separately with <code>env.action_space.seed(42)</code>.</li>
+<li><code>env.step(action)</code> returns five things: <code>obs, reward, terminated, truncated, info</code>.
+<code>info</code> is a dictionary of extras that are useful for logging but are not part of the observation (here the
+reward broken into its parts, and the x position).</li>
+<li>When <code>terminated or truncated</code>, the episode is over and you must call <code>reset()</code> before
+stepping again.</li>
+</ul>
+
+<p>With random actions the Hopper falls over after 12–48 steps (a tenth to half a second): every episode ended by
+<em>termination</em> (unhealthy: too low or too tilted), not by the 1000-step time limit. A mean return of about 16 is
+your <strong>random baseline</strong>.</p>
+
+<div class="callout best-practice"><div class="callout-title">Best practice</div><p>Before training anything, run a
+random policy and note the return. It tells you whether the environment works at all, how long episodes last, and
+gives you the number your trained policy must beat. A "trained" policy that scores like the random baseline hasn't
+learned anything, however nice the loss curves look.</p></div>
+
+<h2>Rendering: pictures and videos</h2>
+
+<p>Pass <code>render_mode="rgb_array"</code> to <code>gym.make</code> and each call to <code>env.render()</code> returns
+the current frame as a NumPy image — under the hood, the same offscreen renderer as
+<a href="04-06-offscreen-renderer.html">lesson 4.6</a>. <code>width</code> and <code>height</code> set the image size.
+The other mode, <code>render_mode="human"</code>, opens a live viewer window and renders on every step.</p>
+
+<pre data-file="examples/ch13/gym_gallery_video.py"><code class="language-python">"""Lesson 13.2: render Gymnasium MuJoCo envs offscreen: a picture gallery and a short video."""
+from pathlib import Path
+
+import gymnasium as gym
+import imageio.v2 as imageio
+import numpy as np
+
+OUT = Path(__file__).resolve().parents[2] / "site" / "img" / "ch13"
+OUT.mkdir(parents=True, exist_ok=True)
+
+# 1) one frame of eight environments, after a few random steps
+tiles = []
+for env_id in ["InvertedPendulum-v5", "InvertedDoublePendulum-v5", "Reacher-v5", "Pusher-v5",
+               "Hopper-v5", "Walker2d-v5", "HalfCheetah-v5", "Ant-v5"]:
+    env = gym.make(env_id, render_mode="rgb_array", width=240, height=180)
+    env.reset(seed=0)
+    env.action_space.seed(0)
+    for _ in range(5):
+        env.step(env.action_space.sample())
+    tiles.append(env.render())                     # (180, 240, 3) uint8 image
+    env.close()
+grid = np.vstack([np.hstack(tiles[0:4]), np.hstack(tiles[4:8])])
+imageio.imwrite(OUT / "gym_gallery.png", grid)
+print("gallery:", grid.shape)
+
+# 2) a random-policy video of Ant-v5 (resetting whenever an episode ends)
+env = gym.make("Ant-v5", render_mode="rgb_array", width=480, height=352)
+env.reset(seed=1)
+env.action_space.seed(1)
+frames = []
+for _ in range(150):                               # 150 steps x 0.05 s = 7.5 s
+    obs, reward, terminated, truncated, info = env.step(env.action_space.sample())
+    frames.append(env.render())
+    if terminated or truncated:
+        env.reset()
+env.close()
+fps = round(1 / env.unwrapped.dt)                  # 20 fps = real time
+imageio.mimsave(OUT / "ant_random.mp4", frames, fps=fps, quality=6)
+print(f"video: {len(frames)} frames at {fps} fps")</code></pre>
+<pre class="output">gallery: (360, 960, 3)
+video: 150 frames at 20 fps</pre>
+
+<p>The gallery image above came from the first half. The video plays at <code>1 / dt</code> = 20 frames per second,
+so it runs in real time — the same frame-rate reasoning as <a href="04-07-videos.html">lesson 4.7</a>:</p>
+
+<video controls width="480" style="max-width:100%" src="../img/ch13/ant_random.mp4"></video>
+<p><em>Video: Ant-v5 with random actions. It twitches in place; walking has to be learned.</em></p>
+
+<div class="callout tip"><div class="callout-title">Tip</div><p>Rendering costs far more than simulating. Never render
+during training; record a few evaluation episodes separately, as we will in <a href="13-04-sb3-ppo.html">lesson 13.4</a>.</p></div>
+
+<h2>Under the hood: it's just MjModel and MjData</h2>
+
+<p>Gymnasium's MuJoCo environments are thin. <code>env.unwrapped</code> removes the wrappers that <code>gym.make</code>
+added and gives you the actual environment object, whose <code>.model</code> and <code>.data</code> are the
+<code>MjModel</code> and <code>MjData</code> you know from <a href="03-01-mjmodel-mjdata.html">lesson 3.1</a>:</p>
+
+<pre data-file="examples/ch13/gym_under_the_hood.py"><code class="language-python">"""Lesson 13.2: a Gymnasium MuJoCo env is just MjModel + MjData + a few functions."""
+import gymnasium as gym
+import numpy as np
+
+env = gym.make("Hopper-v5")
+print("wrappers:", env)                          # gym.make adds a few wrappers around the env
+raw = env.unwrapped                             # the actual HopperEnv object
+model, data = raw.model, raw.data               # ordinary mujoco.MjModel / MjData
+print("types   :", type(model).__name__, type(data).__name__)
+print(f"timestep {model.opt.timestep} s x frame_skip {raw.frame_skip} = dt {raw.dt} s")
+print("nq, nv, nu:", model.nq, model.nv, model.nu)
+print("joints   :", [model.joint(i).name for i in range(model.njnt)])
+print("actuated joints:", [model.joint(j).name for j in model.actuator_trnid[:, 0]],
+      "ctrlrange", model.actuator_ctrlrange[0])
+
+obs, _ = env.reset(seed=0)
+env.action_space.seed(0)                        # the action space has its own random generator
+# Hopper's observation = qpos without the x position, then qvel (clipped to +-10)
+manual = np.concatenate([data.qpos[1:], np.clip(data.qvel, -10, 10)])
+print("obs == [qpos[1:], qvel]?", np.allclose(obs, manual))
+
+t0 = data.time
+obs, reward, terminated, truncated, info = env.step(env.action_space.sample())
+print(f"one env.step advanced data.time by {data.time - t0:.3f} s, ctrl = {np.round(data.ctrl, 3)}")
+
+# data is the live simulation state: read anything you like, even if it is not in obs
+print("foot position (world):", np.round(data.body("foot").xpos, 3), " ncon =", data.ncon)
+env.close()</code></pre>
+<pre class="output">wrappers: &lt;TimeLimit&lt;OrderEnforcing&lt;PassiveEnvChecker&lt;HopperEnv&lt;Hopper-v5&gt;&gt;&gt;&gt;&gt;
+types   : MjModel MjData
+timestep 0.002 s x frame_skip 4 = dt 0.008 s
+nq, nv, nu: 6 6 3
+joints   : ['rootx', 'rootz', 'rooty', 'thigh_joint', 'leg_joint', 'foot_joint']
+actuated joints: ['thigh_joint', 'leg_joint', 'foot_joint'] ctrlrange [-1.  1.]
+obs == [qpos[1:], qvel]? True
+one env.step advanced data.time by 0.008 s, ctrl = [ 0.274 -0.46  -0.918]
+foot position (world): [ 0.134  0.    -0.002]  ncon = 0</pre>
+
+<p>What this shows:</p>
+<ul>
+<li><strong>Wrappers.</strong> <code>gym.make</code> wraps the environment in layers. <code>TimeLimit</code> is the one
+that sets <code>truncated = True</code> after <code>max_episode_steps</code> (1000 for the Hopper) — the environment
+itself never truncates. <code>OrderEnforcing</code> stops you calling <code>step()</code> before <code>reset()</code>,
+and <code>PassiveEnvChecker</code> checks the API on the first calls.</li>
+<li><strong>The model.</strong> The Hopper is a 2D robot: its "base" is three joints (<code>rootx</code> slide,
+<code>rootz</code> slide, <code>rooty</code> hinge) instead of a free joint, so it can only move in the x–z plane.
+Its 3 motors are torque motors with <code>ctrlrange</code> [−1, 1].</li>
+<li><strong>The observation</strong> is literally <code>qpos</code> without the x position, followed by
+<code>qvel</code> (clipped to ±10). The x position is left out on purpose: running forward should not depend on where
+you are.</li>
+<li><strong>A step</strong> is 4 physics steps (frame skip 4, so 0.008 s), with the action written to
+<code>data.ctrl</code>.</li>
+<li><strong>Anything else</strong> in <code>data</code> is still there to read — body positions, contacts, sensors.</li>
+</ul>
+
+<p>In fact, the core of Gymnasium's <code>MujocoEnv</code> base class is these few lines (from
+<code>gymnasium/envs/mujoco/mujoco_env.py</code>, slightly shortened):</p>
+
+<pre data-label="snippet"><code class="language-python">def _step_mujoco_simulation(self, ctrl, n_frames):
+    self.data.ctrl[:] = ctrl
+    mujoco.mj_step(self.model, self.data, nstep=n_frames)
+    mujoco.mj_rnePostConstraint(self.model, self.data)   # fills cacc/cfrc_* for observations
+
+def reset(self, *, seed=None, options=None):
+    super().reset(seed=seed)
+    mujoco.mj_resetData(self.model, self.data)
+    ob = self.reset_model()          # each env adds small random noise to qpos/qvel here
+    return ob, self._get_reset_info()</code></pre>
+
+<p>Note <code>mj_step(model, data, nstep=n)</code>: the Python binding can repeat a step <code>n</code> times in one call,
+which is exactly what frame skip needs. And each environment's <code>step()</code> computes its reward from
+<code>data</code>: for the Hopper, forward velocity + 1 for being healthy − a small control cost.</p>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div><p>There is no magic in an RL environment.
+Hopper-v5 is a 50-line XML model plus roughly 150 lines of Python (and a long docstring) that decide what to observe, how to reward, when to
+stop and how to reset. Everything you learned in chapters 2–6 applies, and when you read RL papers, "the environment"
+almost always means exactly these four design choices.</p></div>
+
+<h2>Changing an environment without rewriting it</h2>
+
+<p>The v5 environments take keyword arguments for most of their design choices. A few examples (see each environment's
+documentation page for the full list):</p>
+
+<pre data-label="snippet"><code class="language-python">env = gym.make("Hopper-v5", frame_skip=8)                       # decide at 62.5 Hz instead of 125 Hz
+env = gym.make("Hopper-v5", ctrl_cost_weight=0.01)              # penalize effort more
+env = gym.make("Hopper-v5", exclude_current_positions_from_observation=False)
+env = gym.make("Ant-v5", xml_file="path/to/your_quadruped.xml") # your own model, Ant's reward</code></pre>
+
+<p>The last line is worth remembering: Gymnasium's documentation has a tutorial that trains the Ant environment with a
+Menagerie quadruped model plugged in through <code>xml_file</code>.</p>
+
+<div class="callout warning"><div class="callout-title">Warning</div><p>Old tutorials (gym &lt; 0.26) use
+<code>obs = env.reset()</code> and <code>obs, reward, done, info = env.step(a)</code> — four return values with a single
+<code>done</code>. In current Gymnasium, <code>reset</code> returns <code>(obs, info)</code> and <code>step</code>
+returns five values. Code written for the old API fails with "too many values to unpack". When you port such code,
+do not just write <code>done = terminated or truncated</code> and feed <code>done</code> to the learning algorithm: as
+lesson 13.1 explained, the algorithm needs to know the difference.</p></div>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div><p>None of Gymnasium's built-in MuJoCo
+environments is a drone. That is normal: for your own robot you write your own environment. That is the next lesson,
+with the Skydio X2 from <a href="11-06-menagerie-drones.html">lesson 11.6</a>.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>The Hopper's <code>dt</code> is 0.008 s and its time limit
+is 1000 steps. How many seconds of simulated time is a full-length episode, and how many <code>mj_step</code> calls is
+that?</p>
+<details class="solution"><summary>Show Solution</summary><p>1000 × 0.008 s = 8 s of simulated time, and
+1000 × 4 = 4000 <code>mj_step</code> calls (frame skip 4, timestep 0.002 s).</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>You call <code>gym.make("Hopper-v5")</code> and then
+<code>env.model</code>. It fails with <code>AttributeError: 'TimeLimit' object has no attribute 'model'</code>.
+Why, and what should you write?</p>
+<details class="solution"><summary>Show Solution</summary><p><code>gym.make</code> returns the environment wrapped in
+<code>TimeLimit</code>, <code>OrderEnforcing</code> and <code>PassiveEnvChecker</code>. Gymnasium 1.x wrappers do not
+forward arbitrary attributes, so use <code>env.unwrapped.model</code> (and <code>env.unwrapped.data</code>).</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>Write a program that measures the random-policy baseline
+(mean return over 20 episodes) for InvertedPendulum-v5 and HalfCheetah-v5. Why do HalfCheetah episodes all have length
+1000?</p>
+<details class="solution"><summary>Show Solution</summary>
+<pre data-file="examples/ch13/gym_random_baselines.py"><code class="language-python">"""Lesson 13.2 quiz: random-policy baselines for two Gymnasium MuJoCo environments."""
+import gymnasium as gym
+import numpy as np
+
+for env_id in ["InvertedPendulum-v5", "HalfCheetah-v5"]:
+    env = gym.make(env_id)
+    env.action_space.seed(0)
+    returns, lengths = [], []
+    for episode in range(20):
+        obs, info = env.reset(seed=episode)
+        total, steps, done = 0.0, 0, False
+        while not done:
+            obs, reward, terminated, truncated, info = env.step(env.action_space.sample())
+            total, steps = total + reward, steps + 1
+            done = terminated or truncated
+        returns.append(total)
+        lengths.append(steps)
+    print(f"{env_id:20s} mean return {np.mean(returns):8.1f} +- {np.std(returns):5.1f}, "
+          f"episode lengths {min(lengths)}..{max(lengths)}")
+    env.close()</code></pre>
+<pre class="output">WARNING: compiler attribute 'settotalmass' is deprecated and will be removed in a future release: ...
+InvertedPendulum-v5  mean return      4.5 +-   2.4, episode lengths 3..12
+HalfCheetah-v5       mean return   -271.8 +-  88.1, episode lengths 1000..1000</pre>
+<p>HalfCheetah has no termination condition at all — a cheetah can't "fall" in a way that ends the task — so every
+episode runs until the <code>TimeLimit</code> wrapper truncates it after 1000 steps. Its random return is negative
+because of the control cost and random back-and-forth motion. The pendulum's random episodes end by termination after
+a handful of steps.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

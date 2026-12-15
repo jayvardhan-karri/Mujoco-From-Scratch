@@ -1,0 +1,284 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="8.4">
+<article class="lesson">
+
+<p>As models grow, one XML file becomes unwieldy, and parts of it want to be reused: the same robot in five different
+scenes, the same set of floor materials in every world. MJCF's answer is the <code>&lt;include&gt;</code> element. This
+lesson shows how Menagerie uses it, the one rule MuJoCo 4 enforces strictly, and the path pitfall that catches nearly
+everyone the first time.</p>
+
+<h2>What include does</h2>
+
+<p><code>&lt;include file="other.xml"/&gt;</code> is a <strong>copy-paste performed by the parser</strong>. MuJoCo opens
+<code>other.xml</code>, throws away its top-level element (usually <code>&lt;mujoco&gt;</code>) and inserts that element's
+children exactly where the <code>&lt;include&gt;</code> was. Three consequences:</p>
+<ul>
+<li>The included file must be valid XML with a single top-level element. Using <code>&lt;mujoco&gt;</code> as that element
+is the convention, so the file can often be loaded on its own as well.</li>
+<li>Nothing is renamed. Included names must not clash with names in the main file — there's no prefix mechanism.</li>
+<li>The <code>file</code> path is relative to the directory of the <strong>main</strong> model file (the one you passed to
+<code>from_xml_path</code>).</li>
+</ul>
+
+<h2>The Menagerie pattern: robot.xml + scene.xml</h2>
+
+<p>Every Menagerie robot folder has a file with just the robot (<code>panda.xml</code>, <code>ur5e.xml</code>,
+<code>x2.xml</code>) and a <code>scene.xml</code> that includes it and adds a floor, lights and a skybox. For example, the
+whole of <code>universal_robots_ur5e/scene.xml</code> starts like this:</p>
+
+<pre data-label="snippet"><code class="language-xml">&lt;mujoco model="ur5e scene"&gt;
+  &lt;include file="ur5e.xml"/&gt;
+  &lt;visual&gt; ... &lt;/visual&gt;
+  &lt;asset&gt; ... skybox and floor textures ... &lt;/asset&gt;
+  &lt;worldbody&gt;
+    &lt;light .../&gt;
+    &lt;geom name="floor" size="0 0 0.05" type="plane" material="groundplane"/&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;</code></pre>
+
+<p>The robot file stays clean and reusable; the scene is a thin wrapper. Let's copy the pattern with a small home-made robot,
+a two-wheeled rover with a plough. The files live in <code>examples/ch08/include_demo/</code>:</p>
+
+<pre data-label="folder layout"><code class="language-bash">include_demo/
+├── arena_scene.xml        (a scene in the parent folder — the pitfall below)
+├── common/
+│   └── materials.xml      (a fragment: skybox + floor material)
+└── rover/
+    ├── rover.xml          (the robot only)
+    ├── scene.xml          (rover + floor + light)
+    ├── two_rovers.xml     (the mistake shown at the end)
+    └── assets/
+        └── plow.obj</code></pre>
+
+<pre data-file="examples/ch08/include_demo/rover/rover.xml"><code class="language-xml">&lt;mujoco model="rover"&gt;
+  &lt;!-- The robot only: no floor, no lights (Menagerie convention: robot.xml + scene.xml) --&gt;
+  &lt;compiler meshdir="assets"/&gt;
+
+  &lt;default&gt;
+    &lt;default class="wheel"&gt;
+      &lt;geom type="cylinder" size="0.06 0.02" euler="90 0 0" rgba="0.15 0.15 0.15 1" friction="1.5"/&gt;
+      &lt;joint type="hinge" axis="0 1 0" damping="0.01"/&gt;
+    &lt;/default&gt;
+  &lt;/default&gt;
+
+  &lt;asset&gt;
+    &lt;mesh name="plow" file="plow.obj" scale="0.3 0.8 0.5"/&gt;
+  &lt;/asset&gt;
+
+  &lt;worldbody&gt;
+    &lt;body name="rover" pos="0 0 0.07"&gt;
+      &lt;freejoint name="root"/&gt;
+      &lt;geom name="chassis" type="box" size="0.12 0.08 0.03" rgba="0.9 0.6 0.1 1"/&gt;
+      &lt;geom name="plow" type="mesh" mesh="plow" pos="0.24 0 -0.05" euler="0 0 180" rgba="0.6 0.6 0.6 1"
+            contype="0" conaffinity="0" density="0"/&gt;
+      &lt;geom name="caster" type="sphere" size="0.02" pos="-0.1 0 -0.05" friction="0.1"/&gt;
+      &lt;body name="left_wheel" pos="0.04 0.105 -0.01"&gt;
+        &lt;joint name="left" class="wheel"/&gt;
+        &lt;geom class="wheel"/&gt;
+      &lt;/body&gt;
+      &lt;body name="right_wheel" pos="0.04 -0.105 -0.01"&gt;
+        &lt;joint name="right" class="wheel"/&gt;
+        &lt;geom class="wheel"/&gt;
+      &lt;/body&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+
+  &lt;actuator&gt;
+    &lt;velocity name="left" joint="left" kv="0.5" ctrlrange="-20 20"/&gt;
+    &lt;velocity name="right" joint="right" kv="0.5" ctrlrange="-20 20"/&gt;
+  &lt;/actuator&gt;
+&lt;/mujoco&gt;</code></pre>
+
+<p>The robot file has everything that belongs to the robot: its compiler settings, default classes, mesh asset,
+bodies and actuators — but no floor and no light. The plough is a visual-only mesh (the wedge from
+<a href="08-01-meshes.html">lesson 8.1</a>, rescaled). A shared fragment holds the floor material and skybox:</p>
+
+<pre data-file="examples/ch08/include_demo/common/materials.xml"><code class="language-xml">&lt;mujoco&gt;
+  &lt;!-- A reusable fragment: only the children of &lt;mujoco&gt; are inserted where it is included --&gt;
+  &lt;asset&gt;
+    &lt;texture type="skybox" builtin="gradient" rgb1="0.6 0.8 1" rgb2="0.2 0.3 0.5" width="256" height="256"/&gt;
+    &lt;texture name="checker" type="2d" builtin="checker" rgb1="0.8 0.8 0.8" rgb2="0.7 0.7 0.7"
+             width="256" height="256"/&gt;
+    &lt;material name="floor" texture="checker" texrepeat="10 10" reflectance="0.1"/&gt;
+  &lt;/asset&gt;
+&lt;/mujoco&gt;</code></pre>
+
+<p>Notice that a fragment's top-level <code>&lt;mujoco&gt;</code> is just a wrapper: only the <code>&lt;asset&gt;</code>
+inside it is inserted. And the scene that puts it all together:</p>
+
+<pre data-file="examples/ch08/include_demo/rover/scene.xml"><code class="language-xml">&lt;mujoco model="rover scene"&gt;
+  &lt;include file="rover.xml"/&gt;                 &lt;!-- path relative to THIS file --&gt;
+  &lt;include file="../common/materials.xml"/&gt;
+
+  &lt;worldbody&gt;
+    &lt;light pos="0 -1 3" dir="0 0.3 -1"/&gt;
+    &lt;geom name="floor" type="plane" size="3 3 0.1" material="floor"/&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;</code></pre>
+
+<pre data-file="examples/ch08/include_demo.py"><code class="language-python">"""Menagerie-style files: rover.xml (robot) + scene.xml (world) joined with &lt;include&gt;."""
+from pathlib import Path
+
+import mujoco
+from snapshot import snapshot, IMG_DIR
+
+DEMO = Path(__file__).parent / "include_demo"
+
+# 1. The scene next to the robot file: works
+model = mujoco.MjModel.from_xml_path(str(DEMO / "rover" / "scene.xml"))
+print("scene.xml:", model.nbody, "bodies,", model.nu, "actuators,", model.nmat, "material(s)")
+data = mujoco.MjData(model)
+data.ctrl[:] = [10, 10]                       # both wheels forward
+while data.time &lt; 2.0:
+    mujoco.mj_step(model, data)
+print(f"rover drove to x = {data.body('rover').xpos[0]:.2f} m")
+snapshot(model, data, IMG_DIR / "ch08" / "include_rover.png", lookat=data.body("rover").xpos,
+         distance=0.9, azimuth=150, elevation=-25)
+
+# 2. A scene in the PARENT folder including rover/rover.xml: the mesh path breaks
+try:
+    mujoco.MjModel.from_xml_path(str(DEMO / "arena_scene.xml"))
+except ValueError as err:
+    print("arena_scene.xml -&gt;", str(err).splitlines()[0])
+
+# 3. The robust alternative: load the robot file as its own spec and attach it (lesson 7.4)
+arena = mujoco.MjSpec()
+arena.worldbody.add_geom(type=mujoco.mjtGeom.mjGEOM_PLANE, size=[3, 3, 0.1])
+rover = mujoco.MjSpec.from_file(str(DEMO / "rover" / "rover.xml"))  # paths relative to rover.xml
+arena.attach(rover, prefix="r1/", frame=arena.worldbody.add_frame(pos=[0, 0.5, 0]))
+model = arena.compile()
+print("attached: meshes", [model.mesh(i).name for i in range(model.nmesh)], " actuators", model.nu)</code></pre>
+<pre class="output">scene.xml: 4 bodies, 2 actuators, 1 material(s)
+rover drove to x = 1.07 m
+arena_scene.xml -&gt; Error: Error opening file 'D:\Robotics/mujoco-from-scratch/examples/ch08/include_demo/rover/plow.obj'
+attached: meshes ['r1/plow']  actuators 2</pre>
+
+<figure><img src="../img/ch08/include_rover.png" alt="An orange box-shaped rover with two black wheels and a grey wedge plough on a checkered floor" width="640">
+<figcaption>The rover from <code>rover.xml</code>, placed in the world of <code>scene.xml</code>, after driving for 2 s.</figcaption></figure>
+
+<p>Part 1 is the happy path: the scene finds <code>rover.xml</code> next to it, the rover's <code>meshdir="assets"</code>
+resolves to <code>rover/assets/</code>, and the rover drives 1.07 m in 2 s (wheel speed 10 rad/s × radius 0.06 m ≈ 0.6 m/s,
+minus the start-up).</p>
+
+<h2>The path pitfall</h2>
+
+<p>Part 2 is the trap. <code>arena_scene.xml</code> lives one folder <em>up</em> and includes
+<code>rover/rover.xml</code>. That include is found — but the mesh isn't. Because include is a textual paste, the rover's
+<code>&lt;compiler meshdir="assets"/&gt;</code> and its <code>file="plow.obj"</code> are now interpreted from the point of view
+of the <em>main</em> file in <code>include_demo/</code>, not from <code>rover/</code>, and MuJoCo ends up looking for the mesh
+in the wrong folder (the error shows where it looked). The exact path it tries even depends on whether you gave the main
+file as an absolute or relative path — so don't try to be clever with it.</p>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p><code>meshdir</code>, <code>texturedir</code> and <code>assetdir</code> apply to the <em>whole model</em>, and there is only one
+of each. If two included robots each set their own <code>meshdir</code>, the last one wins and the other robot's meshes are
+not found. Including several robots that each have mesh folders is therefore fragile.</p></div>
+
+<p>There are two robust solutions:</p>
+<ol>
+<li><strong>Keep the scene next to the robot</strong>, as Menagerie does. If you need your own scene for a Menagerie robot,
+the simplest trick is to save it <em>in the robot's folder</em>.</li>
+<li><strong>Don't include — attach.</strong> Load the robot file as its own spec with
+<code>MjSpec.from_file</code>, which resolves its paths relative to <em>that</em> file, and attach it to your world
+(<a href="07-04-attach.html">lesson 7.4</a>). Part 3 of the program does this; the mesh arrives as <code>r1/plow</code>.
+This is how the arena in <a href="08-06-arena-project.html">lesson 8.6</a> and the robots in chapter 9 are combined.</li>
+</ol>
+
+<h2>Including the same file twice is an error</h2>
+
+<p>If you want two rovers, including <code>rover.xml</code> twice looks tempting:</p>
+
+<pre data-file="examples/ch08/include_demo/rover/two_rovers.xml"><code class="language-xml">&lt;mujoco model="two rovers? (wrong way)"&gt;
+  &lt;include file="rover.xml"/&gt;
+  &lt;include file="./rover.xml"/&gt;       &lt;!-- the same file again, spelled differently --&gt;
+  &lt;include file="../common/materials.xml"/&gt;
+  &lt;worldbody&gt;
+    &lt;geom name="floor" type="plane" size="3 3 0.1" material="floor"/&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;</code></pre>
+<pre data-file="examples/ch08/include_twice.py"><code class="language-python">"""MuJoCo 4: including the same file twice is an error. Use attach for copies instead."""
+from pathlib import Path
+
+import mujoco
+
+ROVER_DIR = Path(__file__).parent / "include_demo" / "rover"
+
+try:
+    mujoco.MjModel.from_xml_path(str(ROVER_DIR / "two_rovers.xml"))
+except ValueError as err:
+    print(err)
+
+# Two rovers, the right way: one spec per copy, each with its own prefix
+world = mujoco.MjSpec.from_file(str(ROVER_DIR / "scene.xml"))      # contains rover no. 1
+for i, y in enumerate([0.5, -0.5]):
+    copy = mujoco.MjSpec.from_file(str(ROVER_DIR / "rover.xml"))
+    world.attach(copy, prefix=f"rover{i + 2}/", frame=world.worldbody.add_frame(pos=[0, y, 0]))
+model = world.compile()
+print("rovers:", [model.body(b).name for b in range(model.nbody) if model.body(b).name.endswith("rover")])
+print("actuators:", model.nu)</code></pre>
+<pre class="output">XML Error: File 'rover.xml' already included
+Element 'include', line 3
+
+rovers: ['rover', 'rover2/rover', 'rover3/rover']
+actuators: 6</pre>
+
+<div class="callout mj4"><div class="callout-title">MuJoCo 4 note</div>
+<p>Since MuJoCo 4.0, a model that includes the same file twice — even through different spellings of the path such as
+<code>rover.xml</code> and <code>./rover.xml</code> — is rejected with "already included". The XML reference says a file can be
+included at most once in the entire model, including nested includes. (Even before, including a robot twice could never
+work, because all its names would be duplicated.) For copies, attach several specs with different prefixes, as the second
+half of the program does.</p></div>
+
+<h2>Includes without files</h2>
+
+<p><code>MjSpec.from_file</code> and <code>from_string</code> accept an <code>include=</code> dictionary (file name → bytes)
+or a <code>vfs=</code> (<a href="08-01-meshes.html">lesson 8.1</a>), so a main XML string can include "files" that only exist in
+memory. That's handy for tests and for models generated on the fly.</p>
+
+<div class="callout best-practice"><div class="callout-title">Best practice</div>
+<p>Use <code>&lt;include&gt;</code> for <strong>static composition</strong>: one robot file plus a scene wrapper next to it,
+shared fragments of materials or defaults. Use <code>MjSpec.attach</code> for anything that involves multiple robots,
+copies, robots from different folders, or decisions made by a program.</p></div>
+
+<div class="callout ros2"><div class="callout-title">Looking ahead to ROS 2</div>
+<p>ROS robot descriptions use <code>xacro:include</code> in a similar copy-paste way, plus macros with parameters (which
+MJCF include doesn't have). <a href="14-04-urdf-mjcf.html">Lesson 14.4</a> compares the two systems.</p></div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p><code>scene.xml</code> in folder <code>project/</code> contains
+<code>&lt;include file="parts/gripper.xml"/&gt;</code>. Relative to which folder is that path resolved? And a mesh path inside
+<code>gripper.xml</code>?</p>
+<details class="solution"><summary>Show Solution</summary><p>The include path is relative to the main file's folder,
+<code>project/</code>. Mesh paths inside the included file are interpreted in the context of the main model too, not
+relative to <code>parts/</code> — which is why meshes of included files in sub-folders often aren't found. Keep scenes next
+to robot files, or attach specs instead.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>What does MuJoCo 4 say about this file, and how would you get
+two grippers?</p>
+<pre><code class="language-xml">&lt;mujoco&gt;
+  &lt;include file="gripper.xml"/&gt;
+  &lt;include file="gripper.xml"/&gt;
+&lt;/mujoco&gt;</code></pre>
+<details class="solution"><summary>Show Solution</summary><p><code>XML Error: File 'gripper.xml' already included</code>. Load
+<code>gripper.xml</code> twice with <code>MjSpec.from_file</code> and attach the two specs with different prefixes (or set
+<code>copy_during_attach = True</code> and attach one spec twice).</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>Why do Menagerie's robot files contain no floor and no light?</p>
+<details class="solution"><summary>Show Solution</summary><p>So the robot can be reused in any world. The world (floor,
+lights, sky) belongs to the scene file, which includes the robot. If the robot file had its own floor, every scene using it
+would get a second floor.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

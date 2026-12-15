@@ -1,0 +1,71 @@
+<mujoco model="quad frame">
+  <!-- Lesson 2.12: the finished (static) quadrotor model of chapter 2.
+       One free body; arms placed with <frame>; rotor sites mark where thrust will act (chapter 11). -->
+  <compiler angle="degree"/>
+  <option integrator="implicitfast"/>
+
+  <default>
+    <default class="quad">
+      <default class="arm">
+        <geom type="capsule" size="0.01" fromto="0 0 0  0.15 0 0" mass="0.03" rgba="0.3 0.3 0.3 1"/>
+      </default>
+      <default class="motor">
+        <geom type="cylinder" size="0.015 0.012" pos="0.15 0 0.01" mass="0.04" rgba="0.1 0.1 0.1 1"/>
+      </default>
+      <default class="prop">
+        <!-- visual only: no collisions, no shadow -->
+        <geom type="cylinder" size="0.06 0.002" pos="0.15 0 0.025" mass="0.005" rgba="0.6 0.8 1 0.4"
+              contype="0" conaffinity="0" castshadow="false"/>
+      </default>
+      <default class="rotor">
+        <site type="cylinder" size="0.008 0.002" pos="0.15 0 0.03" rgba="1 0.2 0.2 1"/>
+      </default>
+    </default>
+  </default>
+
+  <asset>
+    <texture name="sky" type="skybox" builtin="gradient" rgb1="0.4 0.6 0.8" rgb2="0 0 0"
+             width="512" height="3072"/>
+    <texture name="grid" type="2d" builtin="checker" rgb1="0.2 0.3 0.4" rgb2="0.1 0.2 0.3"
+             mark="edge" markrgb="0.8 0.8 0.8" width="300" height="300"/>
+    <material name="floor" texture="grid" texrepeat="5 5" texuniform="true" reflectance="0.2"/>
+  </asset>
+
+  <worldbody>
+    <light pos="0 0 1.5" dir="0 0 -1" directional="true"/>
+    <geom name="floor" type="plane" size="2 2 0.05" material="floor"/>
+
+    <body name="quad" pos="0 0 0.3" childclass="quad">
+      <freejoint/>
+      <geom name="core" type="box" size="0.06 0.04 0.02" mass="0.7" rgba="0.2 0.2 0.25 1"/>
+      <site name="imu" pos="0 0 0.02" size="0.01" rgba="0 1 0 1"/>
+      <camera name="fpv" pos="0.07 0 0" xyaxes="0 -1 0  0 0 1"/>   <!-- looks forward (+x) -->
+
+      <!-- each frame turns its contents about z; inside, every arm points along local +x -->
+      <frame name="front_right" euler="0 0 -45">
+        <geom name="arm_fr" class="arm" rgba="0.8 0.2 0.2 1"/>
+        <geom name="motor_fr" class="motor"/>
+        <geom name="prop_fr" class="prop"/>
+        <site name="rotor_fr" class="rotor"/>
+      </frame>
+      <frame name="front_left" euler="0 0 45">
+        <geom name="arm_fl" class="arm" rgba="0.8 0.2 0.2 1"/>
+        <geom name="motor_fl" class="motor"/>
+        <geom name="prop_fl" class="prop"/>
+        <site name="rotor_fl" class="rotor"/>
+      </frame>
+      <frame name="back_left" euler="0 0 135">
+        <geom name="arm_bl" class="arm"/>
+        <geom name="motor_bl" class="motor"/>
+        <geom name="prop_bl" class="prop"/>
+        <site name="rotor_bl" class="rotor"/>
+      </frame>
+      <frame name="back_right" euler="0 0 -135">
+        <geom name="arm_br" class="arm"/>
+        <geom name="motor_br" class="motor"/>
+        <geom name="prop_br" class="prop"/>
+        <site name="rotor_br" class="rotor"/>
+      </frame>
+    </body>
+  </worldbody>
+</mujoco>

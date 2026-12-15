@@ -1,0 +1,83 @@
+<mujoco model="hexa frame">
+  <!-- Chapter 2 quiz solution: quad_frame.xml turned into a hexacopter.
+       Only the frames changed; the body keeps the name "quad" so quad_mass.py still works. -->
+  <compiler angle="degree"/>
+  <option integrator="implicitfast"/>
+
+  <default>
+    <default class="quad">
+      <default class="arm">
+        <geom type="capsule" size="0.01" fromto="0 0 0  0.15 0 0" mass="0.03" rgba="0.3 0.3 0.3 1"/>
+      </default>
+      <default class="motor">
+        <geom type="cylinder" size="0.015 0.012" pos="0.15 0 0.01" mass="0.04" rgba="0.1 0.1 0.1 1"/>
+      </default>
+      <default class="prop">
+        <!-- visual only: no collisions, no shadow -->
+        <geom type="cylinder" size="0.06 0.002" pos="0.15 0 0.025" mass="0.005" rgba="0.6 0.8 1 0.4"
+              contype="0" conaffinity="0" castshadow="false"/>
+      </default>
+      <default class="rotor">
+        <site type="cylinder" size="0.008 0.002" pos="0.15 0 0.03" rgba="1 0.2 0.2 1"/>
+      </default>
+    </default>
+  </default>
+
+  <asset>
+    <texture name="sky" type="skybox" builtin="gradient" rgb1="0.4 0.6 0.8" rgb2="0 0 0"
+             width="512" height="3072"/>
+    <texture name="grid" type="2d" builtin="checker" rgb1="0.2 0.3 0.4" rgb2="0.1 0.2 0.3"
+             mark="edge" markrgb="0.8 0.8 0.8" width="300" height="300"/>
+    <material name="floor" texture="grid" texrepeat="5 5" texuniform="true" reflectance="0.2"/>
+  </asset>
+
+  <worldbody>
+    <light pos="0 0 1.5" dir="0 0 -1" directional="true"/>
+    <geom name="floor" type="plane" size="2 2 0.05" material="floor"/>
+
+    <body name="quad" pos="0 0 0.3" childclass="quad">
+      <freejoint/>
+      <geom name="core" type="box" size="0.06 0.04 0.02" mass="0.7" rgba="0.2 0.2 0.25 1"/>
+      <site name="imu" pos="0 0 0.02" size="0.01" rgba="0 1 0 1"/>
+      <camera name="fpv" pos="0.07 0 0" xyaxes="0 -1 0  0 0 1"/>   <!-- looks forward (+x) -->
+
+      <!-- six arms, 60 degrees apart; arm_1 points forward (+x) -->
+      <frame name="arm1" euler="0 0 0">
+        <geom name="arm_1" class="arm" rgba="0.8 0.2 0.2 1"/>
+        <geom name="motor_1" class="motor"/>
+        <geom name="prop_1" class="prop"/>
+        <site name="rotor_1" class="rotor"/>
+      </frame>
+      <frame name="arm2" euler="0 0 60">
+        <geom name="arm_2" class="arm"/>
+        <geom name="motor_2" class="motor"/>
+        <geom name="prop_2" class="prop"/>
+        <site name="rotor_2" class="rotor"/>
+      </frame>
+      <frame name="arm3" euler="0 0 120">
+        <geom name="arm_3" class="arm"/>
+        <geom name="motor_3" class="motor"/>
+        <geom name="prop_3" class="prop"/>
+        <site name="rotor_3" class="rotor"/>
+      </frame>
+      <frame name="arm4" euler="0 0 180">
+        <geom name="arm_4" class="arm"/>
+        <geom name="motor_4" class="motor"/>
+        <geom name="prop_4" class="prop"/>
+        <site name="rotor_4" class="rotor"/>
+      </frame>
+      <frame name="arm5" euler="0 0 240">
+        <geom name="arm_5" class="arm"/>
+        <geom name="motor_5" class="motor"/>
+        <geom name="prop_5" class="prop"/>
+        <site name="rotor_5" class="rotor"/>
+      </frame>
+      <frame name="arm6" euler="0 0 300">
+        <geom name="arm_6" class="arm"/>
+        <geom name="motor_6" class="motor"/>
+        <geom name="prop_6" class="prop"/>
+        <site name="rotor_6" class="rotor"/>
+      </frame>
+    </body>
+  </worldbody>
+</mujoco>

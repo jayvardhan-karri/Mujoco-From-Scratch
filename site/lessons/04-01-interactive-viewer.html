@@ -1,0 +1,442 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="4.1">
+<article class="lesson">
+
+<p>So far you have mostly watched your simulations as columns of numbers. Numbers are precise, but they are a terrible
+way to notice that a box is sinking into the floor, that a joint bends the wrong way, or that your drone is flying
+upside down. This chapter is about <em>seeing</em>: interactive windows, cameras, images, videos, depth maps and
+overlays. We start with the tool you will use every single day: MuJoCo's <strong>interactive viewer</strong>.</p>
+
+<p>You already opened it once in <a href="00-08-first-viewer.html">lesson 0.8</a>. This lesson turns that first glimpse
+into a working knowledge of the whole window: how to launch it three ways, every mouse and keyboard control, what the
+side panels do, and how to poke the simulation with your mouse. At the end we look at <strong>MuJoCo Studio</strong>, the
+new viewer that ships with MuJoCo 4.</p>
+
+<h2>The demo scene for this chapter</h2>
+
+<p>All chapter 4 examples use one small scene saved in <code>examples/ch04/demo_scene.xml</code>: a checkered floor, a
+wooden ramp with an orange ball at the top, three coloured objects for the ball to crash into, and a small black
+"drone" that we will fly around from Python later. It also defines six cameras, which lesson
+<a href="04-04-xml-cameras.html">4.4</a> explains. Skim it now; you know every element in it from chapter 2 except the
+cameras and two small new things (explained in the comments: a <code>mocap</code> body and a keyframe).</p>
+
+<pre data-file="examples/ch04/demo_scene.xml"><code class="language-xml">&lt;!-- Chapter 4 demo scene: checker floor, a ramp with a ball, three colored
+     targets, and a small "drone" that we fly around from Python.
+     Used by most examples in examples/ch04/. --&gt;
+&lt;mujoco model="ch04_demo"&gt;
+  &lt;compiler angle="degree"/&gt;
+  &lt;option timestep="0.002"/&gt;
+
+  &lt;visual&gt;
+    &lt;global offwidth="1280" offheight="720"/&gt;
+    &lt;headlight ambient="0.3 0.3 0.3" diffuse="0.4 0.4 0.4"/&gt;
+  &lt;/visual&gt;
+
+  &lt;asset&gt;
+    &lt;texture name="sky" type="skybox" builtin="gradient" rgb1="0.6 0.8 1" rgb2="0.1 0.2 0.35"
+             width="256" height="256"/&gt;
+    &lt;texture name="checker" type="2d" builtin="checker" rgb1="0.85 0.85 0.85" rgb2="0.55 0.55 0.6"
+             width="256" height="256"/&gt;
+    &lt;material name="floor" texture="checker" texrepeat="8 8" reflectance="0.1" specular="0.1"/&gt;
+    &lt;material name="ramp" rgba="0.75 0.6 0.4 1"/&gt;
+  &lt;/asset&gt;
+
+  &lt;worldbody&gt;
+    &lt;light name="sun" pos="-1 -1 5" dir="0.2 0.2 -1" castshadow="true" diffuse="0.6 0.6 0.6" specular="0.2 0.2 0.2"/&gt;
+    &lt;geom name="floor" type="plane" size="4 4 0.1" material="floor"/&gt;
+
+    &lt;!-- A tilted board: its +X end is lower, so the ball rolls toward +X. --&gt;
+    &lt;geom name="ramp" type="box" size="0.8 0.3 0.02" pos="-0.9 0 0.29" euler="0 20 0" material="ramp"/&gt;
+
+    &lt;!-- Fixed cameras: defined in worldbody, they never move. --&gt;
+    &lt;camera name="overview" pos="0 -3.2 1.7" xyaxes="1 0 0 0 0.397 0.918"/&gt;
+    &lt;camera name="side" pos="-0.3 -3.2 0.6" xyaxes="1 0 0 0 0.1 1"/&gt;
+    &lt;camera name="top" pos="0 0 6" xyaxes="1 0 0 0 1 0"/&gt;
+    &lt;!-- Fixed position, but always turns to look at the ball. --&gt;
+    &lt;camera name="ball_watch" pos="2.5 -2.5 1.5" mode="targetbody" target="ball"/&gt;
+
+    &lt;body name="ball" pos="-1.42 0 0.61"&gt;
+      &lt;freejoint name="ball_free"/&gt;
+      &lt;geom name="ball" type="sphere" size="0.1" rgba="1 0.5 0 1"/&gt;
+      &lt;!-- Follows the ball's position, but does not spin with it. --&gt;
+      &lt;camera name="ball_chase" mode="track" pos="-1.2 -1.2 0.8" xyaxes="1 -1 0 0.35 0.35 1"/&gt;
+    &lt;/body&gt;
+
+    &lt;body name="red_box" pos="1.2 0 0.15"&gt;
+      &lt;freejoint name="red_box_free"/&gt;
+      &lt;geom name="red_box" type="box" size="0.15 0.15 0.15" rgba="0.85 0.2 0.2 1"/&gt;
+    &lt;/body&gt;
+    &lt;body name="green_cyl" pos="1.0 0.6 0.2"&gt;
+      &lt;freejoint name="green_cyl_free"/&gt;
+      &lt;geom name="green_cyl" type="cylinder" size="0.12 0.2" rgba="0.2 0.75 0.3 1"/&gt;
+    &lt;/body&gt;
+    &lt;body name="blue_capsule" pos="1.0 -0.6 0.1" euler="90 0 0"&gt;
+      &lt;freejoint name="blue_capsule_free"/&gt;
+      &lt;geom name="blue_capsule" type="capsule" size="0.1 0.2" rgba="0.2 0.4 0.9 1"/&gt;
+    &lt;/body&gt;
+
+    &lt;!-- A mocap body: not moved by physics, we set its pose from Python
+         through data.mocap_pos / data.mocap_quat. --&gt;
+    &lt;body name="drone" mocap="true" pos="-0.5 1.5 1.2"&gt;
+      &lt;geom name="drone_body" type="box" size="0.12 0.12 0.03" rgba="0.15 0.15 0.15 1"
+            contype="0" conaffinity="0"/&gt;
+      &lt;geom name="rotor_fl" type="cylinder" size="0.07 0.005" pos="0.14 0.14 0.035" rgba="0.9 0.9 0.9 0.6"
+            contype="0" conaffinity="0"/&gt;
+      &lt;geom name="rotor_fr" type="cylinder" size="0.07 0.005" pos="0.14 -0.14 0.035" rgba="0.9 0.9 0.9 0.6"
+            contype="0" conaffinity="0"/&gt;
+      &lt;geom name="rotor_bl" type="cylinder" size="0.07 0.005" pos="-0.14 0.14 0.035" rgba="0.9 0.9 0.9 0.6"
+            contype="0" conaffinity="0"/&gt;
+      &lt;geom name="rotor_br" type="cylinder" size="0.07 0.005" pos="-0.14 -0.14 0.035" rgba="0.9 0.9 0.9 0.6"
+            contype="0" conaffinity="0"/&gt;
+      &lt;geom name="nose" type="sphere" size="0.03" pos="0.13 0 0" rgba="1 0.1 0.1 1"
+            contype="0" conaffinity="0"/&gt;
+      &lt;!-- First-person view: looks along the drone's +X (forward), tilted 20 deg down. --&gt;
+      &lt;camera name="fpv" pos="0.16 0 0" xyaxes="0 -1 0 0.342 0 0.940" fovy="90"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+
+  &lt;keyframe&gt;
+    &lt;!-- Same as the initial state, but the ball starts already at the bottom of the ramp. --&gt;
+    &lt;key name="ball_at_bottom" qpos="0.1 0 0.1 1 0 0 0
+                                    1.2 0 0.15 1 0 0 0
+                                    1.0 0.6 0.2 1 0 0 0
+                                    1.0 -0.6 0.1 0.7071068 0.7071068 0 0"
+         mpos="-0.5 1.5 1.2" mquat="1 0 0 0"/&gt;
+  &lt;/keyframe&gt;
+&lt;/mujoco&gt;</code></pre>
+
+<div class="callout note"><div class="callout-title">Note</div><p>A <strong>mocap body</strong>
+(<code>mocap="true"</code>) is a body that physics never moves. Instead, your code places it every step by writing
+<code>data.mocap_pos</code> and <code>data.mocap_quat</code>. It is perfect for a "drone" that we want to fly along a
+path without writing a flight controller yet (that is chapter 11's job).</p></div>
+
+<h2>Three ways to launch the viewer</h2>
+
+<h3>1. From a file path</h3>
+
+<p>The simplest launch takes the path of an XML file:</p>
+
+<pre data-file="examples/ch04/view_from_path.py"><code class="language-python">"""Open the chapter 4 demo scene in MuJoCo's interactive viewer."""
+from pathlib import Path
+
+import mujoco.viewer
+
+XML_PATH = Path(__file__).parent / "demo_scene.xml"
+
+# Blocks until you close the window. The viewer runs the physics itself.
+mujoco.viewer.launch_from_path(str(XML_PATH))</code></pre>
+
+<pre><code class="language-powershell">.venv\Scripts\python.exe examples\ch04\view_from_path.py</code></pre>
+
+<p>A window opens and the ball immediately rolls down the ramp and knocks into the red box. Two things to notice:</p>
+<ul>
+<li>The call <strong>blocks</strong>: the line after <code>launch_from_path</code> would only run after you close the
+window.</li>
+<li>The viewer runs the physics <em>itself</em>, in real time, in a background thread. You did not write any
+<code>mj_step</code> loop.</li>
+</ul>
+
+<h3>2. From the command line, no script needed</h3>
+
+<p>Because the viewer module can be run as a program, you don't even need a script to look at a model:</p>
+
+<pre><code class="language-powershell">.venv\Scripts\python.exe -m mujoco.viewer --mjcf=examples\ch04\demo_scene.xml</code></pre>
+
+<p>Without <code>--mjcf</code> you get an empty window that says <em>Drag-and-drop model file here</em> — and that works:
+drop any <code>.xml</code> or <code>.mjb</code> file onto it. On Ubuntu the same command is
+<code>python3 -m mujoco.viewer --mjcf=examples/ch04/demo_scene.xml</code> inside the activated venv.</p>
+
+<div class="callout tip"><div class="callout-title">Tip</div><p>Keep a terminal open with this command while you edit
+an XML file. After saving the file, press <kbd>Ctrl</kbd>+<kbd>L</kbd> in the viewer to <strong>reload</strong> it. If
+the XML has an error, the viewer shows the compiler's message instead of crashing. This edit–save–reload loop is the
+fastest way to build models.</p></div>
+
+<h3>3. From a model and data you prepared</h3>
+
+<p><code>mujoco.viewer.launch(model, data)</code> shows a model you already compiled, using a data object you already
+set up — for example, reset to a keyframe (<a href="03-07-keyframes.html">lesson 3.7</a>):</p>
+
+<pre data-file="examples/ch04/view_model_data.py"><code class="language-python">"""Open the viewer on a model and data that we prepared ourselves."""
+from pathlib import Path
+
+import mujoco
+import mujoco.viewer
+
+XML_PATH = Path(__file__).parent / "demo_scene.xml"
+
+model = mujoco.MjModel.from_xml_path(str(XML_PATH))
+data = mujoco.MjData(model)
+
+# Start from the keyframe "ball_at_bottom" instead of the default pose.
+key_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_KEY, "ball_at_bottom")
+mujoco.mj_resetDataKeyframe(model, data, key_id)
+
+print("Opening viewer. Close the window to continue.")
+mujoco.viewer.launch(model, data)  # blocks until the window is closed
+
+# The viewer stepped *our* data object, so we can inspect it afterwards.
+print(f"Window closed at simulation time t = {data.time:.2f} s")
+print("Ball position:", data.body("ball").xpos.round(3))</code></pre>
+
+<p>When you close the window, the script continues and prints something like:</p>
+
+<pre class="output">Opening viewer. Close the window to continue.
+Window closed at simulation time t = 7.43 s
+Ball position: [0.1 0.  0.1]</pre>
+
+<p>(Your time will differ: it is however long you kept the window open.) The viewer stepped <em>your</em>
+<code>data</code> object, so after the window closes you can inspect what happened. <code>launch(model)</code> without
+<code>data</code> also works; the viewer then makes its own <code>MjData</code>.</p>
+
+<div class="callout warning"><div class="callout-title">Warning</div><p>Forgetting <code>import mujoco.viewer</code> is
+the most common first error: <code>import mujoco</code> alone does <em>not</em> load the viewer submodule, and
+<code>mujoco.viewer.launch(...)</code> fails with <code>AttributeError: module 'mujoco' has no attribute
+'viewer'</code>.</p></div>
+
+<h2>Moving around: mouse controls</h2>
+
+<p>The viewer camera is a "free" camera that orbits around a point. These are the mouse controls (they are also listed
+by pressing <kbd>F1</kbd> inside the viewer):</p>
+
+<table>
+<tr><th>Mouse action</th><th>What it does</th></tr>
+<tr><td>Left drag</td><td>Orbit (rotate the view around the look-at point)</td></tr>
+<tr><td>Right drag</td><td>Pan in the vertical plane</td></tr>
+<tr><td><kbd>Shift</kbd> + right drag</td><td>Pan in the horizontal plane</td></tr>
+<tr><td>Scroll wheel, or middle drag</td><td>Zoom</td></tr>
+<tr><td>Double-click on an object</td><td>Select its body (it gets highlighted)</td></tr>
+<tr><td>Right double-click</td><td>Centre the camera on the clicked point</td></tr>
+<tr><td><kbd>Ctrl</kbd> + right double-click</td><td>Tracking camera: follow the clicked body as it moves</td></tr>
+<tr><td><kbd>Ctrl</kbd> + left drag (body selected)</td><td>Rotate the selected body (applies a torque)</td></tr>
+<tr><td><kbd>Ctrl</kbd> + right drag (body selected)</td><td>Pull the selected body in the vertical plane (applies a force)</td></tr>
+<tr><td><kbd>Ctrl</kbd> + <kbd>Shift</kbd> + right drag</td><td>Pull the selected body in the horizontal plane</td></tr>
+<tr><td>Hold the right button over the side panels</td><td>Show each control's keyboard shortcut</td></tr>
+</table>
+
+<h2>Keyboard reference</h2>
+
+<table>
+<tr><th>Key</th><th>What it does</th></tr>
+<tr><td><kbd>Space</kbd></td><td>Pause / run</td></tr>
+<tr><td><kbd>→</kbd> / <kbd>←</kbd></td><td>While paused: one step forward / one step back through the recorded history</td></tr>
+<tr><td><kbd>=</kbd> / <kbd>-</kbd></td><td>Run faster / slower (the "% real time" shown in the corner)</td></tr>
+<tr><td><kbd>Backspace</kbd></td><td>Reset the simulation</td></tr>
+<tr><td><kbd>Ctrl</kbd>+<kbd>L</kbd></td><td>Reload the model file from disk</td></tr>
+<tr><td><kbd>[</kbd> / <kbd>]</kbd></td><td>Cycle through the cameras defined in the model</td></tr>
+<tr><td><kbd>Esc</kbd></td><td>Back to the free camera</td></tr>
+<tr><td><kbd>Ctrl</kbd>+<kbd>A</kbd></td><td>Align (reset) the free camera</td></tr>
+<tr><td><kbd>Page Up</kbd></td><td>Select the parent of the selected body</td></tr>
+<tr><td><kbd>Tab</kbd> / <kbd>Shift</kbd>+<kbd>Tab</kbd></td><td>Hide/show the left / right panel</td></tr>
+<tr><td><kbd>F1</kbd> … <kbd>F5</kbd></td><td>Help, Info (time, FPS, solver stats), Profiler, Sensor plot, Full screen</td></tr>
+<tr><td><kbd>F6</kbd> / <kbd>F7</kbd></td><td>Cycle frame display (body, geom, site…) / cycle labels (names)</td></tr>
+<tr><td><kbd>Ctrl</kbd>+<kbd>C</kbd></td><td>Copy the current state to the clipboard as a <code>&lt;key&gt;</code> element</td></tr>
+<tr><td><kbd>Ctrl</kbd>+<kbd>P</kbd></td><td>Save a screenshot (PNG)</td></tr>
+<tr><td><kbd>Ctrl</kbd>+<kbd>M</kbd> / <kbd>Ctrl</kbd>+<kbd>D</kbd></td><td>Print the model / data to <code>MJMODEL.TXT</code> / <code>MJDATA.TXT</code></td></tr>
+<tr><td><kbd>Ctrl</kbd>+<kbd>Q</kbd></td><td>Quit</td></tr>
+<tr><td><kbd>0</kbd> … <kbd>5</kbd> (<kbd>Shift</kbd> + digit)</td><td>Toggle geom groups (site groups)</td></tr>
+<tr><td>Letters</td><td>Toggle visualization flags, for example <kbd>C</kbd> contact points, <kbd>F</kbd> contact forces,
+<kbd>J</kbd> joints, <kbd>T</kbd> transparency, <kbd>M</kbd> centres of mass, <kbd>W</kbd> wireframe, <kbd>S</kbd> shadows,
+<kbd>R</kbd> reflections</td></tr>
+</table>
+
+<p>Practically every letter is taken by some visualization flag, which matters when you add your own keys in the next
+lesson. You don't need to memorise them: the same switches exist as check boxes in the side panels, and lesson
+<a href="04-09-vis-options-markers.html">4.9</a> shows how to turn them on from code.</p>
+
+<div class="callout tip"><div class="callout-title">Tip</div><p>Press <kbd>C</kbd> and <kbd>F</kbd> right after the
+ball hits the red box, then pause with <kbd>Space</kbd>. You'll see orange discs where things touch and arrows for the
+contact forces. Then step backwards with <kbd>←</kbd> to replay the collision frame by frame. This is the single most
+useful debugging trick for contact problems (chapter 6).</p></div>
+
+<h2>The side panels</h2>
+
+<p>The left panel holds collapsible sections (click a title to open or close it; double-click a title to open or close
+all of them):</p>
+
+<ul>
+<li><strong>File</strong> — Save xml, Save mjb, Print model, Print data, Quit, Screenshot.</li>
+<li><strong>Option</strong> — Help, Info, Profiler, Sensor, Full screen, vertical sync, and UI spacing/colour/font.</li>
+<li><strong>Simulation</strong> — Pause/Run, Reset, Reload, Align, <em>Copy state</em>, the <em>Key</em> slider with
+<em>Load key</em> / <em>Save key</em>, control noise, and a <em>History</em> slider to scrub back in time.</li>
+<li><strong>Watch</strong> — type the name of an <code>MjData</code> field (for example <code>qpos</code>) and an index
+to see that number live.</li>
+<li><strong>Physics</strong> — the <code>&lt;option&gt;</code> settings from <a href="02-10-option-compiler.html">lesson
+2.10</a>, editable live: timestep, integrator, solver, gravity, wind, density, viscosity, and the disable/enable
+flags. Changing gravity while the ball rolls is a fun experiment.</li>
+<li><strong>Rendering</strong> — which camera to look through, a <em>Copy camera</em> button, labels, frames, and check
+boxes for every visualization flag and rendering effect (shadows, reflections, skybox, wireframe…).</li>
+<li><strong>Visualization</strong> — the <code>&lt;visual&gt;</code> settings: headlight, free-camera field of view,
+sizes of arrows and contact markers, colours.</li>
+<li><strong>Group enable</strong> — show or hide geoms, sites, joints, tendons, actuators by group number.</li>
+</ul>
+
+<p>The right panel shows <strong>Joint</strong> sliders (one per hinge or slide joint, live values you can drag while
+paused), <strong>Control</strong> sliders for actuators (with a <em>Clear all</em> button — you'll use these in chapter 5),
+and an <strong>Equality</strong> section for equality constraints. Our demo scene has only free joints and no actuators,
+so the right panel is nearly empty here; open a Menagerie arm such as
+<code>third_party/mujoco_menagerie/franka_emika_panda/scene.xml</code> to see it full of sliders.</p>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div><p>Every panel edits the <em>live</em>
+<code>MjModel</code> and <code>MjData</code> in memory, never your XML file. If you find a good gravity or timestep in
+the Physics panel, you still have to type it into the XML yourself. Reload (<kbd>Ctrl</kbd>+<kbd>L</kbd>) throws all
+panel edits away.</p></div>
+
+<h2>Pausing, resetting and keyframes</h2>
+
+<p>Press <kbd>Space</kbd> to pause. While paused the viewer keeps redrawing, so you can still orbit the camera, and the
+joint sliders let you pose the model by hand. <kbd>→</kbd> advances exactly one <code>mj_step</code>. The viewer keeps
+a history buffer of recent states, so <kbd>←</kbd> (or the History slider) rewinds.</p>
+
+<p>The <strong>Key</strong> slider in the Simulation section selects a keyframe index (our scene has one:
+<code>ball_at_bottom</code>, index 0). <strong>Load key</strong> resets the state to that keyframe — like
+<code>mj_resetDataKeyframe</code>. <strong>Save key</strong> does the opposite: it overwrites the selected keyframe
+<em>in memory</em> with the current state.</p>
+
+<p>To get a state <em>out</em> of the viewer and into your XML, use <strong>Copy state</strong>
+(<kbd>Ctrl</kbd>+<kbd>C</kbd>). It puts a complete <code>&lt;key .../&gt;</code> element on the clipboard, with
+<code>time</code>, <code>qpos</code>, <code>qvel</code>, <code>ctrl</code> and (for mocap bodies) <code>mpos</code> /
+<code>mquat</code>. Paste it into your <code>&lt;keyframe&gt;</code> section and add a <code>name</code>. This is how
+most people make "interesting starting poses": drag things into place while paused, copy, paste.</p>
+
+<div class="callout tip"><div class="callout-title">Tip</div><p>The Rendering section's <strong>Copy camera</strong>
+button does the same for the view: it copies a <code>&lt;camera pos="…" xyaxes="…"/&gt;</code> element describing the
+current free-camera viewpoint. Orbit to a nice view, click it, paste into <code>&lt;worldbody&gt;</code> — you have a
+named camera for your renders (lesson <a href="04-04-xml-cameras.html">4.4</a>).</p></div>
+
+<h2>Selecting and perturbing bodies</h2>
+
+<p>Reset with <kbd>Backspace</kbd>, then quickly double-click the ball: it is highlighted, and the Info overlay shows
+which body is selected. Now hold <kbd>Ctrl</kbd> and <em>right</em>-drag: a spring-like force pulls the ball toward
+your mouse. Fling it at the cylinder. <kbd>Ctrl</kbd> + left drag applies a torque instead, making the body spin.</p>
+
+<p>These forces are real forces in the simulation (they go into <code>data.xfrc_applied</code>), so heavy objects are
+harder to drag than light ones: try dragging the 27&nbsp;kg red box and then the 4&nbsp;kg ball. Perturbing is the
+quickest way to test whether a robot "feels" right: does it fall over when pushed? Does a gripper hold an object when
+you tug it?</p>
+
+<div class="callout note"><div class="callout-title">Note</div><p>You cannot drag the drone: it is a mocap body, so
+physics never moves it. Its geoms also have <code>contype="0" conaffinity="0"</code>, so nothing collides with it.</p></div>
+
+<h2>Screenshots</h2>
+
+<p><kbd>Ctrl</kbd>+<kbd>P</kbd> (or File → Screenshot) saves the current view as a PNG named
+<code>screenshot.png</code> and prints the full path in the terminal (<code>saved screenshot: …</code>). It's handy for
+a quick picture, but for anything you want to repeat — figures for a report, the same view after every change — render
+images from code instead, which you'll learn in lesson <a href="04-06-offscreen-renderer.html">4.6</a>.</p>
+
+<h2>MuJoCo Studio: the new viewer in MuJoCo 4</h2>
+
+<p>Installing <code>mujoco</code> 4.x also installs <strong>MuJoCo Studio</strong> (the <code>mujoco-studio</code>
+package). The official docs describe it as <q>the next iteration of the simulate application and mujoco.viewer</q>
+(<a href="https://mujoco.readthedocs.io/en/latest/studio/index.html">Studio docs</a>). It has a modern Dear ImGui
+interface, renders with the Filament physically-based renderer, can run inside a <strong>web browser</strong>, and is
+extensible with Python plugins.</p>
+
+<p>The venv contains a <code>mujoco-studio</code> command. Here is what its <code>--help</code> lists (4.1.0):</p>
+
+<table>
+<tr><th>Option</th><th>Meaning</th></tr>
+<tr><td><code>pos_model</code> or <code>--model PATH</code></td><td>Model file to open (XML, URDF, MJB or MJZ)</td></tr>
+<tr><td><code>--gfx MODE</code></td><td>Graphics backend: <code>opengl</code>, <code>opengl_headless</code>, <code>opengl_software</code>,
+<code>vulkan</code>, <code>vulkan_software</code>, <code>web</code>, <code>webgl</code>. <code>web</code> starts the web viewer.</td></tr>
+<tr><td><code>--port N</code></td><td>Web viewer port (0, the default, picks the first free port from 8080)</td></tr>
+<tr><td><code>--private</code></td><td>Web viewer accepts connections only from this machine</td></tr>
+<tr><td><code>--width</code>, <code>--height</code></td><td>Window/image size (default 1200 × 800)</td></tr>
+<tr><td><code>--hot_reload WHAT</code></td><td>Reload automatically when files change: <code>model</code>, <code>plugins</code> or <code>all</code></td></tr>
+<tr><td><code>--plugins a.py,b.py</code></td><td>Load Python plugin files</td></tr>
+</table>
+
+<pre><code class="language-powershell"># native desktop window
+.venv\Scripts\mujoco-studio.exe examples\ch04\demo_scene.xml
+
+# in your browser, only reachable from this PC, reloading whenever you save the XML
+.venv\Scripts\mujoco-studio.exe examples\ch04\demo_scene.xml --gfx=web --private --hot_reload=model</code></pre>
+
+<div class="callout warning"><div class="callout-title">If the window crashes with "Target not found"</div>
+<p>On some Windows PCs (including the one this course was tested on, a laptop with an integrated and an NVIDIA GPU),
+MuJoCo Studio 4.1.0 stops right after opening with <code>ValueError: Target not found:</code>, from the command line
+and from Python alike, whichever GPU renders (the author tested both). Add <code>--gfx=opengl_headless</code>: you still get a
+normal window, Studio just renders each frame into memory first. Lesson <a href="17-05-studio-from-python.html">17.5</a> explains the modes.</p>
+</div>
+
+<p>With <code>--gfx=web</code> the terminal prints a box with the address (for example
+<code>http://localhost:8080/</code>); open it in any browser. When I ran it on Windows with the demo scene, the page
+showed a menu bar (File, Simulation, View, Help), an <em>Options</em> panel on the left (Simulation with Reset, Reload,
+Align, Pause/Run, a Speed slider, Step Back/Fwd, a history slider, a Keyframe dropdown with Save/Copy keyframe, then
+Physics Settings, Rendering Settings, Visibility Groups, Visualization) and an <em>Inspector</em> on the right (Noise,
+Joints, Controls, Sensors, Watch, State). The same ideas as the classic viewer, reorganised. Stop it with
+<kbd>Ctrl</kbd>+<kbd>C</kbd> in the terminal.</p>
+
+<div class="callout warning"><div class="callout-title">Warning</div><p>Without <code>--private</code> the web viewer
+accepts connections from other machines on your network, and it prints a warning that there is no authentication or
+encryption. Use <code>--private</code> unless you really mean to share it.</p></div>
+
+<p>The web mode is especially interesting for later: it needs no display on the machine that runs the simulation, so it
+can show a simulation running on a remote Linux box or inside WSL2 in your Windows browser.</p>
+
+<h3>Which viewer should you use?</h3>
+
+<p>Studio also has a Python API (<code>mujoco.studio.launch_native</code> / <code>launch_web</code>, plugins, a handle
+whose <code>sync(model, data)</code> may return replacement objects). It is documented, but it is new, plugin-based and
+still evolving between releases. The classic <code>mujoco.viewer</code> has a small, stable API that hasn't changed in
+years and that every MuJoCo tutorial, Gymnasium environment and research repo uses.</p>
+
+<div class="callout best-practice"><div class="callout-title">Best practice</div><p>In this course, scripts use the
+classic <code>mujoco.viewer</code> (this lesson and the next). Use <code>mujoco-studio</code> as a <em>tool</em>: to
+inspect models, to get hot-reload while editing XML, or to view a simulation in a browser. Check the
+<a href="https://mujoco.readthedocs.io/en/latest/studio/index.html">Studio documentation</a> when you want its plugin
+API.</p></div>
+
+<div class="callout mj4"><div class="callout-title">MuJoCo 4 note</div><p>Studio and its Filament renderer are new in
+MuJoCo 4.0 and come with the <code>mujoco</code> metapackage. If you install only <code>mujoco-core[rendering]</code>
+(a lean option for servers and RL machines), you still get <code>mujoco.viewer</code> and
+<code>mujoco.Renderer</code>, but not Studio. Tutorials written for MuJoCo 3 never mention Studio; everything they say
+about <code>mujoco.viewer</code> still applies.</p></div>
+
+<div class="callout drone"><div class="callout-title">Drone corner</div><p>Open
+<code>third_party/mujoco_menagerie/skydio_x2/scene.xml</code> with <code>python -m mujoco.viewer --mjcf=...</code>. The
+four thrust controls (<code>thrust1</code>…<code>thrust4</code>) appear in the right panel's <strong>Control</strong>
+section, all at zero, so the drone just sits on the floor. Now use Simulation → <strong>Load key</strong> with key 0: the
+model's <code>hover</code> keyframe sets every thrust to about 3.25 and the drone floats in the air. Pause, raise one
+slider a little, and run again: the drone tilts and drifts away. Balancing four thrusts is exactly the problem
+chapter 11 solves with a controller.</p></div>
+
+<div class="callout tip"><div class="callout-title">Going deeper</div>
+<p>Chapter 17 drives MuJoCo Studio from Python: your own loop with <code>launch_native.launch</code> (<a href="17-05-studio-from-python.html">17.5</a>), plugins with a clean viewport (<a href="17-06-studio-plugins.html">17.6</a>), Dear ImGui panels (<a href="17-07-imgui-panels.html">17.7</a>) and the browser viewer (<a href="17-08-studio-web.html">17.8</a>). Finish the basics first; it is meant for later.</p>
+</div>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>You ran <code>mujoco.viewer.launch_from_path(path)</code>
+and put a <code>print("done")</code> right after it. When does "done" appear?</p>
+<details class="solution"><summary>Show Solution</summary><p>Only after you close the viewer window.
+<code>launch</code> and <code>launch_from_path</code> block: the viewer runs the physics itself and your script waits.
+The next lesson shows the non-blocking <code>launch_passive</code>.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>You tuned gravity and the timestep in the Physics panel and
+the result looks perfect. You press <kbd>Ctrl</kbd>+<kbd>L</kbd> to reload. What happens to your changes, and how should
+you keep them?</p>
+<details class="solution"><summary>Show Solution</summary><p>They are lost: the panels edit the model in memory, and
+reload re-reads the XML file from disk. Copy the values into the XML (<code>&lt;option gravity="…"
+timestep="…"/&gt;</code>) yourself.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>How do you turn a pose you arranged by hand in the viewer
+into a keyframe in your XML file?</p>
+<details class="solution"><summary>Show Solution</summary><p>Pause, arrange the pose (joint sliders or
+<kbd>Ctrl</kbd>+drag), then press <kbd>Ctrl</kbd>+<kbd>C</kbd> (Simulation → Copy state). The clipboard now holds a
+<code>&lt;key&gt;</code> element; paste it inside <code>&lt;keyframe&gt;</code> in the XML and give it a
+<code>name</code>.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>

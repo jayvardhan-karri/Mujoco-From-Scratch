@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="0.x">
+<article class="lesson">
+
+<p>Chapter 0 took you from "what is a simulator?" to a working MuJoCo 4.1 setup on Python 3.12, a first simulation and
+the interactive viewer. Here's a recap, a glossary, and a quiz to check that it all stuck.</p>
+
+<h2>Chapter review</h2>
+
+<ul>
+<li><a href="00-01-introduction.html">0.1 — Introduction</a>: how the course is organised, what the coloured boxes mean,
+and why it targets MuJoCo 4.1 with Python 3.12.</li>
+<li><a href="00-02-what-is-a-simulator.html">0.2 — What is a physics simulator?</a> A simulator repeatedly turns the
+<em>state</em> (positions, velocities) into the state a timestep later, using forces and numerical integration. Euler's
+method is the simplest integrator; its error shrinks in proportion to the timestep. Contact is the hard part. All
+simulations are approximate, and the difference from reality is the sim-to-real gap.</li>
+<li><a href="00-03-mujoco-ecosystem.html">0.3 — The MuJoCo ecosystem</a>: the C core and the official Python bindings
+(<code>pip install mujoco</code>), the MJCF format, MjSpec, the viewer and MuJoCo Studio, Menagerie, dm_control,
+Gymnasium, MJX / MuJoCo Warp / Playground and mujoco_ros2_control — and that <code>mujoco-py</code> is obsolete.</li>
+<li><a href="00-04-python-312.html">0.4 — Choosing Python 3.12</a>: Windows can have python.org, Microsoft Store and
+uv-managed Pythons at once. <code>python</code> is the first match on <code>PATH</code> (<code>where.exe python</code>),
+<code>py</code> picks by version (<code>py -0p</code>), and <code>sys.executable</code> tells the truth. uv manages
+Python versions (<code>uv python install 3.12</code>, <code>uv python pin 3.12</code>).</li>
+<li><a href="00-05-venv-and-install.html">0.5 — Project environment</a>: one venv per project
+(<code>uv venv --python 3.12 .venv</code>), used directly (<code>.venv\Scripts\python.exe</code>) or activated
+(<code>.venv\Scripts\Activate.ps1</code>, after <code>Set-ExecutionPolicy -Scope CurrentUser RemoteSigned</code>).
+<code>mujoco</code> 4 is a metapackage of <code>mujoco-core</code> + <code>mujoco-studio</code>. Record versions with
+<code>uv pip freeze</code>.</li>
+<li><a href="00-06-vscode.html">0.6 — VS Code</a>: open the project folder, <em>Python: Select Interpreter</em> →
+<code>.venv</code>, run with ▷, debug with breakpoints and the Debug Console.</li>
+<li><a href="00-07-first-simulation.html">0.7 — First simulation</a>: XML → <code>MjModel</code> → <code>MjData</code>
+→ loop of <code>mj_step</code>. A free-falling ball matches the formula to about 1 cm after 1 s; with a floor, MuJoCo
+handles the contact and the ball rests 0.4 mm deep (soft contact).</li>
+<li><a href="00-08-first-viewer.html">0.8 — The viewer</a>: <code>python -m mujoco.viewer</code> (drag and drop),
+<code>--mjcf=file.xml</code>, or <code>mujoco.viewer.launch(model, data)</code> from a script. Space pauses, Backspace
+resets, double-click + Ctrl-drag pushes bodies. MuJoCo Studio (<code>mujoco-studio</code>, <code>--gfx=web</code>) is
+the new viewer.</li>
+<li><a href="00-09-ubuntu-setup.html">0.9 — Ubuntu 24.04</a>: same venv workflow with <code>python3</code> and
+<code>source .venv/bin/activate</code>; <code>MUJOCO_GL=egl</code>/<code>osmesa</code> for headless rendering; WSL2 as
+an option; <code>--system-site-packages</code> to see ROS 2 later.</li>
+</ul>
+
+<h2>Glossary</h2>
+
+<table>
+<tr><th>Term</th><th>Meaning</th></tr>
+<tr><td>State</td><td>The numbers needed to predict the future of a system: positions and velocities (plus time).</td></tr>
+<tr><td>Parameter</td><td>A fixed property of the model: mass, size, timestep, gravity.</td></tr>
+<tr><td>Timestep (<code>dt</code>)</td><td>The length of one simulation step. MuJoCo's default is 0.002 s.</td></tr>
+<tr><td>Integrator</td><td>The rule that advances the state over one timestep (Euler, semi-implicit Euler, RK4…).</td></tr>
+<tr><td>Contact</td><td>Two geoms touching; the engine must compute forces that stop them interpenetrating.</td></tr>
+<tr><td>Sim-to-real gap</td><td>The difference between simulated and real behaviour.</td></tr>
+<tr><td>MJCF</td><td>MuJoCo's XML model format.</td></tr>
+<tr><td><code>MjModel</code> / <code>MjData</code></td><td>The compiled model (parameters) / the simulation state and results.</td></tr>
+<tr><td><code>mj_step</code></td><td>The function that advances the simulation by one timestep.</td></tr>
+<tr><td>Body, joint, geom</td><td>A rigid object; how it may move relative to its parent; its shape.</td></tr>
+<tr><td><code>PATH</code></td><td>The ordered list of folders Windows/Linux search for commands like <code>python</code>.</td></tr>
+<tr><td><code>py</code> launcher</td><td>Windows tool that runs an installed Python by version (<code>py -3.12</code>).</td></tr>
+<tr><td>uv</td><td>A fast tool that installs Pythons, creates venvs and installs packages.</td></tr>
+<tr><td>Virtual environment (venv)</td><td>A per-project folder with its own Python and packages.</td></tr>
+<tr><td>Metapackage</td><td>A package with no code of its own that installs other packages (<code>mujoco</code> in 4.x).</td></tr>
+<tr><td>Execution policy</td><td>PowerShell's setting that controls whether scripts like <code>Activate.ps1</code> may run.</td></tr>
+<tr><td><code>MUJOCO_GL</code></td><td>Environment variable selecting MuJoCo's OpenGL backend (<code>glfw</code>, <code>egl</code>, <code>osmesa</code>).</td></tr>
+</table>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+
+<div class="question"><p><strong>Question #1</strong></p><p>In one sentence each: what does <code>MjModel</code> hold,
+what does <code>MjData</code> hold, and what does <code>mj_step</code> do?</p>
+<details class="solution"><summary>Show Solution</summary><p><code>MjModel</code> holds the compiled, fixed description of
+the world (sizes, masses, options such as timestep and gravity). <code>MjData</code> holds the changing state (time,
+<code>qpos</code>, <code>qvel</code>) and everything computed from it (contacts, forces…). <code>mj_step</code> advances
+the state in <code>MjData</code> by one timestep.</p></details></div>
+
+<div class="question"><p><strong>Question #2</strong></p><p>A classmate's ball "doesn't fall" — it hangs in the air
+forever. What's wrong with this model?</p>
+<pre><code class="language-xml">&lt;mujoco&gt;
+  &lt;worldbody&gt;
+    &lt;body name="ball" pos="0 0 1"&gt;
+      &lt;geom type="sphere" size="0.1"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;</code></pre>
+<details class="solution"><summary>Show Solution</summary><p>The body has no joint, so it is welded to the world. Add
+<code>&lt;freejoint/&gt;</code> inside the body to let it move freely.</p></details></div>
+
+<div class="question"><p><strong>Question #3</strong></p><p>You run <code>pip install mujoco</code> in a fresh
+PowerShell window, then <code>.venv\Scripts\python.exe -c "import mujoco"</code> fails with
+<code>ModuleNotFoundError</code>. Explain, and give a command that installs into the right place.</p>
+<details class="solution"><summary>Show Solution</summary><p>The bare <code>pip</code> belonged to some other Python on
+<code>PATH</code> (the venv wasn't activated), so MuJoCo went there. Install with the venv's own Python —
+<code>.venv\Scripts\python.exe -m pip install mujoco</code> — or with <code>uv pip install mujoco</code> from the
+project folder, which finds <code>.venv</code> automatically.</p></details></div>
+
+<div class="question"><p><strong>Question #4</strong></p><p>Explicit Euler with <code>dt = 0.01</code> gives a height
+error of about 4.9 cm after 1 s for a falling ball. Roughly what error do you expect with <code>dt = 0.0025</code>, and
+what is the cost?</p>
+<details class="solution"><summary>Show Solution</summary><p>Euler is first-order, so the error scales with
+<code>dt</code>: 4× smaller step → about 1.2 cm. The cost is 4× as many steps (400 instead of 100), so 4× the
+computation.</p></details></div>
+
+<div class="question"><p><strong>Question #5</strong></p><p>True or false? (a) After <code>import mujoco</code> you can
+call <code>mujoco.viewer.launch(model)</code>. (b) <code>Backspace</code> resets the simulation in the viewer.
+(c) <code>MUJOCO_GL=egl</code> is the way to render headless on Windows. (d) In MuJoCo 4, <code>pip install
+mujoco</code> also installs MuJoCo Studio.</p>
+<details class="solution"><summary>Show Solution</summary><p>(a) False — you need <code>import mujoco.viewer</code>.
+(b) True. (c) False — <code>egl</code> and <code>osmesa</code> are Linux-only; on Windows MuJoCo raises an error for
+them (Windows off-screen rendering just works with the default). (d) True — the <code>mujoco</code> metapackage depends
+on <code>mujoco-studio</code>.</p></details></div>
+
+<div class="question"><p><strong>Question #6 (programming)</strong></p><p>Starting from
+<code>first_simulation_floor.py</code>, write a program that steps until MuJoCo reports the first contact
+(<code>data.ncon</code> becomes non-zero), then prints the time and compares it with the free-fall formula.</p>
+<details class="solution"><summary>Show Solution</summary>
+<pre data-file="examples/ch00/quiz_first_contact.py"><code class="language-python"># Chapter 0 quiz: find the moment the falling ball first touches the floor.
+import math
+
+import mujoco
+
+XML = """
+&lt;mujoco&gt;
+  &lt;worldbody&gt;
+    &lt;geom type="plane" size="2 2 0.1"/&gt;
+    &lt;body name="ball" pos="0 0 1"&gt;
+      &lt;freejoint/&gt;
+      &lt;geom type="sphere" size="0.1" mass="1"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;
+"""
+
+model = mujoco.MjModel.from_xml_string(XML)
+data = mujoco.MjData(model)
+
+while data.ncon == 0:                 # step until MuJoCo reports a contact
+    mujoco.mj_step(model, data)
+
+predicted = math.sqrt(2 * 0.9 / 9.81)     # the centre falls 0.9 m before the sphere touches
+print(f"first contact at t = {data.time:.3f} s, z = {data.qpos[2]:.4f} m")
+print(f"free-fall formula predicts t = {predicted:.3f} s")</code></pre>
+<pre class="output">first contact at t = 0.430 s, z = 0.0906 m
+free-fall formula predicts t = 0.428 s</pre>
+<p>The times agree within one or two steps. Why is <code>z</code> already 0.0906 m, almost 1 cm below the touching
+height of 0.1 m? Inside <code>mj_step</code>, contacts are detected for the positions at the <em>start</em> of the step,
+and only then is the state integrated forward; at about 4.2 m/s the ball travels another 8 mm during that step. It's the
+same "one step behind" effect as the <code>xpos</code> warning in lesson 0.7.</p></details></div>
+
+<div class="question"><p><strong>Question #7 (programming)</strong></p><p>Without MuJoCo, use Euler integration
+(<code>dt = 0.001</code>) to simulate a ball thrown straight up at 5 m/s from the ground. Print its maximum height and
+time in the air, and compare with the formulas v₀²/2g and 2v₀/g.</p>
+<details class="solution"><summary>Show Solution</summary>
+<pre data-file="examples/ch00/quiz_throw_up.py"><code class="language-python"># Chapter 0 quiz: a ball thrown straight up at 5 m/s, Euler-integrated in plain Python.
+g, dt = -9.81, 0.001
+z, v, t = 0.0, 5.0, 0.0
+max_z = z
+
+while z &gt;= 0.0:            # until it comes back down to the ground
+    z = z + v * dt
+    v = v + g * dt
+    t = t + dt
+    max_z = max(max_z, z)
+
+print(f"max height  : {max_z:.4f} m   (formula v0^2 / 2g = {5.0**2 / (2 * 9.81):.4f} m)")
+print(f"time in air : {t:.3f} s    (formula 2 v0 / g   = {2 * 5.0 / 9.81:.3f} s)")</code></pre>
+<pre class="output">max height  : 1.2767 m   (formula v0^2 / 2g = 1.2742 m)
+time in air : 1.021 s    (formula 2 v0 / g   = 1.019 s)</pre>
+<p>Explicit Euler overestimates slightly (it always uses the velocity from the start of the step, which is too fast on
+the way up), but with a 1 ms step the error is a few millimetres.</p></details></div>
+
+<div class="question"><p><strong>Question #8 (programming)</strong></p><p>Put two balls side by side, one of 1 kg and
+one of 10 kg, and simulate 0.5 s without a floor. Print both heights. (Hint: with two free joints, <code>qpos</code> has
+14 numbers — 7 per ball, in the order the bodies appear in the XML.)</p>
+<details class="solution"><summary>Show Solution</summary>
+<pre data-file="examples/ch00/quiz_two_masses.py"><code class="language-python"># Chapter 0 quiz: do a 1 kg and a 10 kg ball fall at the same rate?
+import mujoco
+
+XML = """
+&lt;mujoco&gt;
+  &lt;worldbody&gt;
+    &lt;body name="light" pos="0 0 1"&gt;
+      &lt;freejoint/&gt;
+      &lt;geom type="sphere" size="0.1" mass="1"/&gt;
+    &lt;/body&gt;
+    &lt;body name="heavy" pos="1 0 1"&gt;
+      &lt;freejoint/&gt;
+      &lt;geom type="sphere" size="0.1" mass="10"/&gt;
+    &lt;/body&gt;
+  &lt;/worldbody&gt;
+&lt;/mujoco&gt;
+"""
+
+model = mujoco.MjModel.from_xml_string(XML)
+data = mujoco.MjData(model)
+
+for _ in range(250):              # 0.5 s
+    mujoco.mj_step(model, data)
+
+# Two free joints -&gt; qpos holds 7 numbers for 'light', then 7 for 'heavy'.
+print(f"t = {data.time:.2f} s   light z = {data.qpos[2]:.4f} m   heavy z = {data.qpos[9]:.4f} m")</code></pre>
+<pre class="output">t = 0.50 s   light z = -0.2312 m   heavy z = -0.2312 m</pre>
+<p>Identical, as Galileo predicted: gravity's force is proportional to mass, so the acceleration is the same. (Without
+air drag — MuJoCo has none unless you enable it, see <a href="11-08-wind-drag.html">lesson 11.8</a>.) The
+<code>qpos[9]</code> index is 7 + 2: the heavy ball's z comes after the light ball's 7 numbers. Lesson
+<a href="03-04-named-access.html">3.4</a> shows a nicer way: <code>data.joint(...)</code> by name.</p></details></div>
+</div>
+
+<p>Next up, <a href="01-01-python-refresher.html">chapter 1</a> fills in the Python, NumPy and 3D math that every
+later lesson relies on.</p>
+
+</article>
+</body>
+</html>

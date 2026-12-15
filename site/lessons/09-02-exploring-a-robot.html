@@ -1,0 +1,421 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuJoCo From Scratch</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/toc.js"></script>
+<script defer src="../assets/site.js"></script>
+</head>
+<body data-lesson="9.2">
+<article class="lesson">
+
+<p>You have just loaded a robot somebody else modelled. Before you can control it you need answers to some very
+practical questions: What are its joints called, and in what order do they appear in <code>qpos</code>? What are their
+limits? How many actuators are there, and does <code>ctrl</code> mean a torque, an angle or something else? Are there
+sites to measure the gripper position? Keyframes to start from? How heavy is it?</p>
+
+<p>You could scroll through the XML, but robot files are long (the Panda's is 250 lines, mostly meshes) and the answers
+are spread over default classes. In this lesson you write a small, reusable tool that asks the <em>compiled</em>
+<code>MjModel</code> instead, and then learn to read the XML's default classes to understand <em>why</em> the model looks
+the way it does.</p>
+
+<h2>Ask the compiled model, not the XML</h2>
+
+<p>After compilation, every default class has been applied and every number is final. <code>MjModel</code> stores
+everything in flat arrays — <code>model.jnt_range</code>, <code>model.actuator_gainprm</code>,
+<code>model.body_parentid</code> and so on (<a href="03-09-inspect-save.html">lesson 3.9</a> showed a few). Each array
+has one row per object: row <code>j</code> of <code>model.jnt_range</code> is the range of joint <code>j</code>. So
+exploring a model means looping over objects and printing rows.</p>
+
+<p>Here is the whole tool. It is longer than our usual examples because it is meant to be <em>kept</em>: you will run
+it on every new robot you meet.</p>
+
+<pre data-file="examples/ch09/inspect_model.py"><code class="language-python">"""Print a readable report of any MuJoCo model: bodies, joints, actuators, sensors...
+
+Usage (from the project root):
+    .venv\\Scripts\\python.exe examples\\ch09\\inspect_model.py                 (Franka Panda)
+    .venv\\Scripts\\python.exe examples\\ch09\\inspect_model.py path\\to\\model.xml
+
+You can also import it:  from inspect_model import inspect_model
+"""
+import sys
+from pathlib import Path
+
+import mujoco
+import numpy as np
+
+MENAGERIE = Path(__file__).resolve().parents[2] / "third_party" / "mujoco_menagerie"
+OBJ = mujoco.mjtObj
+
+
+def name_of(model, objtype, objid):
+    """Name of an object, or '#id' if it has no name."""
+    name = mujoco.mj_id2name(model, objtype, objid)
+    return name if name else f"#{objid}"
+
+
+def actuator_kind(model, i):
+    """Guess the actuator 'shortcut' type from its gain and bias parameters."""
+    gain = model.actuator_gainprm[i]
+    bias = model.actuator_biasprm[i]
+    gaintype = mujoco.mjtGain(model.actuator_gaintype[i])
+    biastype = mujoco.mjtBias(model.actuator_biastype[i])
+    if gaintype == mujoco.mjtGain.mjGAIN_FIXED and biastype == mujoco.mjtBias.mjBIAS_NONE:
+        return f"motor (force = {gain[0]:g} * ctrl)"
+    if gaintype == mujoco.mjtGain.mjGAIN_FIXED and biastype == mujoco.mjtBias.mjBIAS_AFFINE:
+        kp, kv = -bias[1], -bias[2]
+        if kp &gt; 0:
+            scaled = "" if np.isclose(gain[0], kp) else f", ctrl scale {gain[0] / kp:.4g}"
+            return f"position servo (kp={kp:g}, kv={kv:g}{scaled})"
+        if kv &gt; 0:
+            return f"velocity servo (kv={kv:g})"
+    return f"other (gain {gaintype.name}, bias {biastype.name})"
+
+
+def actuator_target(model, i):
+    """What the actuator pushes on: a joint, a tendon, a site..."""
+    trntype = mujoco.mjtTrn(model.actuator_trntype[i])
+    target_id = model.actuator_trnid[i, 0]
+    objtype = {mujoco.mjtTrn.mjTRN_JOINT: OBJ.mjOBJ_JOINT,
+               mujoco.mjtTrn.mjTRN_JOINTINPARENT: OBJ.mjOBJ_JOINT,
+               mujoco.mjtTrn.mjTRN_TENDON: OBJ.mjOBJ_TENDON,
+               mujoco.mjtTrn.mjTRN_SITE: OBJ.mjOBJ_SITE,
+               mujoco.mjtTrn.mjTRN_BODY: OBJ.mjOBJ_BODY}.get(trntype)
+    kind = trntype.name.replace("mjTRN_", "").lower()
+    if objtype is None:
+        return kind
+    return f"{kind} '{name_of(model, objtype, target_id)}'"
+
+
+def print_body_tree(model, body_id=0, depth=0):
+    """Recursively print a body and its children, with mass and joints."""
+    joints = [name_of(model, OBJ.mjOBJ_JOINT, j)
+              for j in range(model.njnt) if model.jnt_bodyid[j] == body_id]
+    joint_txt = f"  joints: {', '.join(joints)}" if joints else ""
+    mass = model.body_mass[body_id]
+    print(f"{'  ' * depth}{name_of(model, OBJ.mjOBJ_BODY, body_id)}"
+          f"  ({mass:.3f} kg){joint_txt}")
+    for child in range(1, model.nbody):
+        if model.body_parentid[child] == body_id and child != body_id:
+            print_body_tree(model, child, depth + 1)
+
+
+def inspect_model(model):
+    print(f"=== sizes: nbody={model.nbody} njnt={model.njnt} nq={model.nq} nv={model.nv} "
+          f"nu={model.nu} nsensor={model.nsensor} nsite={model.nsite} ncam={model.ncam} "
+          f"nkey={model.nkey}")
+    print(f"timestep={model.opt.timestep} s, integrator="
+          f"{mujoco.mjtIntegrator(model.opt.integrator).name}")
+    print(f"total mass = {mujoco.mj_getTotalmass(model):.3f} kg")
+
+    print("\n=== body tree (mass of each body)")
+    print_body_tree(model)
+
+    print("\n=== joints")
+    for j in range(model.njnt):
+        jtype = mujoco.mjtJoint(model.jnt_type[j]).name.replace("mjJNT_", "").lower()
+        rng = (f"[{model.jnt_range[j, 0]:+.4f}, {model.jnt_range[j, 1]:+.4f}]"
+               if model.jnt_limited[j] else "unlimited")
+        print(f"{j:2d} {name_of(model, OBJ.mjOBJ_JOINT, j):24s} {jtype:6s} range {rng}"
+              f"  qposadr={model.jnt_qposadr[j]} dofadr={model.jnt_dofadr[j]}")
+
+    print("\n=== actuators")
+    for i in range(model.nu):
+        lo, hi = model.actuator_ctrlrange[i]
+        print(f"{i:2d} {name_of(model, OBJ.mjOBJ_ACTUATOR, i):16s} -&gt; {actuator_target(model, i)}")
+        print(f"     {actuator_kind(model, i)}; ctrlrange [{lo:g}, {hi:g}]"
+              + (f"; forcerange {model.actuator_forcerange[i].tolist()}"
+                 if model.actuator_forcelimited[i] else ""))
+
+    print("\n=== sensors")
+    for s in range(model.nsensor):
+        stype = mujoco.mjtSensor(model.sensor_type[s]).name.replace("mjSENS_", "").lower()
+        print(f"{s:2d} {name_of(model, OBJ.mjOBJ_SENSOR, s):24s} {stype} (dim {model.sensor_dim[s]})")
+    if model.nsensor == 0:
+        print("(none)")
+
+    print("\n=== sites")
+    for s in range(model.nsite):
+        body = name_of(model, OBJ.mjOBJ_BODY, model.site_bodyid[s])
+        print(f"{s:2d} {name_of(model, OBJ.mjOBJ_SITE, s):24s} on body '{body}'")
+    if model.nsite == 0:
+        print("(none)")
+
+    print("\n=== cameras")
+    for c in range(model.ncam):
+        print(f"{c:2d} {name_of(model, OBJ.mjOBJ_CAMERA, c)}")
+    if model.ncam == 0:
+        print("(none)")
+
+    print("\n=== keyframes")
+    for k in range(model.nkey):
+        print(f"{k:2d} '{name_of(model, OBJ.mjOBJ_KEY, k)}' qpos={np.round(model.key_qpos[k], 4).tolist()}")
+    if model.nkey == 0:
+        print("(none)")
+
+
+if __name__ == "__main__":
+    path = Path(sys.argv[1]) if len(sys.argv) &gt; 1 else MENAGERIE / "franka_emika_panda" / "panda.xml"
+    print(f"Model file: {path.name}")
+    inspect_model(mujoco.MjModel.from_xml_path(str(path)))</code></pre>
+
+<p>Run it without arguments to inspect the Panda, or pass any XML path:</p>
+
+<pre><code class="language-powershell">.venv\Scripts\python.exe examples\ch09\inspect_model.py
+.venv\Scripts\python.exe examples\ch09\inspect_model.py third_party\mujoco_menagerie\robotiq_2f85\2f85.xml</code></pre>
+
+<p>Output for the Panda:</p>
+
+<pre class="output">Model file: panda.xml
+=== sizes: nbody=12 njnt=9 nq=9 nv=9 nu=8 nsensor=0 nsite=0 ncam=0 nkey=1
+timestep=0.002 s, integrator=mjINT_IMPLICITFAST
+total mass = 17.452 kg
+
+=== body tree (mass of each body)
+world  (0.000 kg)
+  link0  (0.630 kg)
+    link1  (4.971 kg)  joints: joint1
+      link2  (0.647 kg)  joints: joint2
+        link3  (3.229 kg)  joints: joint3
+          link4  (3.588 kg)  joints: joint4
+            link5  (1.226 kg)  joints: joint5
+              link6  (1.667 kg)  joints: joint6
+                link7  (0.736 kg)  joints: joint7
+                  hand  (0.730 kg)
+                    left_finger  (0.015 kg)  joints: finger_joint1
+                    right_finger  (0.015 kg)  joints: finger_joint2
+
+=== joints
+ 0 joint1                   hinge  range [-2.8973, +2.8973]  qposadr=0 dofadr=0
+ 1 joint2                   hinge  range [-1.7628, +1.7628]  qposadr=1 dofadr=1
+ 2 joint3                   hinge  range [-2.8973, +2.8973]  qposadr=2 dofadr=2
+ 3 joint4                   hinge  range [-3.0718, -0.0698]  qposadr=3 dofadr=3
+ 4 joint5                   hinge  range [-2.8973, +2.8973]  qposadr=4 dofadr=4
+ 5 joint6                   hinge  range [-0.0175, +3.7525]  qposadr=5 dofadr=5
+ 6 joint7                   hinge  range [-2.8973, +2.8973]  qposadr=6 dofadr=6
+ 7 finger_joint1            slide  range [+0.0000, +0.0400]  qposadr=7 dofadr=7
+ 8 finger_joint2            slide  range [+0.0000, +0.0400]  qposadr=8 dofadr=8
+
+=== actuators
+ 0 actuator1        -&gt; joint 'joint1'
+     position servo (kp=4500, kv=450); ctrlrange [-2.8973, 2.8973]; forcerange [-87.0, 87.0]
+ 1 actuator2        -&gt; joint 'joint2'
+     position servo (kp=4500, kv=450); ctrlrange [-1.7628, 1.7628]; forcerange [-87.0, 87.0]
+ 2 actuator3        -&gt; joint 'joint3'
+     position servo (kp=3500, kv=350); ctrlrange [-2.8973, 2.8973]; forcerange [-87.0, 87.0]
+ 3 actuator4        -&gt; joint 'joint4'
+     position servo (kp=3500, kv=350); ctrlrange [-3.0718, -0.0698]; forcerange [-87.0, 87.0]
+ 4 actuator5        -&gt; joint 'joint5'
+     position servo (kp=2000, kv=200); ctrlrange [-2.8973, 2.8973]; forcerange [-12.0, 12.0]
+ 5 actuator6        -&gt; joint 'joint6'
+     position servo (kp=2000, kv=200); ctrlrange [-0.0175, 3.7525]; forcerange [-12.0, 12.0]
+ 6 actuator7        -&gt; joint 'joint7'
+     position servo (kp=2000, kv=200); ctrlrange [-2.8973, 2.8973]; forcerange [-12.0, 12.0]
+ 7 actuator8        -&gt; tendon 'split'
+     position servo (kp=100, kv=10, ctrl scale 0.0001569); ctrlrange [0, 255]; forcerange [-100.0, 100.0]
+
+=== sensors
+(none)
+
+=== sites
+(none)
+
+=== cameras
+(none)
+
+=== keyframes
+ 0 'home' qpos=[0.0, 0.0, 0.0, -1.5708, 0.0, 1.5708, -0.7853, 0.04, 0.04]</pre>
+
+<p>Let's read this report the way you would read a datasheet.</p>
+
+<h3>Sizes and global settings</h3>
+<p>Nine joints and nine degrees of freedom: seven arm hinges and two finger slides, so <code>nq = nv = 9</code> (no free
+joint — the arm is bolted to the world). Eight actuators: one fewer than joints, a first hint that something couples the
+fingers. The integrator is <code>implicitfast</code>, which Menagerie uses for its arms (and many other robots) because it handles
+joint damping and stiff actuators robustly (<a href="06-06-integrators-stability.html">lesson 6.6</a>). Total mass
+17.5 kg.</p>
+
+<h3>The body tree</h3>
+<p><code>print_body_tree</code> is a <em>recursive</em> function: it prints one body and then calls itself for each child,
+one indentation level deeper. MuJoCo stores the tree as <code>model.body_parentid</code>: entry <code>b</code> is the id
+of body <code>b</code>'s parent. The Panda is a simple chain — <code>link0</code> (the base, no joint, welded to the
+world) to <code>link7</code>, then <code>hand</code>, which carries two fingers side by side. Notice that
+<code>hand</code> has no joint: it is rigidly attached to <code>link7</code>.</p>
+
+<h3>Joints and their addresses</h3>
+<p>For each joint the report prints its type, range and two addresses: <code>qposadr</code> (where its numbers start in
+<code>data.qpos</code>) and <code>dofadr</code> (where they start in <code>data.qvel</code>). For the Panda they are simply
+0…8, so <code>data.qpos[:7]</code> is the arm and <code>data.qpos[7:9]</code> the fingers. Ranges are in radians (hinges)
+and metres (slides). Two ranges are lopsided and worth remembering: <code>joint4</code> is always negative (the elbow
+can only bend one way) and <code>joint6</code> is almost always positive.</p>
+
+<div class="callout warning"><div class="callout-title">Warning</div>
+<p>"Joint 3 is at <code>qpos[3]</code>" is only true when every joint before it has exactly one coordinate. A free
+joint takes 7 <code>qpos</code> entries and 6 <code>qvel</code> entries, a ball joint 4 and 3. For the Go2, whose first
+joint is a free joint, the first leg joint lives at <code>qpos[7]</code> but <code>qvel[6]</code>. Always use
+<code>model.jnt_qposadr[j]</code> / <code>model.jnt_dofadr[j]</code>, or named access like
+<code>data.joint("joint3").qpos</code> (<a href="03-04-named-access.html">lesson 3.4</a>).</p></div>
+
+<h3>Actuators: what does <code>ctrl</code> mean?</h3>
+<p>This is the most important part of the report. Every MuJoCo actuator, whatever shortcut created it
+(<a href="05-01-actuators.html">lesson 5.1</a>), computes its force with the same formula:</p>
+
+<p style="text-align:center"><em>force</em> = <em>gain</em> · <code>ctrl</code> + <em>bias</em><sub>0</sub> + <em>bias</em><sub>1</sub> · <em>length</em> + <em>bias</em><sub>2</sub> · <em>velocity</em></p>
+
+<p>where <em>length</em> is the joint angle (or tendon length) and <em>gain</em>, <em>bias</em> come from
+<code>gainprm</code> and <code>biasprm</code>. The shortcuts are just presets of these numbers:</p>
+
+<table>
+<tr><th>Shortcut</th><th>gainprm[0]</th><th>biasprm</th><th>Resulting force</th></tr>
+<tr><td><code>motor</code></td><td>1</td><td>none</td><td>ctrl (a torque/force)</td></tr>
+<tr><td><code>position</code></td><td>kp</td><td>[0, −kp, −kv]</td><td>kp·(ctrl − q) − kv·q̇ — ctrl is a target angle</td></tr>
+<tr><td><code>velocity</code></td><td>kv</td><td>[0, 0, −kv]</td><td>kv·(ctrl − q̇) — ctrl is a target speed</td></tr>
+</table>
+
+<p><code>actuator_kind</code> simply runs this table backwards. Menagerie writes the Panda's actuators as
+<code>&lt;general&gt;</code> elements with <code>gainprm="4500" biasprm="0 -4500 -450"</code>, which is exactly a position
+servo with kp = 4500 N·m/rad and kv = 450 N·m·s/rad. So for the Panda, <code>data.ctrl[0] = 0.5</code> means
+"joint1, go to 0.5 rad" — not "apply 0.5 N·m".</p>
+
+<p><code>actuator8</code> is different in two ways. Its <em>transmission</em> is a tendon called <code>split</code>, not a joint.
+And its gain (0.0157) is not equal to kp (100): the control is <em>scaled</em>. The XML comment explains why — the real
+Franka gripper is commanded 0…255, so Menagerie maps <code>ctrl = 255</code> to a target tendon length of
+255 × 0.0157 / 100 = 0.04 m (fully open) and <code>ctrl = 0</code> to 0 (closed). The tool prints this as "ctrl scale".</p>
+
+<p>Finally, <code>forcerange</code> clamps the output: the big shoulder joints can deliver 87 N·m, the wrist joints only
+12 N·m — the real Panda's torque limits.</p>
+
+<div class="callout key-insight"><div class="callout-title">Key insight</div>
+<p>The XML element name (<code>&lt;general&gt;</code>, <code>&lt;position&gt;</code>…) doesn't tell you what
+<code>ctrl</code> means — the compiled gain and bias parameters do. When you inherit a model, always check them before
+writing a controller. Sending torques to a position actuator (or angles to a motor) is the most common way to make a
+robot fly across the room.</p></div>
+
+<h3>Sensors, sites, cameras, keyframes</h3>
+<p>The Panda has none of the first three. That's typical for arm models: Menagerie keeps <code>panda.xml</code> minimal
+and expects you to add the sites and sensors your task needs. You'll add an end-effector site with <code>MjSpec</code> in
+<a href="10-01-forward-kinematics.html">lesson 10.1</a>. There is one keyframe, <code>home</code>; its <code>qpos</code> is
+the familiar "ready" pose with the elbow bent and the gripper pointing down, fingers open (0.04 m each).</p>
+
+<p>Other robots are richer. Running the tool on the Skydio X2 shows (excerpt):</p>
+
+<pre class="output">=== actuators
+ 0 thrust1          -&gt; site 'thrust1'
+     motor (force = 1 * ctrl); ctrlrange [0, 13]
+ 1 thrust2          -&gt; site 'thrust2'
+     motor (force = 1 * ctrl); ctrlrange [0, 13]
+ 2 thrust3          -&gt; site 'thrust3'
+     motor (force = 1 * ctrl); ctrlrange [0, 13]
+ 3 thrust4          -&gt; site 'thrust4'
+     motor (force = 1 * ctrl); ctrlrange [0, 13]
+
+=== sensors
+ 0 body_gyro                gyro (dim 3)
+ 1 body_linacc              accelerometer (dim 3)
+ 2 body_quat                framequat (dim 4)
+
+=== sites
+ 0 imu                      on body 'x2'
+ 1 thrust1                  on body 'x2'
+ 2 thrust2                  on body 'x2'
+ 3 thrust3                  on body 'x2'
+ 4 thrust4                  on body 'x2'
+
+=== cameras
+ 0 track
+
+=== keyframes
+ 0 'hover' qpos=[0.0, 0.0, 0.3, 1.0, 0.0, 0.0, 0.0]</pre>
+
+<p>Four thrust motors acting at <em>sites</em> (one under each propeller), an IMU made of a gyro, an accelerometer and a
+frame-orientation sensor, a tracking camera and a <code>hover</code> keyframe — everything chapter 11 needs.</p>
+
+<h2>Reading default classes in the XML</h2>
+
+<p>The report tells you <em>what</em> the compiled model contains. The XML's <code>&lt;default&gt;</code> section tells you
+<em>why</em>, and it is where you look when you want to change something everywhere at once. Here is the Panda's,
+trimmed:</p>
+
+<pre><code class="language-xml">&lt;default&gt;
+  &lt;default class="panda"&gt;
+    &lt;material specular="0.5" shininess="0.25"/&gt;
+    &lt;joint armature="0.1" damping="1" axis="0 0 1" range="-2.8973 2.8973"/&gt;
+    &lt;general dyntype="none" biastype="affine" ctrlrange="-2.8973 2.8973" forcerange="-87 87"/&gt;
+    &lt;default class="finger"&gt;
+      &lt;joint axis="0 1 0" type="slide" range="0 0.04"/&gt;
+    &lt;/default&gt;
+    &lt;default class="visual"&gt;
+      &lt;geom type="mesh" contype="0" conaffinity="0" group="2"/&gt;
+    &lt;/default&gt;
+    &lt;default class="collision"&gt;
+      &lt;geom type="mesh" group="3"/&gt;
+      &lt;default class="fingertip_pad_collision_1"&gt;
+        &lt;geom type="box" size="0.0085 0.004 0.0085" pos="0 0.0055 0.0445"/&gt;
+      &lt;/default&gt;
+      ...
+    &lt;/default&gt;
+  &lt;/default&gt;
+&lt;/default&gt;</code></pre>
+
+<p>Read it from the outside in, remembering from <a href="02-11-defaults.html">lesson 2.11</a> that nested classes
+inherit from their parents:</p>
+
+<ul>
+<li><strong><code>panda</code></strong> is applied to the whole robot through <code>&lt;body name="link0" childclass="panda"&gt;</code>.
+Every joint gets armature 0.1 (reflected rotor inertia of the gearbox), damping 1, axis z and the most common range
+±2.8973 rad; joints with different limits override <code>range</code> where they are declared. Every
+<code>&lt;general&gt;</code> actuator becomes affine-biased (a servo) with a ±87 N·m force limit — the wrist actuators
+override it with ±12.</li>
+<li><strong><code>finger</code></strong> turns joints into 4 cm slides along y.</li>
+<li><strong><code>visual</code></strong> geoms are meshes that never collide (<code>contype = conaffinity = 0</code>) in
+group 2; <strong><code>collision</code></strong> geoms are in group 3, which the viewer hides by default. That's the
+visual/collision split of <a href="08-02-collision-visual.html">lesson 8.2</a>.</li>
+<li>The <strong><code>fingertip_pad_collision_*</code></strong> classes are small boxes on the fingertips. Mesh-to-mesh
+contact between thin fingers and small objects is fragile, so Menagerie adds simple boxes where grasping happens.</li>
+</ul>
+
+<p>Below the defaults, the rest of the file is the kinematic tree, a <code>&lt;tendon&gt;</code> named <code>split</code>,
+an <code>&lt;equality&gt;</code> that ties the two finger joints together, the actuators, the keyframe and one
+<code>&lt;contact&gt;&lt;exclude&gt;</code> between <code>link0</code> and <code>link1</code>. We'll come back to the tendon and
+equality in <a href="10-06-grippers.html">lesson 10.6</a>.</p>
+
+<div class="callout tip"><div class="callout-title">Tip</div>
+<p>Two built-in alternatives complement the tool. <code>mujoco.mj_printModel(model, "panda_dump.txt")</code> writes
+<em>every</em> field of the model to a text file (thousands of lines — good for searching, not for reading), and the
+interactive viewer's right-hand panels list joints and actuators with live sliders. The README.md in each Menagerie
+folder lists the modelling choices the authors made.</p></div>
+
+<h2>Using the tool from your own code</h2>
+
+<p>Because the script guards its command-line part with <code>if __name__ == "__main__":</code>, other programs can
+import its functions without running the report. Any script in <code>examples/ch09</code> can write:</p>
+
+<pre><code class="language-python">from inspect_model import actuator_kind, inspect_model
+
+inspect_model(model)                      # full report for a model you built in code
+print(actuator_kind(model, 0))            # 'position servo (kp=4500, kv=450)'</code></pre>
+
+<p>This is useful after you modify or combine models in code (lesson <a href="09-04-robots-in-arena.html">9.4</a>), when
+there is no XML file to read.</p>
+
+<h2>Quiz time</h2>
+<div class="quiz">
+<div class="question"><p><strong>Question #1</strong></p><p>An actuator has <code>gainprm[0] = 50</code>,
+<code>biasprm = [0, 0, -50]</code>, fixed gain and affine bias. What does <code>ctrl = 2</code> ask for?</p>
+<details class="solution"><summary>Show Solution</summary><p>It is a velocity servo with kv = 50: force =
+50·(2 − q̇). It asks the joint to turn at 2 rad/s (or move at 2 m/s for a slide).</p></details></div>
+<div class="question"><p><strong>Question #2</strong></p><p>Using the report above: what range of values can you send to
+the Panda's <code>actuator4</code>, and why does sending <code>0</code> not straighten the elbow?</p>
+<details class="solution"><summary>Show Solution</summary><p>[−3.0718, −0.0698]. With <code>ctrllimited</code> active,
+MuJoCo clamps <code>ctrl</code> to the range, so 0 becomes −0.0698 rad: the elbow can never be fully straight.</p></details></div>
+<div class="question"><p><strong>Question #3</strong></p><p>In a model, joint 0 is a free joint and joint 1 is a hinge.
+What are <code>jnt_qposadr[1]</code> and <code>jnt_dofadr[1]</code>?</p>
+<details class="solution"><summary>Show Solution</summary><p>7 and 6. The free joint uses <code>qpos[0:7]</code> (position +
+quaternion) and <code>qvel[0:6]</code>.</p></details></div>
+</div>
+
+</article>
+</body>
+</html>
