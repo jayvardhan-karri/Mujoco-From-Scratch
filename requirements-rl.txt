@@ -1,4 +1,4 @@
-# MuJoCo From Scratch — extra packages for chapter 13 (RL bridge, GPU simulation).
+# MuJoCo From Scratch — extra packages for chapter 13 (RL overview) and chapter 16 (GPU simulation).
 # Install after requirements.txt:
 #   uv pip install --python .venv\Scripts\python.exe -r requirements-rl.txt      (Windows)
 #   uv pip install --python .venv/bin/python -r requirements-rl.txt             (Ubuntu)

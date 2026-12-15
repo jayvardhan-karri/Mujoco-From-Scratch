@@ -10,7 +10,18 @@ like, with a few runnable examples.
 The format (short atomic lessons, coloured boxes, quizzes with hidden solutions) is inspired by
 [learncpp.com](https://www.learncpp.com). This course is independent and not affiliated with it.
 
-Project folder: wherever you cloned/copied it (commands below assume you are inside it).
+**Read it online:** https://jayvardhan-karri.github.io/Mujoco-From-Scratch/ (no install needed to read; you need
+the setup below to run the examples).
+
+**Get the code:**
+
+```powershell
+git clone https://github.com/jayvardhan-karri/Mujoco-From-Scratch.git
+cd Mujoco-From-Scratch
+git clone https://github.com/google-deepmind/mujoco_menagerie.git third_party/mujoco_menagerie   # robot models (chapter 9 on)
+```
+
+The project folder can have any name and live anywhere; the commands below assume you are inside it.
 
 ---
 
@@ -22,7 +33,7 @@ http://localhost:8765 in your browser. Close the window (or press Ctrl+C) to sto
 **From PowerShell (pwsh):**
 
 ```powershell
-cd "path\to\mujoco-from-scratch"   # your project folder
+cd "path\to\Mujoco-From-Scratch"   # your project folder
 ```
 
 ```powershell
@@ -52,7 +63,7 @@ Gymnasium, Stable-Baselines3, MJX, MuJoCo Warp…). Lesson 0.5 explains venvs in
 **Activate** (your prompt then starts with `(.venv)` and `python` means this venv):
 
 ```powershell
-cd "path\to\mujoco-from-scratch"   # your project folder
+cd "path\to\Mujoco-From-Scratch"   # your project folder
 ```
 
 ```powershell

@@ -8,7 +8,7 @@ The **lesson text, figures, diagrams, images and videos** of this course (everyt
 https://creativecommons.org/licenses/by/4.0/
 
 You may share and adapt them for any purpose, including commercially, as long as you give appropriate credit
-("MuJoCo From Scratch", with a link to this repository), link to the licence, and say if you made changes.
+("MuJoCo From Scratch", with a link to https://github.com/jayvardhan-karri/Mujoco-From-Scratch), link to the licence, and say if you made changes.
 
 **Code** (everything in `examples/`, `tools/`, `site/assets/*.js`, `site/assets/style.css` and the start scripts)
 is licensed under the **Apache License 2.0**: see [`LICENSE`](LICENSE). Code shown inside the lessons is the same

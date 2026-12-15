@@ -1,7 +1,7 @@
 # Start the "MuJoCo From Scratch" course website and open it in your browser.
 #
 # Usage (from anywhere):
-#   & "path\to\mujoco-from-scratch\start-course.ps1"
+#   & "path\to\Mujoco-From-Scratch\start-course.ps1"
 # or from this folder:
 #   .\start-course.ps1            # default port 8765
 #   .\start-course.ps1 -Port 9000

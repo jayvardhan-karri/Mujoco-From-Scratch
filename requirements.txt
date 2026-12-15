@@ -1,4 +1,4 @@
-# MuJoCo From Scratch — core packages (chapters 0–12, 14, 15, appendices).
+# MuJoCo From Scratch — core packages (chapters 0–12, 14, 15, 17, appendices).
 # Tested with Python 3.12 on Windows 11 (2026-12-08). Works the same on Ubuntu 24.04.
 #
 #   Windows:  uv venv --python 3.12 .venv ;  uv pip install --python .venv\Scripts\python.exe -r requirements.txt
